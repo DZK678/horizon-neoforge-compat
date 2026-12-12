@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod component;
 pub mod config_files;
+pub mod content_transaction;
 pub mod data_maps;
 pub mod extensible_enums;
 pub mod extension;

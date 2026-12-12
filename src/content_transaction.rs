@@ -1,0 +1,1655 @@
+//! Host-owned supported content inventory and transactional both-way semantic
+//! publication across host packet paths (`GOAL.md` step 19, `content-transaction`).
+//!
+//! Targets exact baseline MC 1.21.1 / protocol 767 / NeoForge 21.1.248 only.
+//!
+//! This module defines:
+//! - [`ContentLifetime`] and [`ContentInventoryState`] (`Unavailable` vs `Known`):
+//!   there is no default, empty-by-accident, or pass-through host inventory.
+//! - [`SupportedContentInventory`], [`SupportedRegistrySpec`], [`ContentEntrySpec`],
+//!   [`ContentDomain`], [`PacketDirection`], [`PacketPath`], [`ContentDependency`],
+//!   and [`AliasPolicy`]: every claimed registry and entry must declare verified
+//!   **both-way** (`Inbound` and `Outbound`) semantic support. Read-only inbound
+//!   decoders (such as an inbound chunk decoder without outbound block translation)
+//!   are rejected up front and before publication.
+//! - [`PublishedRegistryTable`] and [`PublishedContentSnapshot`]: immutable,
+//!   epoch- and lifetime-bound bidirectional translation tables backed by
+//!   [`crate::registry::RegistryMap`] with fail-closed lookup (no vanilla fallback).
+//! - [`ContentPacketPathConsumer`] and [`PacketPathEndpoint`]: transactional
+//!   two-phase (`stage` -> `activate`, with `rollback` and `revoke_epoch`) packet
+//!   path consumers.
+//! - [`ContentTransactionHost`]: implements [`crate::registry_sync::RegistrySyncHost`]
+//!   so `RegistrySync` (and `ConfigurationTaskRunner`) validate every entry, alias,
+//!   and cross-registry dependency before mutating any consumer, then publish
+//!   atomically across all bound inbound and outbound consumers with panic-safe
+//!   rollback on any stage/activate error or unwind, and full epoch revocation on
+//!   disconnect, reconfigure, lifetime rotation, or later-stage task failure.
+//!
+//! This module does NOT implement item, block/chunk, entity, recipe/tag, or
+//! resource-pack codecs (those are `GOAL.md` steps 20-24) and does NOT alter
+//! either production finish refusal. The client still CANNOT JOIN.
+
+use crate::{
+    check_baseline,
+    codec::Id,
+    registry::{RegistryMap, Snapshot, MAX_ALIASES, MAX_REGISTRY_ENTRIES},
+    registry_sync::{RegistrySyncHost, MAX_SYNC_REGISTRIES},
+    Error, Result, MINECRAFT, NEOFORGE, PROTOCOL,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum byte length of a host content profile identifier.
+pub const MAX_PROFILE_ID_BYTES: usize = 128;
+/// Maximum byte length of a semantic audit tag on a supported content entry.
+pub const MAX_AUDIT_TAG_BYTES: usize = 128;
+/// Hard ceiling on supported registries in a single content inventory.
+pub const MAX_CONTENT_REGISTRIES: usize = MAX_SYNC_REGISTRIES;
+/// Hard ceiling on entries per supported registry.
+pub const MAX_CONTENT_ENTRIES_PER_REGISTRY: usize = MAX_REGISTRY_ENTRIES;
+/// Hard ceiling on total entries across all registries in one inventory.
+pub const MAX_CONTENT_TOTAL_ENTRIES: usize = 16_384;
+/// Hard ceiling on packet paths bound to a content transaction host.
+pub const MAX_CONTENT_PACKET_PATHS: usize = 256;
+/// Hard ceiling on cross-registry dependencies declared on a single entry.
+pub const MAX_DEPENDENCIES_PER_ENTRY: usize = 64;
+/// Hard ceiling on total cross-registry dependencies across one inventory.
+pub const MAX_TOTAL_DEPENDENCIES: usize = 32_768;
+/// Hard ceiling on explicit allowed aliases per registry.
+pub const MAX_EXPLICIT_ALIASES_PER_REGISTRY: usize = MAX_ALIASES;
+
+fn validate_ascii_token(value: &str, max_bytes: usize, label: &'static str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::Invalid(label));
+    }
+    if value.len() > max_bytes {
+        return Err(Error::Limit(label));
+    }
+    if !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Invalid(label));
+    }
+    Ok(())
+}
+
+fn bounded_add(current: usize, added: usize, max: usize, label: &'static str) -> Result<usize> {
+    current
+        .checked_add(added)
+        .filter(|n| *n <= max)
+        .ok_or(Error::Limit(label))
+}
+
+/// Exact host implementation/profile lifetime binding.
+///
+/// Mirrors the exact baseline (`1.21.1` / `767` / `21.1.248`), requires a
+/// non-zero generation (conventionally monotonic across host reloads), and
+/// binds to a bounded host profile ID. Rotating the lifetime to any distinct
+/// value invalidates stale inventories and revokes any active published
+/// content snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ContentLifetime {
+    minecraft: String,
+    protocol: i32,
+    loader: String,
+    generation: u64,
+    profile_id: String,
+}
+
+impl ContentLifetime {
+    /// Construct a lifetime binding after checking the exact baseline,
+    /// non-zero generation, and bounded ASCII profile identifier.
+    pub fn new(
+        minecraft: impl Into<String>,
+        protocol: i32,
+        loader: impl Into<String>,
+        generation: u64,
+        profile_id: impl Into<String>,
+    ) -> Result<Self> {
+        let minecraft = minecraft.into();
+        let loader = loader.into();
+        let profile_id = profile_id.into();
+        check_baseline(&minecraft, protocol, &loader)?;
+        if generation == 0 {
+            return Err(Error::Invalid(
+                "content lifetime generation must be non-zero",
+            ));
+        }
+        validate_ascii_token(&profile_id, MAX_PROFILE_ID_BYTES, "content profile id")?;
+        Ok(Self {
+            minecraft,
+            protocol,
+            loader,
+            generation,
+            profile_id,
+        })
+    }
+
+    /// Convenience constructor pinned to the exact supported baseline constants.
+    pub fn baseline(generation: u64, profile_id: impl Into<String>) -> Result<Self> {
+        Self::new(MINECRAFT, PROTOCOL, NEOFORGE, generation, profile_id)
+    }
+
+    pub fn minecraft(&self) -> &str {
+        &self.minecraft
+    }
+
+    pub fn protocol(&self) -> i32 {
+        self.protocol
+    }
+
+    pub fn loader(&self) -> &str {
+        &self.loader
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+}
+
+/// Content domain corresponding to a NeoForge / Minecraft synchronized registry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContentDomain {
+    Item,
+    DataComponentType,
+    Block,
+    EntityType,
+    EntityDataSerializer,
+    RecipeType,
+    RecipeSerializer,
+    MenuType,
+    Custom(Id),
+}
+
+impl ContentDomain {
+    /// Canonical registry identifier for this domain.
+    pub fn registry_id(&self) -> Result<Id> {
+        match self {
+            Self::Item => Id::parse("minecraft:item"),
+            Self::DataComponentType => Id::parse("minecraft:data_component_type"),
+            Self::Block => Id::parse("minecraft:block"),
+            Self::EntityType => Id::parse("minecraft:entity_type"),
+            Self::EntityDataSerializer => Id::parse("neoforge:entity_data_serializers"),
+            Self::RecipeType => Id::parse("minecraft:recipe_type"),
+            Self::RecipeSerializer => Id::parse("minecraft:recipe_serializer"),
+            Self::MenuType => Id::parse("minecraft:menu"),
+            Self::Custom(id) => Ok(id.clone()),
+        }
+    }
+
+    /// Map a canonical registry identifier back to its typed domain.
+    pub fn from_registry_id(id: &Id) -> Self {
+        match id.as_str() {
+            "minecraft:item" => Self::Item,
+            "minecraft:data_component_type" => Self::DataComponentType,
+            "minecraft:block" => Self::Block,
+            "minecraft:entity_type" => Self::EntityType,
+            "neoforge:entity_data_serializers" => Self::EntityDataSerializer,
+            "minecraft:recipe_type" => Self::RecipeType,
+            "minecraft:recipe_serializer" => Self::RecipeSerializer,
+            "minecraft:menu" => Self::MenuType,
+            _ => Self::Custom(id.clone()),
+        }
+    }
+
+    /// Reject `Custom(id)` domains that shadow a built-in domain variant so
+    /// `ContentDomain::from_registry_id(&domain.registry_id()?) == domain` always holds.
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Custom(id) = self {
+            if !matches!(Self::from_registry_id(id), Self::Custom(_)) {
+                return Err(Error::Invalid(
+                    "custom content domain shadows built-in domain",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Wire direction of a host packet path that consumes published content mappings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PacketDirection {
+    /// Server -> Client (clientbound packet decoding / world & state ingestion).
+    Inbound,
+    /// Client -> Server (serverbound packet encoding / player actions & slots).
+    Outbound,
+}
+
+/// Identifies a concrete host packet path consuming a registry's published table.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PacketPath {
+    pub domain: ContentDomain,
+    pub direction: PacketDirection,
+    pub path_id: Id,
+}
+
+impl PacketPath {
+    pub fn new(domain: ContentDomain, direction: PacketDirection, path_id: &str) -> Result<Self> {
+        domain.validate()?;
+        let path_id = Id::parse(path_id)?;
+        Ok(Self {
+            domain,
+            direction,
+            path_id,
+        })
+    }
+
+    pub fn registry_id(&self) -> Result<Id> {
+        self.domain.registry_id()
+    }
+}
+
+/// Explicit cross-registry semantic dependency required by a content entry.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ContentDependency {
+    pub registry: Id,
+    pub entry: Id,
+}
+
+impl ContentDependency {
+    pub fn new(registry: Id, entry: Id) -> Self {
+        Self { registry, entry }
+    }
+
+    pub fn parse(registry: &str, entry: &str) -> Result<Self> {
+        Ok(Self {
+            registry: Id::parse(registry)?,
+            entry: Id::parse(entry)?,
+        })
+    }
+}
+
+/// Explicit host policy for registry aliases carried in `FrozenRegistryPayload`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AliasPolicy {
+    /// Strictest default: reject every server-supplied alias.
+    #[default]
+    RejectAll,
+    /// Accept only single-hop aliases whose `(from -> to)` pair appears
+    /// verbatim in this host-audited table and whose target `to` is a direct
+    /// canonical entry in `SupportedRegistrySpec::entries` (multi-hop alias
+    /// chains are rejected fail-closed even though `Snapshot::validate` allows
+    /// them).
+    ExplicitMap(BTreeMap<Id, Id>),
+}
+
+/// Local safety limits bounding a content inventory and transaction batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentTransactionLimits {
+    pub max_registries: usize,
+    pub max_entries_per_registry: usize,
+    pub max_total_entries: usize,
+    pub max_packet_paths: usize,
+    pub max_dependencies_per_entry: usize,
+    pub max_total_dependencies: usize,
+}
+
+impl Default for ContentTransactionLimits {
+    fn default() -> Self {
+        Self {
+            max_registries: MAX_CONTENT_REGISTRIES,
+            max_entries_per_registry: MAX_CONTENT_ENTRIES_PER_REGISTRY,
+            max_total_entries: MAX_CONTENT_TOTAL_ENTRIES,
+            max_packet_paths: MAX_CONTENT_PACKET_PATHS,
+            max_dependencies_per_entry: MAX_DEPENDENCIES_PER_ENTRY,
+            max_total_dependencies: MAX_TOTAL_DEPENDENCIES,
+        }
+    }
+}
+
+impl ContentTransactionLimits {
+    pub fn validate(&self) -> Result<()> {
+        if self.max_registries > MAX_CONTENT_REGISTRIES {
+            return Err(Error::Limit("content max_registries exceeds hard ceiling"));
+        }
+        if self.max_entries_per_registry > MAX_CONTENT_ENTRIES_PER_REGISTRY {
+            return Err(Error::Limit(
+                "content max_entries_per_registry exceeds hard ceiling",
+            ));
+        }
+        if self.max_total_entries > MAX_CONTENT_TOTAL_ENTRIES {
+            return Err(Error::Limit(
+                "content max_total_entries exceeds hard ceiling",
+            ));
+        }
+        if self.max_packet_paths > MAX_CONTENT_PACKET_PATHS {
+            return Err(Error::Limit(
+                "content max_packet_paths exceeds hard ceiling",
+            ));
+        }
+        if self.max_dependencies_per_entry > MAX_DEPENDENCIES_PER_ENTRY {
+            return Err(Error::Limit(
+                "content max_dependencies_per_entry exceeds hard ceiling",
+            ));
+        }
+        if self.max_total_dependencies > MAX_TOTAL_DEPENDENCIES {
+            return Err(Error::Limit(
+                "content max_total_dependencies exceeds hard ceiling",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Host-attested semantic specification for one supported registry entry.
+///
+/// Both `inbound_supported` and `outbound_supported` MUST be `true`: a
+/// one-way entry is rejected during inventory validation and before publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentEntrySpec {
+    pub id: Id,
+    pub local_id: u32,
+    pub semantic_fingerprint: u64,
+    pub audit_tag: String,
+    pub inbound_supported: bool,
+    pub outbound_supported: bool,
+    pub dependencies: BTreeSet<ContentDependency>,
+}
+
+impl ContentEntrySpec {
+    /// Construct a validated both-way content entry specification.
+    pub fn both_ways(
+        id: &str,
+        local_id: u32,
+        semantic_fingerprint: u64,
+        audit_tag: impl Into<String>,
+    ) -> Result<Self> {
+        let id = Id::parse(id)?;
+        let spec = Self {
+            id,
+            local_id,
+            semantic_fingerprint,
+            audit_tag: audit_tag.into(),
+            inbound_supported: true,
+            outbound_supported: true,
+            dependencies: BTreeSet::new(),
+        };
+        spec.validate_basic()?;
+        Ok(spec)
+    }
+
+    pub fn with_dependency(mut self, dep: ContentDependency) -> Self {
+        self.dependencies.insert(dep);
+        self
+    }
+
+    fn validate_basic(&self) -> Result<()> {
+        if !self.inbound_supported || !self.outbound_supported {
+            return Err(Error::Invalid(
+                "content entry must support both inbound and outbound translation",
+            ));
+        }
+        if self.semantic_fingerprint == 0 {
+            return Err(Error::Invalid(
+                "content entry semantic_fingerprint must be non-zero",
+            ));
+        }
+        validate_ascii_token(&self.audit_tag, MAX_AUDIT_TAG_BYTES, "content audit tag")?;
+        Ok(())
+    }
+}
+
+/// Host-attested specification for one synchronized content registry.
+///
+/// Enforces that the registry declares at least one `Inbound` packet path AND
+/// at least one `Outbound` packet path for its own domain ("both ways or
+/// refused").
+///
+/// An empty `entries` map is intentionally permitted for a declared registry
+/// that currently supports zero modded entries (any server entry on that
+/// registry is then refused during validation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportedRegistrySpec {
+    pub domain: ContentDomain,
+    pub required: bool,
+    pub packet_paths: BTreeSet<PacketPath>,
+    pub entries: BTreeMap<Id, ContentEntrySpec>,
+    pub alias_policy: AliasPolicy,
+}
+
+impl SupportedRegistrySpec {
+    pub fn new(
+        domain: ContentDomain,
+        required: bool,
+        packet_paths: impl IntoIterator<Item = PacketPath>,
+        entries: impl IntoIterator<Item = ContentEntrySpec>,
+        alias_policy: AliasPolicy,
+    ) -> Result<Self> {
+        let mut path_set = BTreeSet::new();
+        for path in packet_paths {
+            if !path_set.insert(path.clone()) {
+                return Err(Error::Duplicate(format!(
+                    "duplicate packet path {}",
+                    path.path_id
+                )));
+            }
+        }
+        let mut entry_map = BTreeMap::new();
+        for entry in entries {
+            let key = entry.id.clone();
+            if entry_map.insert(key.clone(), entry).is_some() {
+                return Err(Error::Duplicate(key.to_string()));
+            }
+        }
+        Ok(Self {
+            domain,
+            required,
+            packet_paths: path_set,
+            entries: entry_map,
+            alias_policy,
+        })
+    }
+
+    pub fn registry_id(&self) -> Result<Id> {
+        self.domain.registry_id()
+    }
+
+    fn validate(&self, limits: &ContentTransactionLimits) -> Result<usize> {
+        self.domain.validate()?;
+        let reg_id = self.registry_id()?;
+        if self.entries.len() > limits.max_entries_per_registry {
+            return Err(Error::Limit("content entries per registry"));
+        }
+        let mut has_inbound = false;
+        let mut has_outbound = false;
+        for path in &self.packet_paths {
+            if path.domain != self.domain {
+                return Err(Error::Invalid(
+                    "packet path domain does not match registry domain",
+                ));
+            }
+            match path.direction {
+                PacketDirection::Inbound => has_inbound = true,
+                PacketDirection::Outbound => has_outbound = true,
+            }
+        }
+        if !has_inbound || !has_outbound {
+            return Err(Error::Invalid(
+                "registry must declare both inbound and outbound packet paths",
+            ));
+        }
+
+        let mut local_ids = BTreeSet::new();
+        let mut dep_count: usize = 0;
+        for (key, entry) in &self.entries {
+            if key != &entry.id {
+                return Err(Error::Invalid("content entry key mismatch"));
+            }
+            entry.validate_basic()?;
+            if !local_ids.insert(entry.local_id) {
+                return Err(Error::Duplicate(format!(
+                    "{reg_id} local ID {}",
+                    entry.local_id
+                )));
+            }
+            if entry.dependencies.len() > limits.max_dependencies_per_entry {
+                return Err(Error::Limit("content dependencies per entry"));
+            }
+            for dep in &entry.dependencies {
+                if dep.registry == reg_id && dep.entry == entry.id {
+                    return Err(Error::Invalid("content entry cannot depend on itself"));
+                }
+            }
+            dep_count = bounded_add(
+                dep_count,
+                entry.dependencies.len(),
+                limits.max_total_dependencies,
+                "content total dependencies",
+            )?;
+        }
+
+        if let AliasPolicy::ExplicitMap(map) = &self.alias_policy {
+            if map.len() > MAX_EXPLICIT_ALIASES_PER_REGISTRY {
+                return Err(Error::Limit("content explicit aliases"));
+            }
+            for (from, to) in map {
+                if from == to {
+                    return Err(Error::Invalid("content alias self-loop"));
+                }
+                if self.entries.contains_key(from) {
+                    return Err(Error::Duplicate(from.to_string()));
+                }
+                if !self.entries.contains_key(to) {
+                    return Err(Error::Missing(format!(
+                        "{reg_id} alias target {to} not in supported entries"
+                    )));
+                }
+            }
+        }
+
+        Ok(dep_count)
+    }
+}
+
+/// Reason a host cannot attest a known supported content inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentInventoryUnavailableReason {
+    HostNotInitialized,
+    ProfileUnverified,
+    LifetimeRotated,
+    IncompletePacketPathCoverage,
+    UnsupportedDomain,
+}
+
+/// Explicit host inventory state. Never defaults to an empty or pass-through set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentInventoryState {
+    Unavailable(ContentInventoryUnavailableReason),
+    Known(Box<SupportedContentInventory>),
+}
+
+/// Immutable, validated, host-owned supported content inventory bound to a
+/// [`ContentLifetime`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportedContentInventory {
+    lifetime: ContentLifetime,
+    limits: ContentTransactionLimits,
+    registries: BTreeMap<Id, SupportedRegistrySpec>,
+    registry_ids: BTreeSet<Id>,
+    packet_paths: BTreeSet<PacketPath>,
+}
+
+impl SupportedContentInventory {
+    /// Construct a non-empty supported content inventory. Rejects empty specs
+    /// (use [`Self::known_empty`] for an explicit empty-only host assertion),
+    /// duplicate registries, one-way registries/entries, limit violations, and
+    /// dangling cross-registry dependencies.
+    pub fn new(
+        lifetime: ContentLifetime,
+        limits: ContentTransactionLimits,
+        specs: Vec<SupportedRegistrySpec>,
+    ) -> Result<Self> {
+        limits.validate()?;
+        if specs.is_empty() {
+            return Err(Error::Invalid(
+                "content inventory cannot be implicitly empty; use known_empty explicitly",
+            ));
+        }
+        if specs.len() > limits.max_registries {
+            return Err(Error::Limit("content inventory registries"));
+        }
+
+        let mut registries = BTreeMap::new();
+        let mut registry_ids = BTreeSet::new();
+        let mut packet_paths = BTreeSet::new();
+        let mut total_entries: usize = 0;
+        let mut total_deps: usize = 0;
+
+        for spec in specs {
+            let dep_count = spec.validate(&limits)?;
+            let reg_id = spec.registry_id()?;
+            total_entries = bounded_add(
+                total_entries,
+                spec.entries.len(),
+                limits.max_total_entries,
+                "content total entries",
+            )?;
+            total_deps = bounded_add(
+                total_deps,
+                dep_count,
+                limits.max_total_dependencies,
+                "content total dependencies",
+            )?;
+            for path in &spec.packet_paths {
+                if !packet_paths.insert(path.clone()) {
+                    return Err(Error::Duplicate(format!(
+                        "packet path {} bound to multiple registries",
+                        path.path_id
+                    )));
+                }
+            }
+            if packet_paths.len() > limits.max_packet_paths {
+                return Err(Error::Limit("content total packet paths"));
+            }
+            if registries.insert(reg_id.clone(), spec).is_some() {
+                return Err(Error::Duplicate(reg_id.to_string()));
+            }
+            registry_ids.insert(reg_id);
+        }
+
+        // Verify cross-registry dependency closure across the declared inventory.
+        for spec in registries.values() {
+            for entry in spec.entries.values() {
+                for dep in &entry.dependencies {
+                    let target_reg = registries.get(&dep.registry).ok_or_else(|| {
+                        Error::Missing(format!(
+                            "content dependency registry {} not in inventory",
+                            dep.registry
+                        ))
+                    })?;
+                    if !target_reg.entries.contains_key(&dep.entry) {
+                        return Err(Error::Missing(format!(
+                            "content dependency {}::{} not in inventory",
+                            dep.registry, dep.entry
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            lifetime,
+            limits,
+            registries,
+            registry_ids,
+            packet_paths,
+        })
+    }
+
+    /// Explicitly construct a known-empty inventory that accepts ONLY an empty
+    /// registry sync (`to_access = []`) and refuses any synchronized registry.
+    pub fn known_empty(
+        lifetime: ContentLifetime,
+        limits: ContentTransactionLimits,
+    ) -> Result<Self> {
+        limits.validate()?;
+        Ok(Self {
+            lifetime,
+            limits,
+            registries: BTreeMap::new(),
+            registry_ids: BTreeSet::new(),
+            packet_paths: BTreeSet::new(),
+        })
+    }
+
+    pub fn lifetime(&self) -> &ContentLifetime {
+        &self.lifetime
+    }
+
+    pub fn limits(&self) -> ContentTransactionLimits {
+        self.limits
+    }
+
+    pub fn registry_ids(&self) -> &BTreeSet<Id> {
+        &self.registry_ids
+    }
+
+    pub fn registry(&self, id: &Id) -> Option<&SupportedRegistrySpec> {
+        self.registries.get(id)
+    }
+
+    pub fn packet_paths(&self) -> &BTreeSet<PacketPath> {
+        &self.packet_paths
+    }
+}
+
+/// Verified bidirectional translation record for a single registry entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslatedEntry {
+    pub id: Id,
+    pub server_id: i32,
+    pub local_id: u32,
+    pub semantic_fingerprint: u64,
+}
+
+/// Immutable, epoch- and lifetime-bound bidirectional translation table for
+/// one synchronized registry.
+///
+/// Backed by [`RegistryMap`] for numeric bijection and augmented with canonical
+/// entry identifiers, verified aliases, semantic fingerprints, and bound packet
+/// paths. Unknown server or local IDs always fail closed (no vanilla fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedRegistryTable {
+    epoch: u64,
+    lifetime: ContentLifetime,
+    domain: ContentDomain,
+    registry: Id,
+    map: RegistryMap,
+    by_local: BTreeMap<u32, TranslatedEntry>,
+    by_name: BTreeMap<Id, u32>,
+    aliases: BTreeMap<Id, Id>,
+    packet_paths: BTreeSet<PacketPath>,
+}
+
+impl PublishedRegistryTable {
+    /// Translate an inbound (server -> client) numeric ID into the verified
+    /// local entry. Fails closed on unknown IDs.
+    pub fn translate_inbound(&self, server_id: i32) -> Result<&TranslatedEntry> {
+        let local_id = self.map.to_local(server_id)?;
+        let entry = self
+            .by_local
+            .get(&local_id)
+            .ok_or_else(|| Error::Missing(format!("{} local ID {local_id}", self.registry)))?;
+        if entry.server_id != server_id {
+            return Err(Error::State("bidirectional table invariant violated"));
+        }
+        Ok(entry)
+    }
+
+    /// Translate an outbound (client -> server) numeric ID into the verified
+    /// server entry. Fails closed on unknown IDs.
+    pub fn translate_outbound(&self, local_id: u32) -> Result<&TranslatedEntry> {
+        let server_id = self.map.to_server(local_id)?;
+        let entry = self
+            .by_local
+            .get(&local_id)
+            .ok_or_else(|| Error::Missing(format!("{} local ID {local_id}", self.registry)))?;
+        if entry.server_id != server_id {
+            return Err(Error::State("bidirectional table invariant violated"));
+        }
+        Ok(entry)
+    }
+
+    /// Exact canonical name lookup (does not silently apply aliases).
+    pub fn lookup_by_name(&self, name: &Id) -> Result<&TranslatedEntry> {
+        let local_id = *self
+            .by_name
+            .get(name)
+            .ok_or_else(|| Error::Missing(format!("{} entry {name}", self.registry)))?;
+        self.by_local
+            .get(&local_id)
+            .ok_or_else(|| Error::Missing(format!("{} local ID {local_id}", self.registry)))
+    }
+
+    /// Resolve a verified server alias to its canonical target name, if present.
+    pub fn resolve_alias(&self, alias: &Id) -> Option<&Id> {
+        self.aliases.get(alias)
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn lifetime(&self) -> &ContentLifetime {
+        &self.lifetime
+    }
+
+    pub fn domain(&self) -> &ContentDomain {
+        &self.domain
+    }
+
+    pub fn registry(&self) -> &Id {
+        &self.registry
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_local.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_local.is_empty()
+    }
+
+    pub fn packet_paths(&self) -> &BTreeSet<PacketPath> {
+        &self.packet_paths
+    }
+
+    pub fn is_valid_for(&self, epoch: u64, lifetime: &ContentLifetime) -> bool {
+        self.epoch == epoch && &self.lifetime == lifetime
+    }
+}
+
+/// Complete atomically published multi-registry content view for one epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedContentSnapshot {
+    epoch: u64,
+    lifetime: ContentLifetime,
+    tables: BTreeMap<Id, PublishedRegistryTable>,
+    bound_paths: BTreeSet<PacketPath>,
+}
+
+impl PublishedContentSnapshot {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn lifetime(&self) -> &ContentLifetime {
+        &self.lifetime
+    }
+
+    pub fn table(&self, registry: &Id) -> Result<&PublishedRegistryTable> {
+        self.tables
+            .get(registry)
+            .ok_or_else(|| Error::Missing(format!("unpublished registry {registry}")))
+    }
+
+    pub fn translate_inbound(&self, registry: &Id, server_id: i32) -> Result<&TranslatedEntry> {
+        self.table(registry)?.translate_inbound(server_id)
+    }
+
+    pub fn translate_outbound(&self, registry: &Id, local_id: u32) -> Result<&TranslatedEntry> {
+        self.table(registry)?.translate_outbound(local_id)
+    }
+
+    pub fn registries(&self) -> impl Iterator<Item = &Id> {
+        self.tables.keys()
+    }
+
+    pub fn bound_paths(&self) -> &BTreeSet<PacketPath> {
+        &self.bound_paths
+    }
+}
+
+/// Transactional host packet-path consumer participating in atomic content
+/// publication.
+///
+/// Consumers participate in two-phase commit:
+/// 1. [`Self::stage`]: validate/store the incoming table for `epoch` without
+///    mutating externally visible live packet translation state.
+/// 2. [`Self::activate`]: atomically switch live translation state to the
+///    staged table for `epoch`.
+/// 3. [`Self::rollback`]: if any consumer fails or panics during `stage` or
+///    `activate`, restore the exact pre-transaction state for `epoch`.
+/// 4. [`Self::finalize_commit`]: release post-commit rollback backups once all
+///    bound consumers have activated for `epoch`.
+/// 5. [`Self::revoke_epoch`]: on disconnect, reconfigure, lifetime rotation, or
+///    later-stage task failure, tear down published state for `epoch`.
+///
+/// # Non-panicking teardown contract
+/// Implementations MUST NOT panic inside [`Self::rollback`],
+/// [`Self::finalize_commit`], or [`Self::revoke_epoch`] (especially `rollback`,
+/// which runs inside [`Drop`] during unwind). Consumers should also ignore
+/// `revoke_epoch` or `finalize_commit` calls for unknown epochs.
+pub trait ContentPacketPathConsumer {
+    fn path(&self) -> &PacketPath;
+    fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()>;
+    fn activate(&mut self, epoch: u64) -> Result<()>;
+    fn rollback(&mut self, epoch: u64);
+    fn finalize_commit(&mut self, _epoch: u64) {}
+    fn revoke_epoch(&mut self, epoch: u64);
+    fn active_epoch(&self) -> Option<u64>;
+    fn has_staged(&self) -> bool {
+        false
+    }
+}
+
+/// Concrete transactional in-memory packet-path endpoint implementing
+/// [`ContentPacketPathConsumer`].
+///
+/// Enforces direction (`Inbound` vs `Outbound`), exact epoch and lifetime match,
+/// two-phase staging/activation, exact rollback to prior state, and fail-closed
+/// translation when unpublished or revoked.
+#[derive(Debug, Clone)]
+pub struct PacketPathEndpoint {
+    path: PacketPath,
+    active: Option<PublishedRegistryTable>,
+    staged: Option<PublishedRegistryTable>,
+    rollback_backup: Option<(u64, Option<PublishedRegistryTable>)>,
+}
+
+impl PacketPathEndpoint {
+    pub fn new(path: PacketPath) -> Self {
+        Self {
+            path,
+            active: None,
+            staged: None,
+            rollback_backup: None,
+        }
+    }
+
+    pub fn active_table(&self) -> Option<&PublishedRegistryTable> {
+        self.active.as_ref()
+    }
+
+    pub fn has_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    /// Translate an inbound server numeric ID on an `Inbound` endpoint for the
+    /// exact active epoch and lifetime.
+    pub fn translate_inbound(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        server_id: i32,
+    ) -> Result<&TranslatedEntry> {
+        if self.path.direction != PacketDirection::Inbound {
+            return Err(Error::State("inbound translation called on outbound path"));
+        }
+        let table = self
+            .active
+            .as_ref()
+            .ok_or(Error::State("packet path has no published content"))?;
+        if !table.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State("packet path epoch or lifetime mismatch"));
+        }
+        table.translate_inbound(server_id)
+    }
+
+    /// Translate an outbound local numeric ID on an `Outbound` endpoint for the
+    /// exact active epoch and lifetime.
+    pub fn translate_outbound(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        local_id: u32,
+    ) -> Result<&TranslatedEntry> {
+        if self.path.direction != PacketDirection::Outbound {
+            return Err(Error::State("outbound translation called on inbound path"));
+        }
+        let table = self
+            .active
+            .as_ref()
+            .ok_or(Error::State("packet path has no published content"))?;
+        if !table.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State("packet path epoch or lifetime mismatch"));
+        }
+        table.translate_outbound(local_id)
+    }
+}
+
+impl ContentPacketPathConsumer for PacketPathEndpoint {
+    fn path(&self) -> &PacketPath {
+        &self.path
+    }
+
+    fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+        if epoch == 0 || table.epoch() != epoch {
+            return Err(Error::State("staged table epoch mismatch"));
+        }
+        if table.domain() != &self.path.domain {
+            return Err(Error::Invalid("staged table domain mismatch"));
+        }
+        if !table.packet_paths().contains(&self.path) {
+            return Err(Error::Invalid("packet path not authorized by table"));
+        }
+        if self.staged.is_some() {
+            return Err(Error::State("packet path already has staged transaction"));
+        }
+        self.staged = Some(table.clone());
+        Ok(())
+    }
+
+    fn activate(&mut self, epoch: u64) -> Result<()> {
+        match self.staged.as_ref() {
+            None => return Err(Error::State("no staged table to activate")),
+            Some(staged) if staged.epoch() != epoch => {
+                return Err(Error::State("activate epoch mismatch"));
+            }
+            Some(_) => {}
+        }
+        let staged = self
+            .staged
+            .take()
+            .ok_or(Error::State("no staged table to activate"))?;
+        let previous = self.active.replace(staged);
+        self.rollback_backup = Some((epoch, previous));
+        Ok(())
+    }
+
+    fn rollback(&mut self, epoch: u64) {
+        if self.staged.as_ref().is_some_and(|t| t.epoch() == epoch) {
+            self.staged = None;
+        }
+        if let Some((backup_epoch, previous)) = self.rollback_backup.take() {
+            if backup_epoch == epoch {
+                self.active = previous;
+            } else {
+                // Preserve unrelated backup if epoch does not match.
+                self.rollback_backup = Some((backup_epoch, previous));
+            }
+        } else if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+            self.active = None;
+        }
+    }
+
+    fn finalize_commit(&mut self, epoch: u64) {
+        if self
+            .rollback_backup
+            .as_ref()
+            .is_some_and(|(e, _)| *e == epoch)
+        {
+            self.rollback_backup = None;
+        }
+    }
+
+    fn revoke_epoch(&mut self, epoch: u64) {
+        if self.staged.as_ref().is_some_and(|t| t.epoch() == epoch) {
+            self.staged = None;
+        }
+        if self
+            .rollback_backup
+            .as_ref()
+            .is_some_and(|(e, _)| *e == epoch)
+        {
+            self.rollback_backup = None;
+        }
+        if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+            self.active = None;
+        }
+    }
+
+    fn active_epoch(&self) -> Option<u64> {
+        self.active.as_ref().map(PublishedRegistryTable::epoch)
+    }
+
+    fn has_staged(&self) -> bool {
+        self.staged.is_some()
+    }
+}
+
+/// Lifecycle state of [`ContentTransactionHost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentTransactionState {
+    Ready,
+    Published,
+    Revoked,
+    Poisoned,
+}
+
+/// Validated, immutable batch prepared by [`ContentTransactionHost::validate_content`]
+/// and atomically published by [`ContentTransactionHost::commit_atomically`].
+#[derive(Debug)]
+#[must_use = "commit through ContentTransactionHost::commit_atomically or drop cleanly"]
+pub struct PreparedContentBatch {
+    host_id: u64,
+    epoch: u64,
+    lifetime: ContentLifetime,
+    tables: BTreeMap<Id, PublishedRegistryTable>,
+    bindings: Vec<(PacketPath, Id)>,
+}
+
+impl PreparedContentBatch {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn lifetime(&self) -> &ContentLifetime {
+        &self.lifetime
+    }
+
+    pub fn registry_count(&self) -> usize {
+        self.tables.len()
+    }
+
+    pub fn binding_count(&self) -> usize {
+        self.bindings.len()
+    }
+}
+
+/// Drop guard guaranteeing deterministic reverse-order rollback across all
+/// touched packet-path consumers on error or unwinding panic.
+struct CommitRollbackGuard<'a> {
+    host: &'a mut ContentTransactionHost,
+    epoch: u64,
+    touched: Vec<PacketPath>,
+    committed: bool,
+}
+
+impl<'a> CommitRollbackGuard<'a> {
+    fn new(host: &'a mut ContentTransactionHost, epoch: u64) -> Self {
+        Self {
+            host,
+            epoch,
+            touched: Vec::new(),
+            committed: false,
+        }
+    }
+
+    fn record_touched(&mut self, path: PacketPath) {
+        if !self.touched.contains(&path) {
+            self.touched.push(path);
+        }
+    }
+
+    fn disarm(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for CommitRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for path in self.touched.iter().rev() {
+            if let Some(consumer) = self.host.consumers.get_mut(path) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    consumer.rollback(self.epoch);
+                }));
+            }
+        }
+        self.host.active_snapshot = None;
+        self.host.revoked_epochs.insert(self.epoch);
+        self.host.state = ContentTransactionState::Poisoned;
+    }
+}
+
+/// Real host-owned content transaction coordinator implementing
+/// [`RegistrySyncHost`].
+///
+/// There is deliberately no `Default` implementation. Callers must construct
+/// either [`ContentTransactionHost::unavailable`] (which always fails closed)
+/// or [`ContentTransactionHost::new`] with a validated
+/// [`SupportedContentInventory`] and exact 1-to-1 live
+/// [`ContentPacketPathConsumer`] bindings for every declared inbound and
+/// outbound packet path.
+pub struct ContentTransactionHost {
+    host_id: u64,
+    inventory_state: ContentInventoryState,
+    current_lifetime: Option<ContentLifetime>,
+    consumers: BTreeMap<PacketPath, Box<dyn ContentPacketPathConsumer>>,
+    state: ContentTransactionState,
+    failure: Option<Error>,
+    active_snapshot: Option<PublishedContentSnapshot>,
+    revoked_epochs: BTreeSet<u64>,
+}
+
+impl ContentTransactionHost {
+    /// Construct an explicitly unavailable host. Refuses all registry sync
+    /// offers, validation, and commits (even for empty tasks).
+    pub fn unavailable(reason: ContentInventoryUnavailableReason) -> Self {
+        Self {
+            host_id: NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed),
+            inventory_state: ContentInventoryState::Unavailable(reason),
+            current_lifetime: None,
+            consumers: BTreeMap::new(),
+            state: ContentTransactionState::Ready,
+            failure: None,
+            active_snapshot: None,
+            revoked_epochs: BTreeSet::new(),
+        }
+    }
+
+    /// Construct a host backed by a validated [`SupportedContentInventory`] and
+    /// exact 1-to-1 live [`ContentPacketPathConsumer`] instances for every
+    /// declared packet path.
+    pub fn new(
+        inventory: SupportedContentInventory,
+        consumers: Vec<Box<dyn ContentPacketPathConsumer>>,
+    ) -> Result<Self> {
+        let mut consumer_map = BTreeMap::new();
+        for consumer in consumers {
+            if consumer.active_epoch().is_some() || consumer.has_staged() {
+                return Err(Error::State(
+                    "packet path consumer already has active or staged state",
+                ));
+            }
+            let path = consumer.path().clone();
+            if !inventory.packet_paths().contains(&path) {
+                return Err(Error::Invalid(
+                    "packet path consumer not declared in supported content inventory",
+                ));
+            }
+            if consumer_map.insert(path.clone(), consumer).is_some() {
+                return Err(Error::Duplicate(format!(
+                    "duplicate packet path consumer {}",
+                    path.path_id
+                )));
+            }
+        }
+        for declared in inventory.packet_paths() {
+            if !consumer_map.contains_key(declared) {
+                return Err(Error::Missing(format!(
+                    "missing packet path consumer for {}",
+                    declared.path_id
+                )));
+            }
+        }
+        let lifetime = inventory.lifetime().clone();
+        Ok(Self {
+            host_id: NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed),
+            inventory_state: ContentInventoryState::Known(Box::new(inventory)),
+            current_lifetime: Some(lifetime),
+            consumers: consumer_map,
+            state: ContentTransactionState::Ready,
+            failure: None,
+            active_snapshot: None,
+            revoked_epochs: BTreeSet::new(),
+        })
+    }
+
+    pub fn inventory_state(&self) -> &ContentInventoryState {
+        &self.inventory_state
+    }
+
+    pub fn state(&self) -> ContentTransactionState {
+        self.state
+    }
+
+    pub fn failure(&self) -> Option<&Error> {
+        self.failure.as_ref()
+    }
+
+    pub fn current_lifetime(&self) -> Option<&ContentLifetime> {
+        self.current_lifetime.as_ref()
+    }
+
+    /// Returns true ONLY when the host is in [`ContentTransactionState::Published`]
+    /// and its active snapshot matches the current live [`ContentLifetime`].
+    pub fn is_published(&self) -> bool {
+        self.state == ContentTransactionState::Published
+            && self.active_snapshot.as_ref().is_some_and(|snap| {
+                self.current_lifetime
+                    .as_ref()
+                    .is_some_and(|live| live == snap.lifetime())
+            })
+    }
+
+    /// Active published snapshot, if currently published and lifetime-valid.
+    pub fn active_snapshot(&self) -> Option<&PublishedContentSnapshot> {
+        if self.is_published() {
+            self.active_snapshot.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Inspect a bound packet-path consumer by path.
+    pub fn consumer(&self, path: &PacketPath) -> Option<&dyn ContentPacketPathConsumer> {
+        self.consumers.get(path).map(AsRef::as_ref)
+    }
+
+    /// Rotate the host's live [`ContentLifetime`]. Any change to the lifetime
+    /// (generation, profile ID, or baseline) immediately revokes any active
+    /// consumers and poisons this host so stale mappings cannot survive a
+    /// profile reload.
+    pub fn rotate_lifetime(&mut self, new_lifetime: ContentLifetime) {
+        if matches!(self.inventory_state, ContentInventoryState::Unavailable(_)) {
+            self.state = ContentTransactionState::Poisoned;
+            self.failure
+                .get_or_insert(Error::State("content lifetime rotated"));
+            return;
+        }
+        let changed = self
+            .current_lifetime
+            .as_ref()
+            .is_none_or(|live| live != &new_lifetime);
+        self.current_lifetime = Some(new_lifetime);
+        if changed {
+            if let Some(snap) = self.active_snapshot.take() {
+                let epoch = snap.epoch();
+                self.revoke_consumers_for_paths(epoch, snap.bound_paths());
+                self.revoked_epochs.insert(epoch);
+            }
+            self.state = ContentTransactionState::Poisoned;
+            self.failure
+                .get_or_insert(Error::State("content lifetime rotated"));
+        }
+    }
+
+    /// Cleanly revoke any active epoch across all bound consumers and prevent
+    /// reuse of this host instance.
+    pub fn close(&mut self) {
+        if let Some(snap) = self.active_snapshot.take() {
+            let epoch = snap.epoch();
+            self.revoke_consumers_for_paths(epoch, snap.bound_paths());
+            self.revoked_epochs.insert(epoch);
+        }
+        if self.state != ContentTransactionState::Poisoned {
+            self.state = ContentTransactionState::Revoked;
+        }
+    }
+
+    /// Revoke a specific epoch at most once across consumers bound for that epoch.
+    ///
+    /// - Epochs that were never staged or activated (for example, pre-commit
+    ///   validation refusals) are marked revoked on the host without fanning out
+    ///   `revoke_epoch` to untouched consumers.
+    /// - Revoking an unrelated epoch while another epoch is currently `Published`
+    ///   marks the unrelated epoch revoked without desynchronizing or tearing
+    ///   down the active published epoch.
+    pub fn revoke_epoch(&mut self, epoch: u64) {
+        let active_paths = if self
+            .active_snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.epoch() == epoch)
+        {
+            self.active_snapshot.take().map(|snap| snap.bound_paths)
+        } else {
+            None
+        };
+        let was_active = active_paths.is_some();
+        if self.revoked_epochs.insert(epoch) {
+            if let Some(paths) = active_paths {
+                if !paths.is_empty() {
+                    self.revoke_consumers_for_paths(epoch, &paths);
+                }
+            }
+        }
+        if was_active && self.state != ContentTransactionState::Poisoned {
+            self.state = ContentTransactionState::Revoked;
+        }
+    }
+
+    fn revoke_consumers_for_paths(&mut self, epoch: u64, paths: &BTreeSet<PacketPath>) {
+        for path in paths {
+            if let Some(consumer) = self.consumers.get_mut(path) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    consumer.revoke_epoch(epoch);
+                }));
+            }
+        }
+    }
+
+    fn known_inventory_checked(&self) -> Result<&SupportedContentInventory> {
+        match &self.inventory_state {
+            ContentInventoryState::Unavailable(_) => {
+                Err(Error::State("host content inventory is unavailable"))
+            }
+            ContentInventoryState::Known(inventory) => {
+                if self.current_lifetime.as_ref() != Some(inventory.lifetime()) {
+                    return Err(Error::State("host content lifetime rotated or mismatched"));
+                }
+                Ok(inventory)
+            }
+        }
+    }
+}
+
+impl Drop for ContentTransactionHost {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl RegistrySyncHost for ContentTransactionHost {
+    type Prepared = PreparedContentBatch;
+
+    fn supported_registries(&self) -> Result<&BTreeSet<Id>> {
+        if self.state != ContentTransactionState::Ready {
+            return Err(Error::State("content transaction host is not ready"));
+        }
+        let inventory = self.known_inventory_checked()?;
+        Ok(inventory.registry_ids())
+    }
+
+    fn validate_content(
+        &self,
+        epoch: u64,
+        snapshots: &BTreeMap<Id, Snapshot>,
+    ) -> Result<Self::Prepared> {
+        if self.state != ContentTransactionState::Ready {
+            return Err(Error::State("content transaction host is not ready"));
+        }
+        if epoch == 0 {
+            return Err(Error::Invalid("content transaction epoch must be non-zero"));
+        }
+        if self.revoked_epochs.contains(&epoch) {
+            return Err(Error::State("content transaction epoch already revoked"));
+        }
+        let inventory = self.known_inventory_checked()?;
+        let limits = inventory.limits();
+        if snapshots.len() > limits.max_registries {
+            return Err(Error::Limit("content transaction registries"));
+        }
+
+        // 1. Every required registry declared by the host must be present.
+        for (reg_id, spec) in &inventory.registries {
+            if spec.required && !snapshots.contains_key(reg_id) {
+                return Err(Error::Missing(format!(
+                    "required content registry {reg_id} missing from sync"
+                )));
+            }
+        }
+
+        // 2. Collect synced canonical entry sets per registry for cross-registry
+        //    dependency closure validation.
+        let mut synced_entries: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        let mut tables = BTreeMap::new();
+        let mut bindings = Vec::new();
+        let mut total_entries: usize = 0;
+
+        for (reg_key, snapshot) in snapshots {
+            if reg_key != &snapshot.registry {
+                return Err(Error::Invalid("snapshot registry key mismatch"));
+            }
+            let spec = inventory.registry(reg_key).ok_or_else(|| {
+                Error::UnsupportedTask(format!("unsupported content registry {reg_key}"))
+            })?;
+            total_entries = bounded_add(
+                total_entries,
+                snapshot.ids.len(),
+                limits.max_total_entries,
+                "content transaction total entries",
+            )?;
+
+            // Enforce both-way live consumer coverage for this registry.
+            let mut has_inbound_consumer = false;
+            let mut has_outbound_consumer = false;
+            for path in &spec.packet_paths {
+                if !self.consumers.contains_key(path) {
+                    return Err(Error::Missing(format!(
+                        "missing live consumer for packet path {}",
+                        path.path_id
+                    )));
+                }
+                match path.direction {
+                    PacketDirection::Inbound => has_inbound_consumer = true,
+                    PacketDirection::Outbound => has_outbound_consumer = true,
+                }
+                bindings.push((path.clone(), reg_key.clone()));
+            }
+            if !has_inbound_consumer || !has_outbound_consumer {
+                return Err(Error::Invalid(
+                    "registry lacks both inbound and outbound live consumers",
+                ));
+            }
+
+            // Validate every server entry against host semantic inventory.
+            let mut local_ids = BTreeMap::new();
+            let mut entry_names = BTreeSet::new();
+            for name in snapshot.ids.values() {
+                let entry_spec = spec.entries.get(name).ok_or_else(|| {
+                    Error::UnsupportedTask(format!("unsupported content entry {reg_key}::{name}"))
+                })?;
+                if !entry_spec.inbound_supported || !entry_spec.outbound_supported {
+                    return Err(Error::UnsupportedTask(format!(
+                        "one-way content entry refused: {reg_key}::{name}"
+                    )));
+                }
+                local_ids.insert(name.clone(), entry_spec.local_id);
+                entry_names.insert(name.clone());
+            }
+
+            // Validate aliases strictly against AliasPolicy.
+            match &spec.alias_policy {
+                AliasPolicy::RejectAll => {
+                    if !snapshot.aliases.is_empty() {
+                        return Err(Error::UnsupportedTask(format!(
+                            "unapproved registry aliases in {reg_key}"
+                        )));
+                    }
+                }
+                AliasPolicy::ExplicitMap(allowed) => {
+                    for (from, to) in &snapshot.aliases {
+                        let expected_target = allowed.get(from).ok_or_else(|| {
+                            Error::UnsupportedTask(format!("unapproved alias {from} in {reg_key}"))
+                        })?;
+                        if expected_target != to {
+                            return Err(Error::Invalid("alias target does not match host policy"));
+                        }
+                        if !entry_names.contains(to) {
+                            return Err(Error::Missing(format!(
+                                "alias target {to} missing from synced {reg_key}"
+                            )));
+                        }
+                    }
+                }
+            }
+
+            // Build atomic bidirectional numeric map and verify full bijection.
+            let map = RegistryMap::build(snapshot, &local_ids)?;
+            let mut by_local = BTreeMap::new();
+            let mut by_name = BTreeMap::new();
+            for (&server_id, name) in &snapshot.ids {
+                let entry_spec = &spec.entries[name];
+                let local_id = map.to_local(server_id)?;
+                if local_id != entry_spec.local_id || map.to_server(local_id)? != server_id {
+                    return Err(Error::State("bidirectional map verification failed"));
+                }
+                by_local.insert(
+                    local_id,
+                    TranslatedEntry {
+                        id: name.clone(),
+                        server_id,
+                        local_id,
+                        semantic_fingerprint: entry_spec.semantic_fingerprint,
+                    },
+                );
+                by_name.insert(name.clone(), local_id);
+            }
+
+            synced_entries.insert(reg_key.clone(), entry_names);
+            tables.insert(
+                reg_key.clone(),
+                PublishedRegistryTable {
+                    epoch,
+                    lifetime: inventory.lifetime().clone(),
+                    domain: spec.domain.clone(),
+                    registry: reg_key.clone(),
+                    map,
+                    by_local,
+                    by_name,
+                    aliases: snapshot.aliases.clone(),
+                    packet_paths: spec.packet_paths.clone(),
+                },
+            );
+        }
+
+        // 3. Validate cross-registry semantic dependency closure against the
+        //    actual synced server snapshots.
+        for (reg_key, entry_names) in &synced_entries {
+            let spec = &inventory.registries[reg_key];
+            for name in entry_names {
+                let entry_spec = &spec.entries[name];
+                for dep in &entry_spec.dependencies {
+                    let dep_entries = synced_entries.get(&dep.registry).ok_or_else(|| {
+                        Error::Missing(format!(
+                            "synced {reg_key}::{name} requires unsynced registry {}",
+                            dep.registry
+                        ))
+                    })?;
+                    if !dep_entries.contains(&dep.entry) {
+                        return Err(Error::Missing(format!(
+                            "synced {reg_key}::{name} requires missing entry {}::{}",
+                            dep.registry, dep.entry
+                        )));
+                    }
+                }
+            }
+        }
+
+        bindings.sort();
+        Ok(PreparedContentBatch {
+            host_id: self.host_id,
+            epoch,
+            lifetime: inventory.lifetime().clone(),
+            tables,
+            bindings,
+        })
+    }
+
+    fn commit_atomically(&mut self, epoch: u64, prepared: Self::Prepared) -> Result<()> {
+        if self.state != ContentTransactionState::Ready {
+            return Err(Error::State("content transaction host is not ready"));
+        }
+        if prepared.host_id != self.host_id {
+            self.state = ContentTransactionState::Poisoned;
+            let err = Error::State("prepared content batch belongs to a different host");
+            self.failure.get_or_insert(err.clone());
+            return Err(err);
+        }
+        if epoch == 0 || prepared.epoch != epoch {
+            self.state = ContentTransactionState::Poisoned;
+            let err = Error::State("prepared content batch epoch mismatch");
+            self.failure.get_or_insert(err.clone());
+            return Err(err);
+        }
+        if self.revoked_epochs.contains(&epoch) {
+            self.state = ContentTransactionState::Poisoned;
+            let err = Error::State("content transaction epoch already revoked");
+            self.failure.get_or_insert(err.clone());
+            return Err(err);
+        }
+        if self.current_lifetime.as_ref() != Some(&prepared.lifetime) {
+            self.state = ContentTransactionState::Poisoned;
+            let err = Error::State("content lifetime rotated before commit");
+            self.failure.get_or_insert(err.clone());
+            return Err(err);
+        }
+
+        let PreparedContentBatch {
+            host_id: _,
+            epoch: batch_epoch,
+            lifetime,
+            tables,
+            bindings,
+        } = prepared;
+
+        let mut guard = CommitRollbackGuard::new(self, batch_epoch);
+
+        // Phase 1: stage every bound inbound and outbound consumer.
+        for (path, reg_id) in &bindings {
+            let table = match tables.get(reg_id) {
+                Some(table) => table,
+                None => {
+                    let err = Error::State("prepared table missing during stage");
+                    guard.host.failure.get_or_insert(err.clone());
+                    return Err(err);
+                }
+            };
+            if guard.host.consumers.contains_key(path) {
+                guard.record_touched(path.clone());
+            }
+            let result = match guard.host.consumers.get_mut(path) {
+                Some(consumer) => consumer.stage(batch_epoch, table),
+                None => Err(Error::Missing(format!(
+                    "consumer missing during stage for {}",
+                    path.path_id
+                ))),
+            };
+            if let Err(err) = result {
+                guard.host.failure.get_or_insert(err.clone());
+                return Err(err);
+            }
+        }
+
+        // Phase 2: activate every staged consumer atomically.
+        for (path, _) in &bindings {
+            let result = match guard.host.consumers.get_mut(path) {
+                Some(consumer) => consumer.activate(batch_epoch),
+                None => Err(Error::Missing(format!(
+                    "consumer missing during activate for {}",
+                    path.path_id
+                ))),
+            };
+            if let Err(err) = result {
+                guard.host.failure.get_or_insert(err.clone());
+                return Err(err);
+            }
+        }
+
+        let bound_paths: BTreeSet<PacketPath> =
+            bindings.into_iter().map(|(path, _)| path).collect();
+        let finalize_paths = bound_paths.clone();
+        guard.host.active_snapshot = Some(PublishedContentSnapshot {
+            epoch: batch_epoch,
+            lifetime,
+            tables,
+            bound_paths,
+        });
+        guard.host.state = ContentTransactionState::Published;
+        guard.disarm();
+        let mut finalize_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        for path in &finalize_paths {
+            if let Some(consumer) = self.consumers.get_mut(path) {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    consumer.finalize_commit(batch_epoch);
+                })) {
+                    finalize_panic = Some(payload);
+                    break;
+                }
+            }
+        }
+        if let Some(payload) = finalize_panic {
+            self.active_snapshot = None;
+            self.revoke_consumers_for_paths(batch_epoch, &finalize_paths);
+            self.revoked_epochs.insert(batch_epoch);
+            self.state = ContentTransactionState::Poisoned;
+            std::panic::resume_unwind(payload);
+        }
+        Ok(())
+    }
+
+    fn clear_epoch(&mut self, epoch: u64) {
+        self.revoke_epoch(epoch);
+        if self.state != ContentTransactionState::Published {
+            self.close();
+        }
+    }
+}

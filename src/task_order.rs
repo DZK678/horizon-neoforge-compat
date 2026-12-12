@@ -242,8 +242,8 @@ impl<H: RegistrySyncHost> SyncRegistriesAdapter for RegistrySync<H> {
         Ok(ack.body().to_vec())
     }
     fn poison_on_close(&mut self) {
-        // RegistrySync has no separate clear_epoch callback; explicit poison
-        // drops staged/expected state and prevents reuse after teardown.
+        // Explicit poison invokes RegistrySyncHost::clear_epoch, drops
+        // staged/expected state, and prevents reuse after teardown.
         RegistrySync::poison(self);
     }
 }
