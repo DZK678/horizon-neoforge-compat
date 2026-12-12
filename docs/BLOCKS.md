@@ -1,0 +1,67 @@
+# Bidirectional semantic block, state, chunk, and palette translation (`GOAL.md` step 21, `blocks`)
+
+Targets exact baseline MC 1.21.1 / protocol 767 / NeoForge 21.1.248 only.
+
+## Overview (`src/blocks.rs`)
+
+Implements host-attested, fail-closed bidirectional block, block-state,
+paletted-container, chunk-section, and block-packet translation plugged directly
+into Step 19's transactional content publication coordinator
+(`ContentTransactionHost` and `ContentPacketPathConsumer` in
+`src/content_transaction.rs`):
+
+- **Block and property schemas (`BlockProperty`, `BlockDefinition`, `BlockCatalog`)**:
+  - Validates property names and distinct ordered values, enforces Cartesian
+    state-count ceilings (`MAX_STATES_PER_BLOCK`, `MAX_TOTAL_BLOCK_STATES`),
+    disjoint local state ID ranges, and unique block IDs.
+  - Computes a deterministic non-zero 64-bit `semantic_fingerprint` binding the
+    block ID, air semantics, optional block entity type, and exact property
+    schema, and converts directly into Step 19 `ContentEntrySpec::both_ways`.
+- **Bidirectional compiled state tables (`ServerStateLayout`, `BlockStateTable`)**:
+  - Supports both standard MC 1.21.1 / NeoForge 21.1.248 contiguous state
+    allocation ordered by synchronized `server_block_id`
+    (`ServerStateLayout::ContiguousByServerBlockId`) and explicit per-block
+    server state bases with optional property/value permutations
+    (`ServerStateLayout::Explicit`).
+  - Compiles and validates every published block against `BlockCatalog` and its
+    attested `semantic_fingerprint`; fails closed on unknown server/local block
+    or state IDs, gaps, negative IDs, or property/value mismatches (never
+    falling back to air or passing raw IDs through).
+- **Minecraft 1.21.1 `PalettedContainer` (`SingleValued`, `Indirect`, `Direct`)**:
+  - Exact non-spanning 64-bit bit-packed storage for both `SECTION_STATES`
+    (4096 entries) and `SECTION_BIOMES` (64 entries).
+  - Translates `SingleValued`, `Indirect` (1..=8 bits for blocks, 1..=3 for
+    biomes, validating every packed index against palette length and every
+    palette entry against the table), and `Direct` (>=9 bits for blocks, >=4
+    for biomes, dynamically retargeting bit width between server and local
+    global state ranges) in both directions.
+- **Chunk sections, chunk columns, and block entities (`LevelChunkSection`, `ChunkBlockEntity`, `ChunkSectionColumn`)**:
+  - Atomically translates multi-section chunks, recomputing
+    `non_empty_block_count` from translated `is_air` semantics, optionally
+    translating biomes, and translating `ChunkBlockEntity` type IDs with bounded
+    network NBT root-tag validation. Any single unsupported state, biome, or
+    block entity fails the entire chunk translation closed.
+- **Protocol 767 block packets (both directions)**:
+  - `BlockPos` and `SectionPos` exact signed 64-bit packed codecs.
+  - `BlockUpdatePacket`, `SectionBlocksUpdatePacket` (`VarLong` entries),
+    `BlockEventPacket` (`minecraft:block` IDs), `BlockEntityDataPacket`,
+    `UseItemOnPacket` (with finite `[0.0, 1.0]` cursor validation), and
+    `PlayerBlockActionPacket`.
+- **Transactional Step 19 packet-path consumers (`BlockPathConsumer`, `SharedBlockPathConsumer`)**:
+  - Compiles `BlockStateTable` during `stage` so any catalog or fingerprint
+    mismatch aborts the Step 19 transaction and rolls back all consumers before
+    `CompletionAcknowledgment` is emitted.
+  - Enforces `PacketDirection` (`Inbound` vs `Outbound`), exact epoch, and
+    exact `ContentLifetime`, and revokes immediately on `rotate_lifetime` or
+    epoch teardown.
+
+## Scope and limits
+
+- Core block/state/chunk/palette module (`src/blocks.rs`), integration tests
+  (`tests/blocks.rs`), and `pub mod blocks;` in `src/lib.rs`.
+- Does **not** touch item/component, entity/serializer, recipe/tag/menu, or
+  resource-pack modules (Steps 20, 22–24).
+- Both production finish refusals (`Loader::finish_configuration`,
+  `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
+  latch) and all default opt-outs remain completely unchanged. Offline
+  deterministic tests only; no Minecraft server was started. **CANNOT JOIN.**
