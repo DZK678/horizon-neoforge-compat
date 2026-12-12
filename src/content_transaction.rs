@@ -852,6 +852,9 @@ pub trait ContentPacketPathConsumer {
     fn finalize_commit(&mut self, _epoch: u64) {}
     fn revoke_epoch(&mut self, epoch: u64);
     fn active_epoch(&self) -> Option<u64>;
+    fn has_staged(&self) -> bool {
+        false
+    }
 }
 
 /// Concrete transactional in-memory packet-path endpoint implementing
@@ -1013,6 +1016,10 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
     fn active_epoch(&self) -> Option<u64> {
         self.active.as_ref().map(PublishedRegistryTable::epoch)
     }
+
+    fn has_staged(&self) -> bool {
+        self.staged.is_some()
+    }
 }
 
 /// Lifecycle state of [`ContentTransactionHost`].
@@ -1074,11 +1081,6 @@ impl<'a> CommitRollbackGuard<'a> {
     }
 
     fn record_touched(&mut self, path: PacketPath) {
-        self.host
-            .touched_epochs
-            .entry(self.epoch)
-            .or_default()
-            .insert(path.clone());
         if !self.touched.contains(&path) {
             self.touched.push(path);
         }
@@ -1102,7 +1104,6 @@ impl Drop for CommitRollbackGuard<'_> {
             }
         }
         self.host.active_snapshot = None;
-        self.host.touched_epochs.remove(&self.epoch);
         self.host.revoked_epochs.insert(self.epoch);
         self.host.state = ContentTransactionState::Poisoned;
     }
@@ -1125,7 +1126,6 @@ pub struct ContentTransactionHost {
     state: ContentTransactionState,
     failure: Option<Error>,
     active_snapshot: Option<PublishedContentSnapshot>,
-    touched_epochs: BTreeMap<u64, BTreeSet<PacketPath>>,
     revoked_epochs: BTreeSet<u64>,
 }
 
@@ -1141,7 +1141,6 @@ impl ContentTransactionHost {
             state: ContentTransactionState::Ready,
             failure: None,
             active_snapshot: None,
-            touched_epochs: BTreeMap::new(),
             revoked_epochs: BTreeSet::new(),
         }
     }
@@ -1155,9 +1154,9 @@ impl ContentTransactionHost {
     ) -> Result<Self> {
         let mut consumer_map = BTreeMap::new();
         for consumer in consumers {
-            if consumer.active_epoch().is_some() {
+            if consumer.active_epoch().is_some() || consumer.has_staged() {
                 return Err(Error::State(
-                    "packet path consumer already has an active epoch",
+                    "packet path consumer already has active or staged state",
                 ));
             }
             let path = consumer.path().clone();
@@ -1190,7 +1189,6 @@ impl ContentTransactionHost {
             state: ContentTransactionState::Ready,
             failure: None,
             active_snapshot: None,
-            touched_epochs: BTreeMap::new(),
             revoked_epochs: BTreeSet::new(),
         })
     }
@@ -1255,7 +1253,6 @@ impl ContentTransactionHost {
         if changed {
             if let Some(snap) = self.active_snapshot.take() {
                 let epoch = snap.epoch();
-                self.touched_epochs.remove(&epoch);
                 self.revoke_consumers_for_paths(epoch, snap.bound_paths());
                 self.revoked_epochs.insert(epoch);
             }
@@ -1270,7 +1267,6 @@ impl ContentTransactionHost {
     pub fn close(&mut self) {
         if let Some(snap) = self.active_snapshot.take() {
             let epoch = snap.epoch();
-            self.touched_epochs.remove(&epoch);
             self.revoke_consumers_for_paths(epoch, snap.bound_paths());
             self.revoked_epochs.insert(epoch);
         }
@@ -1298,17 +1294,11 @@ impl ContentTransactionHost {
             None
         };
         let was_active = active_paths.is_some();
-        let touched_paths = self.touched_epochs.remove(&epoch);
         if self.revoked_epochs.insert(epoch) {
-            let mut paths = BTreeSet::new();
-            if let Some(p) = active_paths {
-                paths.extend(p);
-            }
-            if let Some(p) = touched_paths {
-                paths.extend(p);
-            }
-            if !paths.is_empty() {
-                self.revoke_consumers_for_paths(epoch, &paths);
+            if let Some(paths) = active_paths {
+                if !paths.is_empty() {
+                    self.revoke_consumers_for_paths(epoch, &paths);
+                }
             }
         }
         if was_active && self.state != ContentTransactionState::Poisoned {
@@ -1398,7 +1388,6 @@ impl RegistrySyncHost for ContentTransactionHost {
             if reg_key != &snapshot.registry {
                 return Err(Error::Invalid("snapshot registry key mismatch"));
             }
-            snapshot.validate()?;
             let spec = inventory.registry(reg_key).ok_or_else(|| {
                 Error::UnsupportedTask(format!("unsupported content registry {reg_key}"))
             })?;
@@ -1564,13 +1553,13 @@ impl RegistrySyncHost for ContentTransactionHost {
         if self.revoked_epochs.contains(&epoch) {
             self.state = ContentTransactionState::Poisoned;
             let err = Error::State("content transaction epoch already revoked");
-            self.failure = Some(err.clone());
+            self.failure.get_or_insert(err.clone());
             return Err(err);
         }
         if self.current_lifetime.as_ref() != Some(&prepared.lifetime) {
             self.state = ContentTransactionState::Poisoned;
             let err = Error::State("content lifetime rotated before commit");
-            self.failure = Some(err.clone());
+            self.failure.get_or_insert(err.clone());
             return Err(err);
         }
 
@@ -1590,7 +1579,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                 Some(table) => table,
                 None => {
                     let err = Error::State("prepared table missing during stage");
-                    guard.host.failure = Some(err.clone());
+                    guard.host.failure.get_or_insert(err.clone());
                     return Err(err);
                 }
             };
@@ -1605,7 +1594,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                 ))),
             };
             if let Err(err) = result {
-                guard.host.failure = Some(err.clone());
+                guard.host.failure.get_or_insert(err.clone());
                 return Err(err);
             }
         }
@@ -1620,7 +1609,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                 ))),
             };
             if let Err(err) = result {
-                guard.host.failure = Some(err.clone());
+                guard.host.failure.get_or_insert(err.clone());
                 return Err(err);
             }
         }
@@ -1649,7 +1638,6 @@ impl RegistrySyncHost for ContentTransactionHost {
         }
         if let Some(payload) = finalize_panic {
             self.active_snapshot = None;
-            self.touched_epochs.remove(&batch_epoch);
             self.revoke_consumers_for_paths(batch_epoch, &finalize_paths);
             self.revoked_epochs.insert(batch_epoch);
             self.state = ContentTransactionState::Poisoned;

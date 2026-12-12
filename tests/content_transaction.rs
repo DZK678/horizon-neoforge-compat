@@ -234,6 +234,10 @@ impl ContentPacketPathConsumer for ObservableEndpoint {
     fn active_epoch(&self) -> Option<u64> {
         self.inner.borrow().endpoint.active_epoch()
     }
+
+    fn has_staged(&self) -> bool {
+        self.inner.borrow().endpoint.has_staged()
+    }
 }
 
 struct MultiRegistryFixture {
@@ -2129,9 +2133,37 @@ fn published_host_reuse_dirty_consumer_and_step_panic_teardown() {
     assert!(fixture.block_in.revoke_calls().is_empty());
 
     // Explicit close still revokes epoch 1 cleanly.
+    let published_table = host_after
+        .active_snapshot()
+        .expect("published snap")
+        .table(&id("minecraft:block"))
+        .expect("block table")
+        .clone();
     drop(host_after);
     assert_eq!(fixture.block_in.active_epoch(), None);
     assert_eq!(fixture.block_in.revoke_calls(), vec![1]);
+
+    // A consumer carrying an uncommitted staged table (with active_epoch == None) is also rejected on construction.
+    let mut staged_ep = PacketPathEndpoint::new(fixture.block_in.path().clone());
+    staged_ep
+        .stage(1, &published_table)
+        .expect("stage uncommitted table");
+    assert_eq!(staged_ep.active_epoch(), None);
+    assert!(staged_ep.has_staged());
+    let staged_err = ContentTransactionHost::new(
+        fixture.inventory.clone(),
+        vec![
+            Box::new(fixture.comp_in.clone()),
+            Box::new(fixture.comp_out.clone()),
+            Box::new(fixture.item_in.clone()),
+            Box::new(fixture.item_out.clone()),
+            Box::new(staged_ep),
+            Box::new(fixture.block_out.clone()),
+        ],
+    )
+    .err()
+    .expect("pre-staged consumer must be refused");
+    assert!(matches!(staged_err, Error::State(_)));
 
     // 3. RegistrySync::step unwinds cleanly when a custom host panics in validate_content:
     //    staged snapshots are cleared, clear_epoch is called once, and failure() stays None.
