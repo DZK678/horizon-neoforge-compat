@@ -269,8 +269,11 @@ pub enum AliasPolicy {
     /// Strictest default: reject every server-supplied alias.
     #[default]
     RejectAll,
-    /// Accept only aliases whose `(from -> to)` pair appears verbatim in this
-    /// host-audited table and whose target `to` is semantically supported.
+    /// Accept only single-hop aliases whose `(from -> to)` pair appears
+    /// verbatim in this host-audited table and whose target `to` is a direct
+    /// canonical entry in `SupportedRegistrySpec::entries` (multi-hop alias
+    /// chains are rejected fail-closed even though `Snapshot::validate` allows
+    /// them).
     ExplicitMap(BTreeMap<Id, Id>),
 }
 
@@ -1152,6 +1155,11 @@ impl ContentTransactionHost {
     ) -> Result<Self> {
         let mut consumer_map = BTreeMap::new();
         for consumer in consumers {
+            if consumer.active_epoch().is_some() {
+                return Err(Error::State(
+                    "packet path consumer already has an active epoch",
+                ));
+            }
             let path = consumer.path().clone();
             if !inventory.packet_paths().contains(&path) {
                 return Err(Error::Invalid(
@@ -1343,12 +1351,8 @@ impl RegistrySyncHost for ContentTransactionHost {
     type Prepared = PreparedContentBatch;
 
     fn supported_registries(&self) -> Result<&BTreeSet<Id>> {
-        if self.state == ContentTransactionState::Poisoned
-            || self.state == ContentTransactionState::Revoked
-        {
-            return Err(Error::State(
-                "content transaction host is closed or poisoned",
-            ));
+        if self.state != ContentTransactionState::Ready {
+            return Err(Error::State("content transaction host is not ready"));
         }
         let inventory = self.known_inventory_checked()?;
         Ok(inventory.registry_ids())
@@ -1656,6 +1660,8 @@ impl RegistrySyncHost for ContentTransactionHost {
 
     fn clear_epoch(&mut self, epoch: u64) {
         self.revoke_epoch(epoch);
-        self.close();
+        if self.state != ContentTransactionState::Published {
+            self.close();
+        }
     }
 }

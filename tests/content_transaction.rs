@@ -2052,3 +2052,131 @@ fn panic_isolation_in_finalize_commit_rollback_and_revoke() {
         assert_eq!(ep3.revoke_calls(), vec![3]);
     }
 }
+
+#[test]
+fn published_host_reuse_dirty_consumer_and_step_panic_teardown() {
+    use horizon_neoforge_compat::registry::Snapshot;
+    use horizon_neoforge_compat::registry_sync::{RegistrySyncHost, SyncState};
+    use std::collections::BTreeMap;
+
+    // 1. Passing a consumer with a pre-existing active epoch to ContentTransactionHost::new fails closed.
+    let fixture = MultiRegistryFixture::build(1, false);
+    let mut sync1 =
+        RegistrySync::new(1, fixture.make_host(), SyncLimits::default()).expect("sync1");
+    sync1
+        .start(&start_bytes(&[
+            "minecraft:data_component_type",
+            "minecraft:item",
+            "minecraft:block",
+        ]))
+        .expect("start1");
+    sync1
+        .snapshot(&snapshot_bytes(
+            "minecraft:data_component_type",
+            &[(5, "minecraft:custom_name")],
+            &[],
+        ))
+        .expect("comp1");
+    sync1
+        .snapshot(&snapshot_bytes(
+            "minecraft:item",
+            &[(6, "minecraft:stone")],
+            &[],
+        ))
+        .expect("item1");
+    sync1
+        .snapshot(&snapshot_bytes(
+            "minecraft:block",
+            &[(7, "minecraft:stone")],
+            &[],
+        ))
+        .expect("block1");
+    let _ack = sync1.complete(&completed_bytes()).expect("complete1");
+    assert_eq!(fixture.block_in.active_epoch(), Some(1));
+
+    // Attempting to construct a new host with those already-active consumers MUST fail closed.
+    let dirty_err = ContentTransactionHost::new(
+        fixture.inventory.clone(),
+        vec![
+            Box::new(fixture.comp_in.clone()),
+            Box::new(fixture.comp_out.clone()),
+            Box::new(fixture.item_in.clone()),
+            Box::new(fixture.item_out.clone()),
+            Box::new(fixture.block_in.clone()),
+            Box::new(fixture.block_out.clone()),
+        ],
+    )
+    .err()
+    .expect("dirty consumer with active epoch must be refused");
+    assert!(matches!(dirty_err, Error::State(_)));
+
+    // 2. Reusing a Published host in a second RegistrySync fails immediately at start()
+    //    without revoking or disturbing epoch 1's live published snapshot and consumers.
+    let published_host = sync1.into_host();
+    assert_eq!(published_host.state(), ContentTransactionState::Published);
+    let mut sync2 = RegistrySync::new(2, published_host, SyncLimits::default()).expect("sync2");
+    let reuse_err = sync2
+        .start(&start_bytes(&["minecraft:item"]))
+        .expect_err("reusing Published host must fail immediately on start");
+    assert!(matches!(reuse_err, Error::State(_)));
+    assert_eq!(sync2.state(), SyncState::Poisoned);
+
+    let host_after = sync2.into_host();
+    assert_eq!(host_after.state(), ContentTransactionState::Published);
+    assert!(host_after.is_published());
+    assert_eq!(fixture.block_in.active_epoch(), Some(1));
+    assert_eq!(fixture.block_out.active_epoch(), Some(1));
+    assert!(fixture.block_in.revoke_calls().is_empty());
+
+    // Explicit close still revokes epoch 1 cleanly.
+    drop(host_after);
+    assert_eq!(fixture.block_in.active_epoch(), None);
+    assert_eq!(fixture.block_in.revoke_calls(), vec![1]);
+
+    // 3. RegistrySync::step unwinds cleanly when a custom host panics in validate_content:
+    //    staged snapshots are cleared, clear_epoch is called once, and failure() stays None.
+    struct PanicValidateHost {
+        supported: BTreeSet<Id>,
+        cleared: Vec<u64>,
+    }
+    impl RegistrySyncHost for PanicValidateHost {
+        type Prepared = ();
+        fn supported_registries(&self) -> Result<&BTreeSet<Id>> {
+            Ok(&self.supported)
+        }
+        fn validate_content(&self, _epoch: u64, _snapshots: &BTreeMap<Id, Snapshot>) -> Result<()> {
+            panic!("simulated validate_content panic");
+        }
+        fn commit_atomically(&mut self, _epoch: u64, _prepared: ()) -> Result<()> {
+            Ok(())
+        }
+        fn clear_epoch(&mut self, epoch: u64) {
+            self.cleared.push(epoch);
+        }
+    }
+
+    let panic_host = PanicValidateHost {
+        supported: BTreeSet::from([id("minecraft:item")]),
+        cleared: Vec::new(),
+    };
+    let mut sync3 = RegistrySync::new(3, panic_host, SyncLimits::default()).expect("sync3");
+    sync3
+        .start(&start_bytes(&["minecraft:item"]))
+        .expect("start3");
+    sync3
+        .snapshot(&snapshot_bytes(
+            "minecraft:item",
+            &[(10, "minecraft:stone")],
+            &[],
+        ))
+        .expect("snap3");
+    assert_eq!(sync3.staged_count(), 1);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = sync3.complete(&completed_bytes());
+    }));
+    assert!(unwound.is_err(), "validate_content panic must unwind");
+    assert_eq!(sync3.state(), SyncState::Poisoned);
+    assert_eq!(sync3.failure(), None);
+    assert_eq!(sync3.staged_count(), 0);
+    assert_eq!(sync3.host().cleared, vec![3]);
+}

@@ -383,11 +383,31 @@ impl<H: RegistrySyncHost> RegistrySync<H> {
         let correct = self.state == required;
         // Set BEFORE any parsing or host callback, so a caught panic cannot retry.
         self.state = SyncState::Poisoned;
+        struct StepGuard<'a, H: RegistrySyncHost> {
+            sync: &'a mut RegistrySync<H>,
+            completed: bool,
+        }
+        impl<H: RegistrySyncHost> Drop for StepGuard<'_, H> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.sync.staged.clear();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.sync.clear_host_once();
+                    }));
+                }
+            }
+        }
+        let mut guard = StepGuard {
+            sync: self,
+            completed: false,
+        };
         let result = if correct {
-            f(self)
+            f(guard.sync)
         } else {
             Err(Error::State("registry sync task ordering"))
         };
+        guard.completed = true;
+        drop(guard);
         match result {
             Ok(value) => {
                 self.state = next;
