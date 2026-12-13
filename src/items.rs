@@ -1891,10 +1891,22 @@ enum TranslationBacking<'a> {
 /// Bidirectional semantic translator for MC 1.21.1 / NeoForge 21.1.248 item
 /// stacks, data component patches, nested content, and item-bearing packets.
 ///
-/// Bound to an exact `epoch` and [`ContentLifetime`]. Every inbound and outbound
-/// lookup verifies the active epoch, lifetime, and direction before translating;
-/// unknown IDs, unsupported components, revoked epochs, and lifetime mismatches
-/// always fail closed.
+/// Bound to an exact `epoch`, [`ContentLifetime`], and atomic `publication_id`.
+/// Every inbound and outbound lookup verifies the active epoch, lifetime,
+/// direction, and pinned publication before translating; unknown IDs,
+/// unsupported components, revoked epochs, publication drift, and lifetime
+/// mismatches always fail closed.
+///
+/// # Single-Publication Pinning & Migration Contract
+/// All required endpoints (`minecraft:item` and `minecraft:data_component_type`
+/// in both `Inbound` and `Outbound` directions) and any optional auxiliary
+/// endpoints consulted during translation MUST be committed together in a
+/// single [`crate::content_transaction::ContentTransactionHost`] publication.
+/// A symmetric endpoint set split across independently committed hosts—even
+/// when all hosts are finalized and share identical `epoch`, `lifetime`, and
+/// mappings—is intentionally refused with [`Error::State`]. Embeddings using
+/// split bindings must publish the required tables together in one commit and
+/// construct (or rebind) the translator against that unified publication.
 pub struct ItemSemanticTranslator<'a> {
     epoch: u64,
     lifetime: ContentLifetime,
@@ -1906,13 +1918,18 @@ pub struct ItemSemanticTranslator<'a> {
 
 impl<'a> ItemSemanticTranslator<'a> {
     /// Construct a translator backed directly by live [`ItemEndpointHandle`]s
-    /// bound to a [`crate::content_transaction::ContentTransactionHost`].
+    /// bound to a single [`crate::content_transaction::ContentTransactionHost`].
     ///
     /// Requires at least `minecraft:item` and `minecraft:data_component_type`
     /// in BOTH `Inbound` and `Outbound` directions; additional cross-registry
     /// endpoints (`minecraft:block`, `minecraft:enchantment`, `minecraft:potion`,
     /// `minecraft:mob_effect`, `minecraft:attribute`, or modded registries) must
     /// also be symmetric (`Inbound` and `Outbound`) if provided.
+    ///
+    /// All required (and consulted optional) endpoints must be finalized under
+    /// the same atomic publication (`publication_id`); endpoints split across
+    /// independently committed hosts are rejected at pin/lookup time with
+    /// [`Error::State`].
     pub fn from_endpoints(
         epoch: u64,
         lifetime: ContentLifetime,
