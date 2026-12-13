@@ -1,6 +1,6 @@
 # Compatibility layer completion tracker
 
-**Evidence-backed checklist completion: 66% (66/100 points).**
+**Evidence-backed checklist completion: 69% (69/100 points).**
 
 **Ready to begin individual mod rewrites: NO.**
 
@@ -17,8 +17,8 @@ Updated: 2026-12-13. Rubric: v1.
 
 ## Latest executed engine checkpoint
 
-- Tested source SHA: `ee72094c8da1762b91f079d8128766d7a240c11d`; distinct from newer tracking/docs commits.
-- [Successful hosted run](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49037604786); [retained selected-engine evidence](integration/hosted-49037604786-full-check.txt).
+- Tested source SHA: `67762de0bf95ab0e998bc57fba07afd69d1d090a`; distinct from newer tracking/docs commits.
+- [Successful hosted run](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49047854430); [retained selected-engine evidence](integration/hosted-49047854430-full-check.txt).
 - See the exact checkpoint evidence for executed suites and counts. Retained bounded log tails are labelled as such, not complete artifacts. Selected engine suites are not all upstream tests; overlapping isolated tests are not additional coverage.
 - **Current runtime: CANNOT JOIN.** Production split routing, complete tasks, real semantic content publication, launcher/UI and live interoperability remain unproven. Default split/feature-flag opt-ins remain disabled; both finish refusals remain.
 
@@ -30,7 +30,7 @@ Updated: 2026-12-13. Rubric: v1.
 | Negotiation, routing and diagnostics | 12 / 12 | 100.0% |
 | Ordered production transport and split support | 20 / 20 | 100.0% |
 | Required configuration tasks and host behavior | 16 / 16 | 100.0% |
-| Atomic bidirectional semantic content compatibility | 6 / 24 | 25.0% |
+| Atomic bidirectional semantic content compatibility | 9 / 24 | 37.5% |
 | Actual engine validation and usable integration | 6 / 8 | 75.0% |
 | Isolated live interoperability and completion proof | 0 / 10 | 0.0% |
 | Readiness to BEGIN separate mod rewrites | 0 / 4 | 0.0% |
@@ -90,7 +90,7 @@ Evidence checkpoint SHAs identify where the referenced record/source was reviewe
 | `content-transaction` — Real host inventory and atomic publication | 4 | complete | Define supported content inventory and implement transactional both-way semantic validation/publication across real host packet paths, with rollback/refusal. Prerequisites: `staging`, `numeric-maps`, `owner`. Evidence: [docs/validation-content-transaction-hosted.md](docs/validation-content-transaction-hosted.md) (checkpoint `ee72094`); [integration/hosted-49037604786-core.txt](integration/hosted-49037604786-core.txt) (checkpoint `ee72094`); [src/content_transaction.rs](src/content_transaction.rs) (checkpoint `ee72094`); [tests/content_transaction.rs](tests/content_transaction.rs) (checkpoint `ee72094`); [src/registry_sync.rs](src/registry_sync.rs) (checkpoint `ee72094`); [docs/CONTENT_TRANSACTION.md](docs/CONTENT_TRANSACTION.md) (checkpoint `ee72094`) |
 | `items` — Items and data components | 4 | not started | Real inbound/outbound item stacks, components and nested content are translated semantically with independent/round-trip tests. Prerequisites: `content-transaction`. No completion evidence yet. |
 | `blocks` — Blocks, states, chunks and palettes | 5 | not started | Real block/state/chunk/palette paths apply semantic mappings in both directions, including unsupported-content failures. Prerequisites: `content-transaction`. No completion evidence yet. |
-| `entities` — Entities and serializers | 3 | not started | Real entity types, metadata serializers and payload paths use verified semantic adapters both ways. Prerequisites: `content-transaction`. No completion evidence yet. |
+| `entities` — Entities and serializers | 3 | complete | Real entity types, metadata serializers and payload paths use verified semantic adapters both ways. Prerequisites: `content-transaction`. Evidence: [docs/validation-entities-hosted.md](docs/validation-entities-hosted.md) (checkpoint `67762de`); [integration/hosted-49047854430-core.txt](integration/hosted-49047854430-core.txt) (checkpoint `67762de`); [src/entities.rs](src/entities.rs) (checkpoint `67762de`); [tests/entities.rs](tests/entities.rs) (checkpoint `67762de`); [docs/ENTITIES.md](docs/ENTITIES.md) (checkpoint `67762de`) |
 | `recipes-tags` — Recipes, tags and remaining content-bearing paths | 4 | blocked | Audit complete packet/content surface; recipes, tags, menus and remaining relevant IDs/semantics are implemented or explicitly rejected before finish. Prerequisites: `content-transaction`, `items`, `blocks`, `entities`. No completion evidence yet. |
 | `resource-semantics` — Resource and datapack semantic parity | 2 | not started | Known-pack/resource/datapack claims correspond to actual implemented host semantics, not hash/name equality or forged pack support. Prerequisites: `content-transaction`. No completion evidence yet. |
 
@@ -133,6 +133,8 @@ Read [GOAL.md](GOAL.md) first. It replaces "implement `owner` next" and the olde
 5. Before reporting 100%, review ALL acceptance criteria and final exact-source runtime/live evidence. This file never grants Loader authority or toggles a finish gate.
 
 ## Change ledger
+
+- 2026-12-13, rubric v1: `entities` moves to complete after verifying successful exact-source hosted run 49047854430 (`67762de0bf95ab0e998bc57fba07afd69d1d090a`, PR #28 merge of `feat/step22-entities`, artifact digest verified against GitHub: `sha256:60ec796e41df3a31b313a8ce902f6d9e610ca234a9538c6206d615b7918e35de`). Both jobs (`companion-preflight` 18s, `full-integration` 17m42s) and all core/full-integration suites passed (`tests/entities.rs` 15/15 in both debug and release, `tests/content_transaction.rs` 20/20, `tests/task_order.rs` 30/30, `tests/host_flags.rs` 14/14, `tests/feature_flags.rs` 12/12, `tests/feature_flags_loader.rs` 13/13, `tests/config_files.rs` 14/14, `tests/data_maps.rs` 11/11, `tests/extensible_enums*.rs` 48/48, `tests/registry_sync.rs` 23/23, `37` isolated companion / `32` bridge / `13` early-config / `73` ordered-owner [2 live ignored] / `81` network-filter [3 ignored] / `25` protocol-framing / `8` command-tree / `4` attribute tests; `18` patch structure tests). `Atomic bidirectional semantic content compatibility` reaches 9/24 (37.5%). **66% → 69% complete.** No production finish gate removed, default split/flag/enum opt-outs remain disabled, and no Minecraft server started. Next: GOAL Steps 20, 21, and 24 (`items`, `blocks`, `resource-semantics`, parallel) and Step 25 (`launcher`, Alone).
 
 - 2026-12-13, rubric v1: `content-transaction` moves to complete after verifying successful exact-source hosted run 49037604786 (`ee72094c8da1762b91f079d8128766d7a240c11d`, PR #27 merge of `feat/step19-content-transaction`, artifact digest verified against GitHub: `sha256:b13427c2c2c8b69bf09ecfb3422a59c1dffdd7d0f9a6ac9b7142af7ff9e3dd9c`). Both jobs (`companion-preflight` 16s, `full-integration` 14m05s) and all core/full-integration suites passed (`tests/content_transaction.rs` 20/20 in both debug and release, `tests/task_order.rs` 30/30, `tests/host_flags.rs` 14/14, `tests/feature_flags.rs` 12/12, `tests/feature_flags_loader.rs` 13/13, `tests/config_files.rs` 14/14, `tests/data_maps.rs` 11/11, `tests/extensible_enums*.rs` 48/48, `tests/registry_sync.rs` 23/23, `37` isolated companion / `32` bridge / `13` early-config / `73` ordered-owner [2 live ignored] / `81` network-filter [3 ignored] / `25` protocol-framing / `8` command-tree / `4` attribute tests; `18` patch structure tests). `Atomic bidirectional semantic content compatibility` reaches 6/24 (25.0%) and unblocks `items`, `blocks`, `entities`, and `resource-semantics` to `not_started`. **62% → 66% complete.** No production finish gate removed, default split/flag/enum opt-outs remain disabled, and no Minecraft server started. Next: GOAL Steps 20–22 and 24 (`items`, `blocks`, `entities`, `resource-semantics`, parallel) and Step 25 (`launcher`, Alone).
 

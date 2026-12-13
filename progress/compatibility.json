@@ -9,9 +9,9 @@
     "horizon": "ae632edf48f6cae3ba52a5c81523ec712488c9cc"
   },
   "last_engine_validation": {
-    "tested_sha": "ee72094c8da1762b91f079d8128766d7a240c11d",
-    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49037604786",
-    "retained_evidence": "integration/hosted-49037604786-full-check.txt"
+    "tested_sha": "67762de0bf95ab0e998bc57fba07afd69d1d090a",
+    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49047854430",
+    "retained_evidence": "integration/hosted-49047854430-full-check.txt"
   },
   "sections": [
     {
@@ -742,9 +742,30 @@
           "id": "entities",
           "title": "Entities and serializers",
           "weight": 3,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Real entity types, metadata serializers and payload paths use verified semantic adapters both ways.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-entities-hosted.md",
+              "checkpoint_sha": "67762de0bf95ab0e998bc57fba07afd69d1d090a"
+            },
+            {
+              "path": "integration/hosted-49047854430-core.txt",
+              "checkpoint_sha": "67762de0bf95ab0e998bc57fba07afd69d1d090a"
+            },
+            {
+              "path": "src/entities.rs",
+              "checkpoint_sha": "67762de0bf95ab0e998bc57fba07afd69d1d090a"
+            },
+            {
+              "path": "tests/entities.rs",
+              "checkpoint_sha": "67762de0bf95ab0e998bc57fba07afd69d1d090a"
+            },
+            {
+              "path": "docs/ENTITIES.md",
+              "checkpoint_sha": "67762de0bf95ab0e998bc57fba07afd69d1d090a"
+            }
+          ],
           "depends_on": [
             "content-transaction"
           ]

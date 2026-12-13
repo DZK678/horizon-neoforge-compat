@@ -3,8 +3,8 @@
 Read this before `NEXT_AGENT.md`, `AGENTS.md`, `README.md`, or `docs/HANDOFF.md`.
 Where those disagree with this file, this file wins. Older checkpoints are
 history. This file changes the goal only. It does not make the client able to
-join, and it awards no tracker points. **66/100. CANNOT JOIN.** Steps 12–19
-are done. Steps 20–22 and 24 (`items`, `blocks`, `entities`, `resource-semantics`, parallel) and Step 25 (`launcher`, Alone) are next.
+join, and it awards no tracker points. **69/100. CANNOT JOIN.** Steps 12–19
+and 22 are done. Steps 20, 21, and 24 (`items`, `blocks`, `resource-semantics`, parallel) and Step 25 (`launcher`, Alone) are next.
 
 ## What to build
 
@@ -46,8 +46,8 @@ Step 13 (Java split) is done. Fabric payloads through Sinytra
 and Simple Voice Chat's UDP voice path are outside this plug. Defer only
 custom `IConfigurationTask` handlers.
 
-66/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
-Steps 1–6 and 8–19 do not mean the rest is close. Do not add another no-point
+69/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
+Steps 1–6, 8–19, and 22 do not mean the rest is close. Do not add another no-point
 owner regression, timer, or opted-out codec unless it is the current step.
 
 **Server rule.** A step marked **No server** is unit tests, a scripted peer,
@@ -118,8 +118,8 @@ other. Steps 9–12, 18, and 19 are done; the next **Alone** connection step is 
 21. **`blocks` (5).** **No server. Strong. Parallel with 20, 22, 24** after
     19. **Weak ok** for extra fixtures only. The empty-world decode is not
     this row.
-22. **`entities` (3).** **No server. Strong. Parallel with 20, 21, 24**
-    after 19. **Weak ok** for extra fixtures only.
+22. **`entities` (3).** Done (hosted run 49047854430). **No server.**
+    Do not redo it.
 23. **`recipes-tags` (4).** **No server. Strong. Alone** after 20–22.
     **Weak ok** to fill an audit table. Not ok to decide implement versus
     reject.

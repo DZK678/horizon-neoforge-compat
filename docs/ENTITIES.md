@@ -76,5 +76,8 @@ payload paths on top of [`src/content_transaction.rs`](../src/content_transactio
   offset.
 - Both production finish refusals (`Loader::finish_configuration`,
   `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
-  latch) and all default opt-outs remain completely unchanged. Offline
-  synthetic tests only; no Minecraft server was started. **CANNOT JOIN.**
+  latch) and all default opt-outs remain completely unchanged. Offline synthetic tests only; no Minecraft server was started. Closed on
+  verified hosted run `49047854430` (commit
+  `67762de0bf95ab0e998bc57fba07afd69d1d090a`; see
+  `docs/validation-entities-hosted.md`). Tracker moves to
+  **69/100; CANNOT JOIN.**
