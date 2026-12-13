@@ -1011,6 +1011,13 @@ impl BuiltinPublicationGuard<'_> {
 fn acquire_all_builtin_publication_locks<'a>(
     locks: &[BuiltinPublicationLock<'a>],
 ) -> Result<Vec<BuiltinPublicationGuard<'a>>> {
+    acquire_all_builtin_publication_locks_with_hook(locks, |_| {})
+}
+
+fn acquire_all_builtin_publication_locks_with_hook<'a, F: FnMut(usize)>(
+    locks: &[BuiltinPublicationLock<'a>],
+    mut on_try_lock: F,
+) -> Result<Vec<BuiltinPublicationGuard<'a>>> {
     if locks.is_empty() {
         return Ok(Vec::new());
     }
@@ -1028,6 +1035,7 @@ fn acquire_all_builtin_publication_locks<'a>(
             if idx == first_idx {
                 continue;
             }
+            on_try_lock(idx);
             match lock.try_lock() {
                 Ok(g) => guards.push(g),
                 Err(std::sync::TryLockError::WouldBlock) => {
@@ -1640,6 +1648,15 @@ impl ContentTransactionHost {
     /// Construct a host backed by a validated [`SupportedContentInventory`] and
     /// exact 1-to-1 live [`ContentPacketPathConsumer`] instances for every
     /// declared packet path.
+    ///
+    /// # Shared-endpoint ownership
+    /// Publication locks protect each host's atomic commit decision, not an
+    /// incumbent session's ongoing reads against a concurrently activating
+    /// second host bound to the same shared endpoints. Embeddings that bind
+    /// shared handles (`ItemEndpointHandle`, `SharedBlockPathConsumer`,
+    /// `RecipesTagsEndpointHandle`) must maintain exclusive ownership through
+    /// the active session or perform an explicit cutover that stops incumbent
+    /// traffic before a replacement host activates.
     pub fn new(
         inventory: SupportedContentInventory,
         consumers: Vec<Box<dyn ContentPacketPathConsumer>>,
@@ -2281,33 +2298,25 @@ impl RegistrySyncHost for ContentTransactionHost {
                 }
             }
         }
-        // Pass 2: inspect built-in endpoints once (under `catch_unwind` so any
-        // panicking override still rolls back), verify non-shared built-in
-        // endpoints first, then acquire all crate-owned shared endpoint mutexes
-        // atomically without ever blocking while holding a partial lock set.
-        // Under the full crate-owned guard set, verify every shared endpoint,
-        // publish `finalized`, and install the host snapshot before releasing
-        // the stdlib `MutexGuard`s.
+        // Pass 2: first run every built-in-classified consumer's own
+        // `verify_finalized` (holding zero locks) so no downstream wrapper can
+        // bypass its own verifier by forwarding an inner built-in lock. Then
+        // collect crate-owned shared endpoint mutexes (under `catch_unwind`),
+        // acquire the full lock set atomically without ever blocking while
+        // holding a partial lock set, re-verify every crate-owned shared
+        // endpoint under its held `MutexGuard`, publish `finalized`, and
+        // install the host snapshot before releasing the stdlib `MutexGuard`s.
         if finalize_panic.is_none() && finalize_err.is_none() {
-            let mut unlocked_builtin_paths: Vec<PacketPath> = Vec::new();
-            let mut shared_locks: Vec<(usize, BuiltinPublicationLock<'_>)> = Vec::new();
-            let mut seen_mutex_addrs: BTreeSet<usize> = BTreeSet::new();
             for path in &builtin_verify_paths {
                 if let Some(consumer) = self.consumers.get(path) {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        consumer.builtin_publication_lock()
+                        consumer.verify_finalized(batch_epoch, publication_id)
                     })) {
-                        Ok(Some(lock)) => {
-                            let addr = lock.mutex_addr();
-                            if !seen_mutex_addrs.insert(addr) {
-                                finalize_err = Some(Error::State(
-                                    "duplicate built-in publication lock identity",
-                                ));
-                                break;
-                            }
-                            shared_locks.push((addr, lock));
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            finalize_err = Some(err);
+                            break;
                         }
-                        Ok(None) => unlocked_builtin_paths.push(path.clone()),
                         Err(payload) => {
                             finalize_panic = Some(payload);
                             break;
@@ -2315,17 +2324,25 @@ impl RegistrySyncHost for ContentTransactionHost {
                     }
                 }
             }
+            let mut shared_locks: Vec<(usize, BuiltinPublicationLock<'_>)> = Vec::new();
+            let mut seen_mutex_addrs: BTreeSet<usize> = BTreeSet::new();
             if finalize_panic.is_none() && finalize_err.is_none() {
-                for path in &unlocked_builtin_paths {
+                for path in &builtin_verify_paths {
                     if let Some(consumer) = self.consumers.get(path) {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            consumer.verify_finalized(batch_epoch, publication_id)
+                            consumer.builtin_publication_lock()
                         })) {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                finalize_err = Some(err);
-                                break;
+                            Ok(Some(lock)) => {
+                                let addr = lock.mutex_addr();
+                                if !seen_mutex_addrs.insert(addr) {
+                                    finalize_err = Some(Error::State(
+                                        "duplicate built-in publication lock identity",
+                                    ));
+                                    break;
+                                }
+                                shared_locks.push((addr, lock));
                             }
+                            Ok(None) => {}
                             Err(payload) => {
                                 finalize_panic = Some(payload);
                                 break;
@@ -2407,5 +2424,89 @@ impl RegistrySyncHost for ContentTransactionHost {
         if self.state != ContentTransactionState::Published {
             self.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::{BlockCatalog, BlockDefinition, BlockPathConsumer, ServerStateLayout};
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    #[test]
+    fn acquire_all_builtin_publication_locks_drops_item_lock_on_fixed_item_before_block_contention()
+    {
+        let item_path =
+            PacketPath::new(ContentDomain::Item, PacketDirection::Inbound, "ut:item").unwrap();
+        let blk_path =
+            PacketPath::new(ContentDomain::Block, PacketDirection::Inbound, "ut:blk").unwrap();
+        let air_def = BlockDefinition::new("minecraft:air", 0, 0, vec![], true, None).unwrap();
+        let catalog = BlockCatalog::new(vec![air_def]).unwrap();
+
+        let item_mutex = Arc::new(Mutex::new(PacketPathEndpoint::new(item_path)));
+        let blk_mutex = Arc::new(Mutex::new(
+            BlockPathConsumer::new(
+                blk_path,
+                catalog,
+                ServerStateLayout::ContiguousByServerBlockId,
+            )
+            .unwrap(),
+        ));
+
+        let (reader_holding_block_tx, reader_holding_block_rx) = mpsc::sync_channel::<()>(1);
+        let (attempting_block_tx, attempting_block_rx) = mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<&'static str>(2);
+        let done_r = done_tx.clone();
+
+        let reader_item = Arc::clone(&item_mutex);
+        let reader_blk = Arc::clone(&blk_mutex);
+        let reader = std::thread::spawn(move || {
+            let _blk_guard = reader_blk.lock().unwrap();
+            reader_holding_block_tx.send(()).unwrap();
+            // Wait deterministically until the committer holds `item_mutex` and
+            // is attempting to acquire `blk_mutex` (index 1 in fixed order).
+            attempting_block_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("committer should reach block lock attempt while holding item lock");
+            // Would deterministically deadlock if committer blocked on
+            // `blk_mutex` while retaining `item_mutex`.
+            let _item_guard = reader_item.lock().unwrap();
+            drop(_item_guard);
+            drop(_blk_guard);
+            done_r.send("reader").unwrap();
+        });
+
+        let commit_item = Arc::clone(&item_mutex);
+        let commit_blk = Arc::clone(&blk_mutex);
+        let committer = std::thread::spawn(move || {
+            reader_holding_block_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader should hold block mutex first");
+            // Fixed item-before-block order regardless of heap addresses.
+            let locks = [
+                BuiltinPublicationLock::packet_path(commit_item.as_ref()),
+                BuiltinPublicationLock::block(commit_blk.as_ref()),
+            ];
+            let mut signaled = false;
+            let guards = acquire_all_builtin_publication_locks_with_hook(&locks, |idx| {
+                if idx == 1 && !signaled {
+                    signaled = true;
+                    attempting_block_tx.send(()).unwrap();
+                }
+            })
+            .unwrap();
+            assert_eq!(guards.len(), 2);
+            drop(guards);
+            done_tx.send("committer").unwrap();
+        });
+
+        for _ in 0..2 {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("fixed item-before-block contention must not deadlock");
+        }
+        reader.join().unwrap();
+        committer.join().unwrap();
     }
 }
