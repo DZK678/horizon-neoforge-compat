@@ -1124,6 +1124,16 @@ fn revocation_lifetime_rotation_and_task_runner_teardown_fail_closed() {
         runtime.translate_interact_outbound(epoch, &lifetime1, &interact),
         Err(Error::State("packet path has no published content"))
     );
+    // Active-table check precedes wire parsing on translate_entity_payload_inbound too.
+    assert_eq!(
+        runtime.translate_entity_payload_inbound(
+            epoch,
+            &lifetime1,
+            &id("create:contraption_sync"),
+            &[],
+        ),
+        Err(Error::State("entity packet path has no published content"))
+    );
 }
 
 #[test]

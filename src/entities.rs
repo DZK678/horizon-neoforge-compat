@@ -971,10 +971,10 @@ impl EntitySemanticCatalog {
 
         let shared = Rc::new(RefCell::new(EntityRuntimeState {
             catalog: self,
-            entity_type_inbound: PacketPathEndpoint::new(type_in_path.clone()),
-            entity_type_outbound: PacketPathEndpoint::new(type_out_path.clone()),
-            serializer_inbound: PacketPathEndpoint::new(ser_in_path.clone()),
-            serializer_outbound: PacketPathEndpoint::new(ser_out_path.clone()),
+            entity_type_inbound: CachedEndpoint::new(type_in_path.clone()),
+            entity_type_outbound: CachedEndpoint::new(type_out_path.clone()),
+            serializer_inbound: CachedEndpoint::new(ser_in_path.clone()),
+            serializer_outbound: CachedEndpoint::new(ser_out_path.clone()),
         }));
 
         let consumers: Vec<Box<dyn ContentPacketPathConsumer>> = vec![
@@ -1018,16 +1018,115 @@ enum EndpointSlot {
     SerializerOutbound,
 }
 
+/// Wraps a [`PacketPathEndpoint`] with an `Rc`-cached active
+/// [`PublishedRegistryTable`] so hot packet translation paths can drop the
+/// `RefCell` borrow before external adapter callbacks in O(1) without
+/// deep-cloning the registry table per packet.
+struct CachedEndpoint {
+    endpoint: PacketPathEndpoint,
+    staged: Option<(u64, Rc<PublishedRegistryTable>)>,
+    active: Option<Rc<PublishedRegistryTable>>,
+}
+
+impl CachedEndpoint {
+    fn new(path: PacketPath) -> Self {
+        Self {
+            endpoint: PacketPathEndpoint::new(path),
+            staged: None,
+            active: None,
+        }
+    }
+
+    fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+        self.endpoint.stage(epoch, table)?;
+        self.staged = Some((epoch, Rc::new(table.clone())));
+        Ok(())
+    }
+
+    fn activate(&mut self, epoch: u64) -> Result<()> {
+        self.endpoint.activate(epoch)?;
+        self.active = match self.staged.take() {
+            Some((staged_epoch, table)) if staged_epoch == epoch => Some(table),
+            _ => self.endpoint.active_table().cloned().map(Rc::new),
+        };
+        Ok(())
+    }
+
+    fn rollback(&mut self, epoch: u64) {
+        self.endpoint.rollback(epoch);
+        if self.staged.as_ref().is_some_and(|(e, _)| *e == epoch) {
+            self.staged = None;
+        }
+        self.active = self.endpoint.active_table().cloned().map(Rc::new);
+    }
+
+    fn finalize_commit(&mut self, epoch: u64) {
+        self.endpoint.finalize_commit(epoch);
+    }
+
+    fn revoke_epoch(&mut self, epoch: u64) {
+        self.endpoint.revoke_epoch(epoch);
+        if self.endpoint.active_table().is_none() {
+            self.active = None;
+        } else if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+            self.active = self.endpoint.active_table().cloned().map(Rc::new);
+        }
+    }
+
+    fn active_epoch(&self) -> Option<u64> {
+        self.endpoint.active_epoch()
+    }
+
+    fn has_staged(&self) -> bool {
+        self.endpoint.has_staged()
+    }
+
+    fn require_table_rc(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+    ) -> Result<Rc<PublishedRegistryTable>> {
+        let table = self
+            .active
+            .as_ref()
+            .ok_or(Error::State("entity packet path has no published content"))?;
+        if !table.is_valid_for(epoch, lifetime) {
+            return Err(Error::State(
+                "entity packet path epoch or lifetime mismatch",
+            ));
+        }
+        Ok(Rc::clone(table))
+    }
+
+    fn translate_inbound(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+        server_id: i32,
+    ) -> Result<&crate::content_transaction::TranslatedEntry> {
+        self.endpoint.translate_inbound(epoch, lifetime, server_id)
+    }
+
+    fn translate_outbound(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+        local_id: u32,
+    ) -> Result<&crate::content_transaction::TranslatedEntry> {
+        self.endpoint.translate_outbound(epoch, lifetime, local_id)
+    }
+}
+
 struct EntityRuntimeState {
     catalog: EntitySemanticCatalog,
-    entity_type_inbound: PacketPathEndpoint,
-    entity_type_outbound: PacketPathEndpoint,
-    serializer_inbound: PacketPathEndpoint,
-    serializer_outbound: PacketPathEndpoint,
+    entity_type_inbound: CachedEndpoint,
+    entity_type_outbound: CachedEndpoint,
+    serializer_inbound: CachedEndpoint,
+    serializer_outbound: CachedEndpoint,
 }
 
 impl EntityRuntimeState {
-    fn endpoint(&self, slot: EndpointSlot) -> &PacketPathEndpoint {
+    fn endpoint(&self, slot: EndpointSlot) -> &CachedEndpoint {
         match slot {
             EndpointSlot::EntityTypeInbound => &self.entity_type_inbound,
             EndpointSlot::EntityTypeOutbound => &self.entity_type_outbound,
@@ -1036,7 +1135,7 @@ impl EntityRuntimeState {
         }
     }
 
-    fn endpoint_mut(&mut self, slot: EndpointSlot) -> &mut PacketPathEndpoint {
+    fn endpoint_mut(&mut self, slot: EndpointSlot) -> &mut CachedEndpoint {
         match slot {
             EndpointSlot::EntityTypeInbound => &mut self.entity_type_inbound,
             EndpointSlot::EntityTypeOutbound => &mut self.entity_type_outbound,
@@ -1518,20 +1617,12 @@ impl EntityRuntime {
         }
     }
 
-    fn require_table<'a>(
-        endpoint: &'a PacketPathEndpoint,
+    fn require_table(
+        endpoint: &CachedEndpoint,
         epoch: u64,
         lifetime: &ContentLifetime,
-    ) -> Result<&'a PublishedRegistryTable> {
-        let table = endpoint
-            .active_table()
-            .ok_or(Error::State("entity packet path has no published content"))?;
-        if !table.is_valid_for(epoch, lifetime) {
-            return Err(Error::State(
-                "entity packet path epoch or lifetime mismatch",
-            ));
-        }
-        Ok(table)
+    ) -> Result<Rc<PublishedRegistryTable>> {
+        endpoint.require_table_rc(epoch, lifetime)
     }
 
     /// Decode and semantically translate an inbound (`Server -> Client`)
@@ -1624,7 +1715,7 @@ impl EntityRuntime {
         let entity_types = {
             let state = self.borrow_state()?;
             let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
-            Self::require_table(&state.entity_type_inbound, epoch, lifetime)?.clone()
+            Self::require_table(&state.entity_type_inbound, epoch, lifetime)?
         };
 
         let mut r = EntityWireReader::new(wire)?;
@@ -1729,7 +1820,7 @@ impl EntityRuntime {
         let entity_types = {
             let state = self.borrow_state()?;
             let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
-            Self::require_table(&state.entity_type_outbound, epoch, lifetime)?.clone()
+            Self::require_table(&state.entity_type_outbound, epoch, lifetime)?
         };
 
         let mut w = EntityWireWriter::new();
@@ -1837,12 +1928,15 @@ impl EntityRuntime {
             let state = self.borrow_state()?;
             let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
             let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
-            let translated = entity_types.translate_outbound(expected_local_type_id)?;
+            let (local_type_id, type_id) = {
+                let translated = entity_types.translate_outbound(expected_local_type_id)?;
+                (translated.local_id, translated.id.clone())
+            };
             let reg = state
                 .catalog
                 .entity_types
-                .get(&translated.id)
-                .ok_or_else(|| Error::Missing(format!("entity type {}", translated.id)))?;
+                .get(&type_id)
+                .ok_or_else(|| Error::Missing(format!("entity type {type_id}")))?;
             if !reg.supports_complex_spawn {
                 return Err(Error::Invalid(
                     "entity type does not support neoforge:advanced_add_entity",
@@ -1852,15 +1946,13 @@ impl EntityRuntime {
             let adapter = state
                 .catalog
                 .payload_adapters
-                .get(&(translated.id.clone(), channel))
-                .ok_or_else(|| {
-                    Error::Missing(format!("complex spawn adapter for {}", translated.id))
-                })?;
+                .get(&(type_id.clone(), channel))
+                .ok_or_else(|| Error::Missing(format!("complex spawn adapter for {type_id}")))?;
             (
-                entity_types.clone(),
-                serializers.clone(),
-                translated.local_id,
-                translated.id.clone(),
+                entity_types,
+                serializers,
+                local_type_id,
+                type_id,
                 Rc::clone(adapter),
             )
         };
@@ -1935,11 +2027,7 @@ impl EntityRuntime {
                 .ok_or_else(|| {
                     Error::Missing(format!("complex spawn adapter for {}", translated.id))
                 })?;
-            (
-                entity_types.clone(),
-                serializers.clone(),
-                Rc::clone(adapter),
-            )
+            (entity_types, serializers, Rc::clone(adapter))
         };
 
         let wire_payload =
@@ -2066,6 +2154,13 @@ impl EntityRuntime {
             ));
         }
 
+        let (entity_types, serializers) = {
+            let state = self.borrow_state()?;
+            let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+            let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            (entity_types, serializers)
+        };
+
         let mut r = EntityWireReader::new(wire)?;
         let entity_id = r.varint()?;
         let server_type_id = r.varint()?;
@@ -2073,10 +2168,8 @@ impl EntityRuntime {
             r.bytes_prefixed(MAX_ENTITY_CUSTOM_PAYLOAD_BYTES, "entity custom payload")?;
         r.finish()?;
 
-        let (entity_types, serializers, local_type_id, type_id, adapter) = {
+        let (local_type_id, type_id, adapter) = {
             let state = self.borrow_state()?;
-            let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-            let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
             let translated =
                 state
                     .entity_type_inbound
@@ -2092,8 +2185,6 @@ impl EntityRuntime {
                     ))
                 })?;
             (
-                entity_types.clone(),
-                serializers.clone(),
                 translated.local_id,
                 translated.id.clone(),
                 Rc::clone(adapter),
@@ -2165,8 +2256,8 @@ impl EntityRuntime {
                     ))
                 })?;
             (
-                entity_types.clone(),
-                serializers.clone(),
+                entity_types,
+                serializers,
                 translated.server_id,
                 Rc::clone(adapter),
             )

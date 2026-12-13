@@ -68,6 +68,12 @@ payload paths on top of [`src/content_transaction.rs`](../src/content_transactio
   `VILLAGER_DATA`, `COMPOUND_TAG`, and registry-backed variant/state enums) are
   intentionally excluded from `BuiltinSerializerKind` and require either Steps
   20/21 or an explicit `CustomEntitySerializerAdapter`.
+- **NeoForge 21.1.248 serializer ID-space note**: `EntitySemanticCatalog` is
+  explicitly host-attested; when wiring live NeoForge 21.1.248 registry sync
+  later, note that vanilla `EntityDataSerializers` occupy the separate vanilla
+  ID map below `CommonHooks.VANILLA_SERIALIZER_LIMIT`, while
+  `neoforge:entity_data_serializers` syncs modded serializer entries above that
+  offset.
 - Both production finish refusals (`Loader::finish_configuration`,
   `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
   latch) and all default opt-outs remain completely unchanged. Offline
