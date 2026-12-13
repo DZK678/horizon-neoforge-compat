@@ -1381,6 +1381,12 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
         }
     }
 
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.rollback_publication(epoch, publication_id);
+        }
+    }
+
     fn finalize_commit(&mut self, epoch: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.finalize_commit(epoch);
@@ -1762,7 +1768,7 @@ struct DecodedRecipeOrigin {
     translator_id: u64,
     publication_id: u64,
     update_seq: u64,
-    decoded_membership: BTreeMap<Id, Id>,
+    decoded_membership: BTreeMap<Id, LocalRegistryRef>,
 }
 
 /// MC 1.21.1 `ClientboundUpdateRecipesPacket` (`minecraft:update_recipes`).
@@ -2427,11 +2433,19 @@ const CORE_REQUIRED_REGISTRIES: [&str; 3] = [
 
 static NEXT_RECIPE_UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LatestRecipeUpdate {
+    Inbound(u64),
+    Outbound {
+        publication_id: u64,
+        membership: BTreeMap<Id, LocalRegistryRef>,
+    },
+}
+
 #[derive(Debug, Default)]
 struct RecipeIndexState {
     active_generation: Option<u64>,
-    latest_update_seq: Option<u64>,
-    latest_outbound_membership: Option<(u64, BTreeMap<Id, Id>)>,
+    latest_update: Option<LatestRecipeUpdate>,
 }
 
 pub struct RecipesTagsTranslator<'a> {
@@ -2921,7 +2935,6 @@ impl<'a> RecipesTagsTranslator<'a> {
             ));
         }
         let mut recipes = BTreeMap::new();
-        let mut membership = BTreeMap::new();
         for holder in &pkt.recipes {
             if recipes
                 .insert(holder.id.clone(), holder.serializer.clone())
@@ -2929,9 +2942,8 @@ impl<'a> RecipesTagsTranslator<'a> {
             {
                 return Err(Error::Duplicate(format!("recipe {}", holder.id)));
             }
-            membership.insert(holder.id.clone(), holder.serializer.id.clone());
         }
-        if membership != origin.decoded_membership {
+        if recipes != origin.decoded_membership {
             return Err(Error::State(
                 "decoded UpdateRecipesPacket was modified after decode; use build_local_recipe_index for locally edited recipe sets",
             ));
@@ -2940,7 +2952,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        if state.latest_update_seq != Some(origin.update_seq) {
+        if state.latest_update != Some(LatestRecipeUpdate::Inbound(origin.update_seq)) {
             return Err(Error::State(
                 "decoded UpdateRecipesPacket has been superseded by a newer recipe update",
             ));
@@ -2975,7 +2987,6 @@ impl<'a> RecipesTagsTranslator<'a> {
             ));
         }
         let mut recipes = BTreeMap::new();
-        let mut membership = BTreeMap::new();
         for holder in &pkt.recipes {
             let _ = self.translate_outbound(
                 REGISTRY_RECIPE_SERIALIZER,
@@ -2988,22 +2999,32 @@ impl<'a> RecipesTagsTranslator<'a> {
             {
                 return Err(Error::Duplicate(format!("recipe {}", holder.id)));
             }
-            membership.insert(holder.id.clone(), holder.serializer.id.clone());
         }
         let mut state = self
             .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        if let Some((recorded_pub, ref latest_outbound)) = state.latest_outbound_membership {
-            if recorded_pub == publication_id && latest_outbound != &membership {
+        match &state.latest_update {
+            Some(LatestRecipeUpdate::Inbound(_)) => {
+                return Err(Error::State(
+                    "local UpdateRecipesPacket cannot supersede a newer inbound recipe update without encoding a new outbound recipe set",
+                ));
+            }
+            Some(LatestRecipeUpdate::Outbound {
+                publication_id: recorded_pub,
+                membership: latest_outbound,
+            }) if *recorded_pub == publication_id && latest_outbound != &recipes => {
                 return Err(Error::State(
                     "local UpdateRecipesPacket does not match the latest outbound-encoded recipe set for this publication",
                 ));
             }
+            _ => {}
         }
-        let update_seq = NEXT_RECIPE_UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
-        state.latest_update_seq = Some(update_seq);
+        state.latest_update = Some(LatestRecipeUpdate::Outbound {
+            publication_id,
+            membership: recipes.clone(),
+        });
         state.active_generation = Some(generation);
         Ok(RecipeIndex {
             translator_id: self.translator_id,
@@ -3018,6 +3039,11 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// Atomically encode a locally authored [`UpdateRecipesPacket`] into
     /// outbound wire bytes and activate its [`RecipeIndex`] under the same
     /// active publication.
+    ///
+    /// Note on delivery ordering: local recipe-set tracking advances once wire
+    /// encoding succeeds, prior to network transmission. If outbound delivery
+    /// fails or is interrupted, the caller must halt dependent recipe traffic
+    /// and re-establish a known common recipe set (or restart the session).
     pub fn encode_outbound_update_recipes_and_index(
         &self,
         pkt: &UpdateRecipesPacket,
@@ -3559,10 +3585,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                 .lock()
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
             state.active_generation = None;
-            state.latest_update_seq = Some(update_seq);
-            let decoded_membership: BTreeMap<Id, Id> = recipes
+            state.latest_update = Some(LatestRecipeUpdate::Inbound(update_seq));
+            let decoded_membership: BTreeMap<Id, LocalRegistryRef> = recipes
                 .iter()
-                .map(|h| (h.id.clone(), h.serializer.id.clone()))
+                .map(|h| (h.id.clone(), h.serializer.clone()))
                 .collect();
             Ok(UpdateRecipesPacket {
                 recipes,
@@ -3577,6 +3603,11 @@ impl<'a> RecipesTagsTranslator<'a> {
     }
 
     /// Encode a local [`UpdateRecipesPacket`] into outbound wire bytes.
+    ///
+    /// Note on delivery ordering: local recipe-set tracking advances once wire
+    /// encoding succeeds, prior to network transmission. If outbound delivery
+    /// fails or is interrupted, the caller must halt dependent recipe traffic
+    /// and re-establish a known common recipe set (or restart the session).
     pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
         self.with_packet_publication(|pub_id, item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
@@ -3594,7 +3625,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if !seen_ids.insert(holder.id.clone()) {
                     return Err(Error::Duplicate(format!("recipe {}", holder.id)));
                 }
-                outbound_membership.insert(holder.id.clone(), holder.serializer.id.clone());
+                outbound_membership.insert(holder.id.clone(), holder.serializer.clone());
                 w.write_id(&holder.id)?;
                 let serializer_server_id = self.translate_outbound(
                     REGISTRY_RECIPE_SERIALIZER,
@@ -3869,7 +3900,14 @@ impl<'a> RecipesTagsTranslator<'a> {
                 .recipe_index_state
                 .lock()
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-            state.latest_outbound_membership = Some((pub_id, outbound_membership));
+            let next = LatestRecipeUpdate::Outbound {
+                publication_id: pub_id,
+                membership: outbound_membership,
+            };
+            if state.latest_update.as_ref() != Some(&next) {
+                state.active_generation = None;
+            }
+            state.latest_update = Some(next);
             Ok(wire)
         })
     }

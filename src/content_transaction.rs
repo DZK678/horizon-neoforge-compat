@@ -887,6 +887,12 @@ pub trait ContentPacketPathConsumer {
     fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()>;
     fn activate(&mut self, epoch: u64) -> Result<()>;
     fn rollback(&mut self, epoch: u64);
+    /// Roll back only the specific `(epoch, publication_id)` that failed during
+    /// staging or activation, leaving any unrelated publication on a shared
+    /// consumer untouched.
+    fn rollback_publication(&mut self, epoch: u64, _publication_id: u64) {
+        self.rollback(epoch);
+    }
     fn finalize_commit(&mut self, _epoch: u64) {}
     fn revoke_epoch(&mut self, epoch: u64);
     /// Revoke only the specific `(epoch, publication_id)` installed by a batch,
@@ -911,8 +917,13 @@ pub trait ContentPacketPathConsumer {
     /// Verify that this consumer completed `finalize_commit` cleanly for
     /// `(epoch, publication_id)` (for example, its internal lock was not
     /// poisoned and no other host replaced its active publication).
+    ///
+    /// Fails closed by default so custom consumers cannot report successful
+    /// finalization without implementing an explicit verification check.
     fn verify_finalized(&self, _epoch: u64, _publication_id: u64) -> Result<()> {
-        Ok(())
+        Err(Error::State(
+            "packet path consumer must implement verify_finalized",
+        ))
     }
 }
 
@@ -1051,6 +1062,30 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         }
     }
 
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+        {
+            self.staged = None;
+        }
+        if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.take() {
+            if backup_epoch == epoch && backup_pub == publication_id {
+                self.active = previous;
+            } else {
+                // Preserve unrelated backup if epoch or publication_id does not match.
+                self.rollback_backup = Some((backup_epoch, backup_pub, previous));
+            }
+        } else if self
+            .active
+            .as_ref()
+            .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+        {
+            self.active = None;
+        }
+    }
+
     fn finalize_commit(&mut self, epoch: u64) {
         if self
             .rollback_backup
@@ -1065,12 +1100,12 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         if self.staged.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.staged = None;
         }
-        if self
-            .rollback_backup
-            .as_ref()
-            .is_some_and(|(e, _, _)| *e == epoch)
-        {
-            self.rollback_backup = None;
+        if let Some((backup_epoch, _, previous)) = self.rollback_backup.as_mut() {
+            if *backup_epoch == epoch {
+                self.rollback_backup = None;
+            } else if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                *previous = None;
+            }
         }
         if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
@@ -1085,12 +1120,15 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         {
             self.staged = None;
         }
-        if self
-            .rollback_backup
-            .as_ref()
-            .is_some_and(|(e, p, _)| *e == epoch && *p == publication_id)
-        {
-            self.rollback_backup = None;
+        if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.as_mut() {
+            if *backup_epoch == epoch && *backup_pub == publication_id {
+                self.rollback_backup = None;
+            } else if previous
+                .as_ref()
+                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+            {
+                *previous = None;
+            }
         }
         if self
             .active
@@ -1169,15 +1207,17 @@ impl PreparedContentBatch {
 struct CommitRollbackGuard<'a> {
     host: &'a mut ContentTransactionHost,
     epoch: u64,
+    publication_id: u64,
     touched: Vec<PacketPath>,
     committed: bool,
 }
 
 impl<'a> CommitRollbackGuard<'a> {
-    fn new(host: &'a mut ContentTransactionHost, epoch: u64) -> Self {
+    fn new(host: &'a mut ContentTransactionHost, epoch: u64, publication_id: u64) -> Self {
         Self {
             host,
             epoch,
+            publication_id,
             touched: Vec::new(),
             committed: false,
         }
@@ -1202,7 +1242,7 @@ impl Drop for CommitRollbackGuard<'_> {
         for path in self.touched.iter().rev() {
             if let Some(consumer) = self.host.consumers.get_mut(path) {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    consumer.rollback(self.epoch);
+                    consumer.rollback_publication(self.epoch, self.publication_id);
                 }))
                 .is_err()
                 {
@@ -1741,7 +1781,7 @@ impl RegistrySyncHost for ContentTransactionHost {
             bindings,
         } = prepared;
 
-        let mut guard = CommitRollbackGuard::new(self, batch_epoch);
+        let mut guard = CommitRollbackGuard::new(self, batch_epoch, publication_id);
 
         // Phase 1: stage every bound inbound and outbound consumer.
         for (path, reg_id) in &bindings {

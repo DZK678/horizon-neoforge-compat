@@ -402,6 +402,12 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
         }
     }
 
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.rollback_publication(epoch, publication_id);
+        }
+    }
+
     fn finalize_commit(&mut self, epoch: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.finalize_commit(epoch);

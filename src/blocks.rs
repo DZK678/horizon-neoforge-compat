@@ -3501,6 +3501,29 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         }
     }
 
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+        {
+            self.staged = None;
+        }
+        if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.take() {
+            if backup_epoch == epoch && backup_pub == publication_id {
+                self.active = previous;
+            } else {
+                self.rollback_backup = Some((backup_epoch, backup_pub, previous));
+            }
+        } else if self
+            .active
+            .as_ref()
+            .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+        {
+            self.active = None;
+        }
+    }
+
     fn finalize_commit(&mut self, epoch: u64) {
         if self
             .rollback_backup
@@ -3515,12 +3538,12 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         if self.staged.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.staged = None;
         }
-        if self
-            .rollback_backup
-            .as_ref()
-            .is_some_and(|(e, _, _)| *e == epoch)
-        {
-            self.rollback_backup = None;
+        if let Some((backup_epoch, _, previous)) = self.rollback_backup.as_mut() {
+            if *backup_epoch == epoch {
+                self.rollback_backup = None;
+            } else if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                *previous = None;
+            }
         }
         if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
@@ -3535,12 +3558,15 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         {
             self.staged = None;
         }
-        if self
-            .rollback_backup
-            .as_ref()
-            .is_some_and(|(e, p, _)| *e == epoch && *p == publication_id)
-        {
-            self.rollback_backup = None;
+        if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.as_mut() {
+            if *backup_epoch == epoch && *backup_pub == publication_id {
+                self.rollback_backup = None;
+            } else if previous
+                .as_ref()
+                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+            {
+                *previous = None;
+            }
         }
         if self
             .active
@@ -3630,6 +3656,12 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
     fn rollback(&mut self, epoch: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.rollback(epoch);
+        }
+    }
+
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.rollback_publication(epoch, publication_id);
         }
     }
 

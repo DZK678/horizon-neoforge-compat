@@ -1060,6 +1060,18 @@ impl CachedEndpoint {
         self.active = self.endpoint.active_table().cloned().map(Rc::new);
     }
 
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        self.endpoint.rollback_publication(epoch, publication_id);
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|(e, t)| *e == epoch && t.publication_id() == publication_id)
+        {
+            self.staged = None;
+        }
+        self.active = self.endpoint.active_table().cloned().map(Rc::new);
+    }
+
     fn finalize_commit(&mut self, epoch: u64) {
         self.endpoint.finalize_commit(epoch);
     }
@@ -1261,6 +1273,16 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
             .try_borrow_mut()
             .expect("entity runtime borrow conflict during rollback");
         state.endpoint_mut(self.slot).rollback(epoch);
+    }
+
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        let mut state = self
+            .shared
+            .try_borrow_mut()
+            .expect("entity runtime borrow conflict during rollback_publication");
+        state
+            .endpoint_mut(self.slot)
+            .rollback_publication(epoch, publication_id);
     }
 
     fn finalize_commit(&mut self, epoch: u64) {
