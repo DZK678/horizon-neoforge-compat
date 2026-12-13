@@ -3231,7 +3231,7 @@ impl BlockPathConsumer {
     }
 
     pub fn active_table(&self) -> Option<&BlockStateTable> {
-        self.active.as_ref()
+        self.active.as_ref().filter(|t| t.is_finalized())
     }
 
     fn splice_predecessor_epoch(&mut self, epoch: u64, mut replacement: Option<BlockStateTable>) {
@@ -3857,20 +3857,11 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
         true
     }
 
-    fn publication_lock_key(&self) -> Option<usize> {
-        Some(Arc::as_ptr(&self.inner) as usize)
-    }
-
-    fn lock_and_verify_finalized<'a>(
-        &'a self,
-        epoch: u64,
-        publication_id: u64,
-    ) -> Result<Option<Box<dyn crate::content_transaction::PublicationLockGuard + 'a>>> {
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| Error::State("shared block consumer lock poisoned"))?;
-        guard.verify_finalized(epoch, publication_id)?;
-        Ok(Some(Box::new(guard)))
+    fn builtin_publication_lock(
+        &self,
+    ) -> Option<crate::content_transaction::BuiltinPublicationLock<'_>> {
+        Some(crate::content_transaction::BuiltinPublicationLock::block(
+            self.inner.as_ref(),
+        ))
     }
 }

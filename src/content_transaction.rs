@@ -918,10 +918,136 @@ impl PublishedContentSnapshot {
 /// [`Self::finalize_commit`], or [`Self::revoke_epoch`] (especially `rollback`,
 /// which runs inside [`Drop`] during unwind). Consumers should also ignore
 /// `revoke_epoch` or `finalize_commit` calls for unknown epochs.
+/// Crate-owned handle to a shared built-in endpoint mutex used during atomic
+/// finalization verification and publication visibility.
 #[doc(hidden)]
-pub trait PublicationLockGuard {}
+pub struct BuiltinPublicationLock<'a>(BuiltinPublicationLockInner<'a>);
 
-impl<T: ?Sized> PublicationLockGuard for T {}
+enum BuiltinPublicationLockInner<'a> {
+    PacketPath(&'a std::sync::Mutex<PacketPathEndpoint>),
+    Block(&'a std::sync::Mutex<crate::blocks::BlockPathConsumer>),
+}
+
+enum BuiltinPublicationGuard<'a> {
+    PacketPath(std::sync::MutexGuard<'a, PacketPathEndpoint>),
+    Block(std::sync::MutexGuard<'a, crate::blocks::BlockPathConsumer>),
+}
+
+impl<'a> BuiltinPublicationLock<'a> {
+    pub(crate) fn packet_path(mutex: &'a std::sync::Mutex<PacketPathEndpoint>) -> Self {
+        Self(BuiltinPublicationLockInner::PacketPath(mutex))
+    }
+
+    pub(crate) fn block(mutex: &'a std::sync::Mutex<crate::blocks::BlockPathConsumer>) -> Self {
+        Self(BuiltinPublicationLockInner::Block(mutex))
+    }
+
+    fn mutex_addr(&self) -> usize {
+        match self.0 {
+            BuiltinPublicationLockInner::PacketPath(m) => std::ptr::from_ref(m) as usize,
+            BuiltinPublicationLockInner::Block(m) => std::ptr::from_ref(m) as usize,
+        }
+    }
+
+    fn poisoned_error(&self) -> Error {
+        match self.0 {
+            BuiltinPublicationLockInner::PacketPath(_) => {
+                Error::State("packet path endpoint lock poisoned")
+            }
+            BuiltinPublicationLockInner::Block(_) => {
+                Error::State("shared block consumer lock poisoned")
+            }
+        }
+    }
+
+    fn lock(&self) -> Result<BuiltinPublicationGuard<'a>> {
+        match self.0 {
+            BuiltinPublicationLockInner::PacketPath(m) => m
+                .lock()
+                .map(BuiltinPublicationGuard::PacketPath)
+                .map_err(|_| self.poisoned_error()),
+            BuiltinPublicationLockInner::Block(m) => m
+                .lock()
+                .map(BuiltinPublicationGuard::Block)
+                .map_err(|_| self.poisoned_error()),
+        }
+    }
+
+    fn try_lock(
+        &self,
+    ) -> std::result::Result<BuiltinPublicationGuard<'a>, std::sync::TryLockError<()>> {
+        match self.0 {
+            BuiltinPublicationLockInner::PacketPath(m) => match m.try_lock() {
+                Ok(g) => Ok(BuiltinPublicationGuard::PacketPath(g)),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    Err(std::sync::TryLockError::WouldBlock)
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => Err(
+                    std::sync::TryLockError::Poisoned(std::sync::PoisonError::new(())),
+                ),
+            },
+            BuiltinPublicationLockInner::Block(m) => match m.try_lock() {
+                Ok(g) => Ok(BuiltinPublicationGuard::Block(g)),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    Err(std::sync::TryLockError::WouldBlock)
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => Err(
+                    std::sync::TryLockError::Poisoned(std::sync::PoisonError::new(())),
+                ),
+            },
+        }
+    }
+}
+
+impl BuiltinPublicationGuard<'_> {
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        match self {
+            BuiltinPublicationGuard::PacketPath(g) => g.verify_finalized(epoch, publication_id),
+            BuiltinPublicationGuard::Block(g) => g.verify_finalized(epoch, publication_id),
+        }
+    }
+}
+
+fn acquire_all_builtin_publication_locks<'a>(
+    locks: &[BuiltinPublicationLock<'a>],
+) -> Result<Vec<BuiltinPublicationGuard<'a>>> {
+    if locks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if locks.len() == 1 {
+        return Ok(vec![locks[0].lock()?]);
+    }
+    let mut first_idx = 0usize;
+    loop {
+        let mut guards = Vec::with_capacity(locks.len());
+        // Block on `first_idx` only while holding ZERO other endpoint guards so
+        // this commit can never wait on a lock while retaining a partial set.
+        guards.push(locks[first_idx].lock()?);
+        let mut contended_idx = None;
+        for (idx, lock) in locks.iter().enumerate() {
+            if idx == first_idx {
+                continue;
+            }
+            match lock.try_lock() {
+                Ok(g) => guards.push(g),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    contended_idx = Some(idx);
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(lock.poisoned_error());
+                }
+            }
+        }
+        if let Some(idx) = contended_idx {
+            drop(guards);
+            std::thread::yield_now();
+            first_idx = idx;
+            continue;
+        }
+        return Ok(guards);
+    }
+}
 
 pub trait ContentPacketPathConsumer {
     fn path(&self) -> &PacketPath;
@@ -995,18 +1121,8 @@ pub trait ContentPacketPathConsumer {
     }
 
     #[doc(hidden)]
-    fn publication_lock_key(&self) -> Option<usize> {
+    fn builtin_publication_lock(&self) -> Option<BuiltinPublicationLock<'_>> {
         None
-    }
-
-    #[doc(hidden)]
-    fn lock_and_verify_finalized<'a>(
-        &'a self,
-        epoch: u64,
-        publication_id: u64,
-    ) -> Result<Option<Box<dyn PublicationLockGuard + 'a>>> {
-        self.verify_finalized(epoch, publication_id)?;
-        Ok(None)
     }
 }
 
@@ -2165,48 +2281,33 @@ impl RegistrySyncHost for ContentTransactionHost {
                 }
             }
         }
-        // Pass 2: lock this commit's shared built-in endpoints in canonical
-        // pointer-address order across `verify_finalized` and
-        // `finalized.store(true, Ordering::Release)` without any process-wide
-        // mutex. Disjoint endpoints never block each other, and overlapping
-        // hosts cannot interleave a mutation between verification and
-        // publication visibility.
+        // Pass 2: inspect built-in endpoints once (under `catch_unwind` so any
+        // panicking override still rolls back), verify non-shared built-in
+        // endpoints first, then acquire all crate-owned shared endpoint mutexes
+        // atomically without ever blocking while holding a partial lock set.
+        // Under the full crate-owned guard set, verify every shared endpoint,
+        // publish `finalized`, and install the host snapshot before releasing
+        // the stdlib `MutexGuard`s.
         if finalize_panic.is_none() && finalize_err.is_none() {
-            builtin_verify_paths.sort_by(|a, b| {
-                let ka = self
-                    .consumers
-                    .get(a)
-                    .and_then(|c| c.publication_lock_key())
-                    .unwrap_or(0);
-                let kb = self
-                    .consumers
-                    .get(b)
-                    .and_then(|c| c.publication_lock_key())
-                    .unwrap_or(0);
-                ka.cmp(&kb).then_with(|| a.cmp(b))
-            });
-            let mut held_guards: Vec<Box<dyn PublicationLockGuard + '_>> =
-                Vec::with_capacity(builtin_verify_paths.len());
-            let mut locked_keys: BTreeSet<usize> = BTreeSet::new();
+            let mut unlocked_builtin_paths: Vec<PacketPath> = Vec::new();
+            let mut shared_locks: Vec<(usize, BuiltinPublicationLock<'_>)> = Vec::new();
+            let mut seen_mutex_addrs: BTreeSet<usize> = BTreeSet::new();
             for path in &builtin_verify_paths {
                 if let Some(consumer) = self.consumers.get(path) {
-                    let lock_key = consumer.publication_lock_key();
-                    if let Some(key) = lock_key {
-                        if !locked_keys.insert(key) {
-                            continue;
-                        }
-                    }
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        consumer.lock_and_verify_finalized(batch_epoch, publication_id)
+                        consumer.builtin_publication_lock()
                     })) {
-                        Ok(Ok(Some(guard))) => {
-                            held_guards.push(guard);
+                        Ok(Some(lock)) => {
+                            let addr = lock.mutex_addr();
+                            if !seen_mutex_addrs.insert(addr) {
+                                finalize_err = Some(Error::State(
+                                    "duplicate built-in publication lock identity",
+                                ));
+                                break;
+                            }
+                            shared_locks.push((addr, lock));
                         }
-                        Ok(Ok(None)) => {}
-                        Ok(Err(err)) => {
-                            finalize_err = Some(err);
-                            break;
-                        }
+                        Ok(None) => unlocked_builtin_paths.push(path.clone()),
                         Err(payload) => {
                             finalize_panic = Some(payload);
                             break;
@@ -2215,12 +2316,66 @@ impl RegistrySyncHost for ContentTransactionHost {
                 }
             }
             if finalize_panic.is_none() && finalize_err.is_none() {
-                // Only expose the committed tables to concurrent readers once
-                // every consumer has completed `finalize_commit` and
-                // `verify_finalized` cleanly.
-                finalized.store(true, Ordering::Release);
+                for path in &unlocked_builtin_paths {
+                    if let Some(consumer) = self.consumers.get(path) {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            consumer.verify_finalized(batch_epoch, publication_id)
+                        })) {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                finalize_err = Some(err);
+                                break;
+                            }
+                            Err(payload) => {
+                                finalize_panic = Some(payload);
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            drop(held_guards);
+            if finalize_panic.is_none() && finalize_err.is_none() {
+                shared_locks.sort_by_key(|(addr, _)| *addr);
+                let ordered_locks: Vec<BuiltinPublicationLock<'_>> =
+                    shared_locks.into_iter().map(|(_, lock)| lock).collect();
+                match acquire_all_builtin_publication_locks(&ordered_locks) {
+                    Ok(held_guards) => {
+                        for guard in &held_guards {
+                            if let Err(err) = guard.verify_finalized(batch_epoch, publication_id) {
+                                finalize_err = Some(err);
+                                break;
+                            }
+                        }
+                        if finalize_err.is_none() {
+                            // Only expose the committed tables to concurrent
+                            // readers once every consumer has completed
+                            // `finalize_commit` and `verify_finalized` cleanly,
+                            // and install the host snapshot before releasing
+                            // the crate-owned stdlib `MutexGuard`s.
+                            finalized.store(true, Ordering::Release);
+                            if let Some(old) =
+                                self.active_snapshot.replace(PublishedContentSnapshot {
+                                    publication_id,
+                                    revoked: Arc::new(AtomicBool::new(false)),
+                                    epoch: batch_epoch,
+                                    lifetime,
+                                    tables,
+                                    bound_paths,
+                                })
+                            {
+                                old.mark_revoked();
+                            }
+                            self.state = ContentTransactionState::Published;
+                            drop(held_guards);
+                            return Ok(());
+                        }
+                        drop(held_guards);
+                    }
+                    Err(err) => {
+                        finalize_err = Some(err);
+                    }
+                }
+            }
         }
         if let Some(payload) = finalize_panic {
             if let Some(old) = self.active_snapshot.take() {
@@ -2235,32 +2390,16 @@ impl RegistrySyncHost for ContentTransactionHost {
             self.state = ContentTransactionState::Poisoned;
             std::panic::resume_unwind(payload);
         }
-        if let Some(err) = finalize_err {
-            if let Some(old) = self.active_snapshot.take() {
-                old.mark_revoked();
-            }
-            let _ = self.rollback_consumers_for_publication(
-                batch_epoch,
-                publication_id,
-                &finalize_paths,
-            );
-            self.revoked_epochs.insert(batch_epoch);
-            self.state = ContentTransactionState::Poisoned;
-            self.failure.get_or_insert(err.clone());
-            return Err(err);
-        }
-        if let Some(old) = self.active_snapshot.replace(PublishedContentSnapshot {
-            publication_id,
-            revoked: Arc::new(AtomicBool::new(false)),
-            epoch: batch_epoch,
-            lifetime,
-            tables,
-            bound_paths,
-        }) {
+        let err = finalize_err.unwrap_or(Error::State("commit finalization failed"));
+        if let Some(old) = self.active_snapshot.take() {
             old.mark_revoked();
         }
-        self.state = ContentTransactionState::Published;
-        Ok(())
+        let _ =
+            self.rollback_consumers_for_publication(batch_epoch, publication_id, &finalize_paths);
+        self.revoked_epochs.insert(batch_epoch);
+        self.state = ContentTransactionState::Poisoned;
+        self.failure.get_or_insert(err.clone());
+        Err(err)
     }
 
     fn clear_epoch(&mut self, epoch: u64) {

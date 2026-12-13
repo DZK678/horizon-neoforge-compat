@@ -8069,7 +8069,6 @@ fn block_with_consumer_callback_can_revoke_disjoint_item_while_block_host_mutate
     };
     use horizon_neoforge_compat::items::ItemEndpointHandle;
     use horizon_neoforge_compat::registry::Snapshot;
-    use std::sync::{Arc, Barrier};
 
     let lifetime = ContentLifetime::baseline(1, "disjoint-lock-order-test").unwrap();
     let blk_in_path =
@@ -8124,24 +8123,64 @@ fn block_with_consumer_callback_can_revoke_disjoint_item_while_block_host_mutate
         .unwrap()],
     )
     .unwrap();
-    let mut blk_host = ContentTransactionHost::new(
-        blk_inv,
-        vec![
-            Box::new(shared_blk_in.clone()),
-            Box::new(shared_blk_out.clone()),
-        ],
-    )
-    .unwrap();
-    let blk_snaps = BTreeMap::from([(
-        id("minecraft:block"),
-        Snapshot {
-            registry: id("minecraft:block"),
-            ids: BTreeMap::from([(0, id("minecraft:air"))]),
-            aliases: BTreeMap::new(),
-        },
-    )]);
-    let blk_batch = blk_host.validate_content(1, &blk_snaps).unwrap();
-    blk_host.commit_atomically(1, blk_batch).unwrap();
+    use horizon_neoforge_compat::content_transaction::PublishedRegistryTable;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct RevokeSignalConsumer {
+        inner: SharedBlockPathConsumer,
+        on_revoke_enter: mpsc::SyncSender<()>,
+    }
+
+    impl ContentPacketPathConsumer for RevokeSignalConsumer {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            let _ = self.on_revoke_enter.send(());
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            let _ = self.on_revoke_enter.send(());
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_clean_state(&self) -> Result<()> {
+            self.inner.verify_clean_state()
+        }
+        fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_activated(epoch, publication_id)
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_finalized(epoch, publication_id)
+        }
+    }
+
+    let (revoke_enter_tx, revoke_enter_rx) = mpsc::sync_channel::<()>(1);
+    let (blk_committed_tx, blk_committed_rx) = mpsc::sync_channel::<()>(1);
+    let (reader_locked_tx, reader_locked_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<&'static str>(2);
+    let done_r = done_tx.clone();
 
     let item_inv = SupportedContentInventory::new(
         lifetime.clone(),
@@ -8175,29 +8214,319 @@ fn block_with_consumer_callback_can_revoke_disjoint_item_while_block_host_mutate
     let item_batch = item_host.validate_content(1, &item_snaps).unwrap();
     item_host.commit_atomically(1, item_batch).unwrap();
 
-    // Thread R holds `shared_blk_in`'s mutex in `with_consumer`, waits until
-    // Thread W is about to revoke `blk_host` (blocking on `shared_blk_in`),
-    // and then revokes `disjoint_item_in`. Without a global gate, both
-    // threads complete cleanly without deadlocking.
-    let barrier = Arc::new(Barrier::new(2));
-    let b_r = Arc::clone(&barrier);
+    let writer_blk_in = shared_blk_in.clone();
+    let writer_blk_out = shared_blk_out.clone();
+    let writer = std::thread::spawn(move || {
+        let mut blk_host = ContentTransactionHost::new(
+            blk_inv,
+            vec![
+                Box::new(RevokeSignalConsumer {
+                    inner: writer_blk_in,
+                    on_revoke_enter: revoke_enter_tx,
+                }),
+                Box::new(writer_blk_out),
+            ],
+        )
+        .unwrap();
+        let blk_snaps = BTreeMap::from([(
+            id("minecraft:block"),
+            Snapshot {
+                registry: id("minecraft:block"),
+                ids: BTreeMap::from([(0, id("minecraft:air"))]),
+                aliases: BTreeMap::new(),
+            },
+        )]);
+        let blk_batch = blk_host.validate_content(1, &blk_snaps).unwrap();
+        blk_host.commit_atomically(1, blk_batch).unwrap();
+        blk_committed_tx.send(()).unwrap();
+        reader_locked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader should acquire block mutex");
+        blk_host.revoke_epoch(1);
+        done_tx.send("writer").unwrap();
+    });
+
+    blk_committed_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer should commit block host");
+
+    // Thread R holds `shared_blk_in`'s mutex in `with_consumer`, waits for the
+    // deterministic hook signaling Thread W has entered `revoke_epoch` on the
+    // block endpoint, and then revokes `disjoint_item_in`. Bounded completion
+    // checks ensure any deadlock fails the test instead of hanging.
     let reader_blk = shared_blk_in.clone();
     let mut reader_item = disjoint_item_in.clone();
     let reader = std::thread::spawn(move || {
         reader_blk
             .with_consumer(|c| {
                 assert_eq!(c.active_epoch(), Some(1));
-                b_r.wait();
-                std::thread::sleep(std::time::Duration::from_millis(20));
+                reader_locked_tx.send(()).unwrap();
+                revoke_enter_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("writer should enter block revoke_epoch");
                 reader_item.revoke_epoch(1);
                 Ok(())
             })
             .unwrap();
+        done_r.send("reader").unwrap();
     });
 
-    barrier.wait();
-    blk_host.revoke_epoch(1);
+    for _ in 0..2 {
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("disjoint revoke and with_consumer must not deadlock");
+    }
     reader.join().unwrap();
+    writer.join().unwrap();
     assert_eq!(shared_blk_in.active_epoch(), None);
     assert_eq!(disjoint_item_in.active_epoch(), None);
+}
+
+#[test]
+fn mixed_item_block_commit_does_not_deadlock_with_block_with_consumer_item_read_and_hides_unfinalized_block_table(
+) {
+    use horizon_neoforge_compat::blocks::{
+        BlockCatalog, BlockDefinition, BlockPathConsumer, ServerStateLayout,
+        SharedBlockPathConsumer,
+    };
+    use horizon_neoforge_compat::content_transaction::PublishedRegistryTable;
+    use horizon_neoforge_compat::items::ItemEndpointHandle;
+    use horizon_neoforge_compat::registry::Snapshot;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct PrePass2HookConsumer {
+        inner: PacketPathEndpoint,
+        start_reader_tx: mpsc::SyncSender<()>,
+        reader_holding_block_rx: mpsc::Receiver<()>,
+    }
+
+    impl ContentPacketPathConsumer for PrePass2HookConsumer {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_clean_state(&self) -> Result<()> {
+            self.inner.verify_clean_state()
+        }
+        fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_activated(epoch, publication_id)
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_finalized(epoch, publication_id)?;
+            self.start_reader_tx.send(()).unwrap();
+            self.reader_holding_block_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("reader should acquire block mutex before Pass 2");
+            Ok(())
+        }
+    }
+
+    let lifetime = ContentLifetime::baseline(11, "mixed-item-block-lock-test").unwrap();
+    let blk_in_path =
+        PacketPath::new(ContentDomain::Block, PacketDirection::Inbound, "mix:blk_in").unwrap();
+    let blk_out_path = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "mix:blk_out",
+    )
+    .unwrap();
+    let item_in_path =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Inbound, "mix:item_in").unwrap();
+    let item_out_path = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Outbound,
+        "mix:item_out",
+    )
+    .unwrap();
+    let ent_in_path = PacketPath::new(
+        ContentDomain::EntityType,
+        PacketDirection::Inbound,
+        "mix:ent_in",
+    )
+    .unwrap();
+    let ent_out_path = PacketPath::new(
+        ContentDomain::EntityType,
+        PacketDirection::Outbound,
+        "mix:ent_out",
+    )
+    .unwrap();
+
+    let air_def = BlockDefinition::new("minecraft:air", 0, 0, vec![], true, None).unwrap();
+    let air_fp = air_def.semantic_fingerprint();
+    let catalog = BlockCatalog::new(vec![air_def]).unwrap();
+    let shared_blk_in = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_in_path.clone(),
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let shared_blk_out = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_out_path.clone(),
+            catalog,
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let item_in = ItemEndpointHandle::new(item_in_path.clone());
+    let item_out = ItemEndpointHandle::new(item_out_path.clone());
+    let (start_reader_tx, start_reader_rx) = mpsc::sync_channel::<()>(1);
+    let (reader_holding_tx, reader_holding_rx) = mpsc::sync_channel::<()>(1);
+    let hook_in = PrePass2HookConsumer {
+        inner: PacketPathEndpoint::new(ent_in_path.clone()),
+        start_reader_tx,
+        reader_holding_block_rx: reader_holding_rx,
+    };
+    let ent_out = PacketPathEndpoint::new(ent_out_path.clone());
+
+    let inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![
+            SupportedRegistrySpec::new(
+                ContentDomain::Block,
+                true,
+                vec![blk_in_path, blk_out_path],
+                vec![ContentEntrySpec::both_ways("minecraft:air", 0, air_fp, "blk").unwrap()],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                ContentDomain::Item,
+                true,
+                vec![item_in_path, item_out_path],
+                vec![ContentEntrySpec::both_ways("minecraft:stone", 1, 22, "item").unwrap()],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                ContentDomain::EntityType,
+                true,
+                vec![ent_in_path, ent_out_path],
+                vec![ContentEntrySpec::both_ways("minecraft:pig", 0, 33, "ent").unwrap()],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let (done_tx, done_rx) = mpsc::sync_channel::<&'static str>(2);
+    let done_r = done_tx.clone();
+    let reader_blk = shared_blk_in.clone();
+    let reader_item = item_in.clone();
+    let reader_lifetime = lifetime.clone();
+    let reader = std::thread::spawn(move || {
+        start_reader_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("commit should reach Pass 1 hook");
+        reader_blk
+            .with_consumer(|c| {
+                // Before Pass 2 flips `finalized`, raw `active_table()` must
+                // fail closed (`None`) rather than exposing the candidate table.
+                assert!(
+                    c.active_table().is_none(),
+                    "unfinalized block table must not be exposed via active_table()"
+                );
+                reader_holding_tx.send(()).unwrap();
+                std::thread::yield_now();
+                let res = reader_item.translate_inbound(1, &reader_lifetime, 0);
+                assert!(
+                    res.is_err(),
+                    "unfinalized item endpoint must reject inbound translation"
+                );
+                Ok(())
+            })
+            .unwrap();
+        done_r.send("reader").unwrap();
+    });
+
+    let commit_blk_in = shared_blk_in.clone();
+    let commit_blk_in_check = shared_blk_in.clone();
+    let committer = std::thread::spawn(move || {
+        let mut host = ContentTransactionHost::new(
+            inv,
+            vec![
+                Box::new(item_in),
+                Box::new(item_out),
+                Box::new(commit_blk_in),
+                Box::new(shared_blk_out),
+                Box::new(hook_in),
+                Box::new(ent_out),
+            ],
+        )
+        .unwrap();
+        let snaps = BTreeMap::from([
+            (
+                id("minecraft:block"),
+                Snapshot {
+                    registry: id("minecraft:block"),
+                    ids: BTreeMap::from([(0, id("minecraft:air"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+            (
+                id("minecraft:item"),
+                Snapshot {
+                    registry: id("minecraft:item"),
+                    ids: BTreeMap::from([(0, id("minecraft:stone"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+            (
+                id("minecraft:entity_type"),
+                Snapshot {
+                    registry: id("minecraft:entity_type"),
+                    ids: BTreeMap::from([(0, id("minecraft:pig"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+        ]);
+        let batch = host.validate_content(1, &snaps).unwrap();
+        host.commit_atomically(1, batch).unwrap();
+        assert!(
+            commit_blk_in_check
+                .with_consumer(|c| Ok(c.active_table().is_some()))
+                .unwrap(),
+            "finalized block table must be visible after commit_atomically succeeds"
+        );
+        done_tx.send("committer").unwrap();
+    });
+
+    for _ in 0..2 {
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mixed item+block commit and with_consumer item read must not deadlock");
+    }
+    reader.join().unwrap();
+    committer.join().unwrap();
 }
