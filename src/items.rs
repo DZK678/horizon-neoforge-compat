@@ -1293,7 +1293,11 @@ pub struct ComponentWireReader<'a> {
 
 impl<'a> ComponentWireReader<'a> {
     fn new(bytes: &'a [u8], limits: ItemCodecLimits) -> Result<Self> {
-        if bytes.len() > limits.max_packet_bytes {
+        Self::with_max_bytes(bytes, limits.max_packet_bytes)
+    }
+
+    pub(crate) fn with_max_bytes(bytes: &'a [u8], max_bytes: usize) -> Result<Self> {
+        if bytes.len() > max_bytes {
             return Err(Error::Limit("item wire buffer"));
         }
         Ok(Self { bytes, pos: 0 })
@@ -1414,7 +1418,7 @@ impl<'a> ComponentWireReader<'a> {
         Id::parse(&self.read_string(MAX_ID)?)
     }
 
-    fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         if self.pos != self.bytes.len() {
             Err(Error::Trailing)
         } else {
@@ -1430,7 +1434,7 @@ pub struct ComponentWireWriter {
 }
 
 impl ComponentWireWriter {
-    fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             bytes: Vec::new(),
             max_bytes,
@@ -1535,7 +1539,7 @@ impl ComponentWireWriter {
         self.write_string(id.as_str(), MAX_ID)
     }
 
-    fn finish(self) -> Vec<u8> {
+    pub(crate) fn finish(self) -> Vec<u8> {
         self.bytes
     }
 }
@@ -2057,7 +2061,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         Ok(w.finish())
     }
 
-    fn decode_optional_stack(
+    pub(crate) fn decode_optional_stack(
         &self,
         r: &mut ComponentWireReader<'_>,
         depth: usize,
@@ -2079,7 +2083,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         Ok(ItemStack::NonEmpty(stack))
     }
 
-    fn decode_non_empty_stack(
+    pub(crate) fn decode_non_empty_stack(
         &self,
         r: &mut ComponentWireReader<'_>,
         depth: usize,
@@ -2118,7 +2122,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         Ok(NonEmptyItemStack { count, item, patch })
     }
 
-    fn encode_optional_stack(
+    pub(crate) fn encode_optional_stack(
         &self,
         stack: &ItemStack,
         w: &mut ComponentWireWriter,
@@ -2135,7 +2139,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         }
     }
 
-    fn encode_non_empty_stack(
+    pub(crate) fn encode_non_empty_stack(
         &self,
         stack: &NonEmptyItemStack,
         w: &mut ComponentWireWriter,
@@ -2296,7 +2300,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         Ok(())
     }
 
-    fn decode_component_value(
+    pub(crate) fn decode_component_value(
         &self,
         component_id: &Id,
         r: &mut ComponentWireReader<'_>,
@@ -2553,7 +2557,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         }
     }
 
-    fn encode_component_value(
+    pub(crate) fn encode_component_value(
         &self,
         component_id: &Id,
         value: &DataComponentValue,
@@ -3344,7 +3348,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         }
     }
 
-    fn decode_sound_event_holder(
+    pub(crate) fn decode_sound_event_holder(
         &self,
         r: &mut ComponentWireReader<'_>,
     ) -> Result<HolderOrInline<InlineSoundEvent>> {
@@ -3362,7 +3366,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         })
     }
 
-    fn encode_sound_event_holder(
+    pub(crate) fn encode_sound_event_holder(
         &self,
         holder: &HolderOrInline<InlineSoundEvent>,
         w: &mut ComponentWireWriter,
@@ -4105,14 +4109,14 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
     }
 }
 
-struct StackBudget {
+pub(crate) struct StackBudget {
     max_depth: usize,
     max_stacks: usize,
     stacks_seen: usize,
 }
 
 impl StackBudget {
-    fn new(limits: ItemCodecLimits) -> Self {
+    pub(crate) fn new(limits: ItemCodecLimits) -> Self {
         Self {
             max_depth: limits.max_nesting_depth,
             max_stacks: limits.max_total_stacks,
@@ -4134,7 +4138,7 @@ impl StackBudget {
 }
 
 #[derive(Default)]
-struct NbtBudget {
+pub(crate) struct NbtBudget {
     nodes: usize,
     string_bytes: usize,
 }
@@ -4185,12 +4189,15 @@ fn encode_nbt_compound(
     encode_nbt_compound_body(entries, w, 1, budget)
 }
 
-fn decode_nbt_value(r: &mut ComponentWireReader<'_>, budget: &mut NbtBudget) -> Result<ItemNbt> {
+pub(crate) fn decode_nbt_value(
+    r: &mut ComponentWireReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<ItemNbt> {
     let tag_type = r.read_u8()?;
     decode_nbt_payload(r, tag_type, 1, budget)
 }
 
-fn encode_nbt_value(
+pub(crate) fn encode_nbt_value(
     value: &ItemNbt,
     w: &mut ComponentWireWriter,
     budget: &mut NbtBudget,

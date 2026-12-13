@@ -16,6 +16,7 @@ pub mod loader;
 pub mod modded;
 pub mod negotiation;
 pub mod plug;
+pub mod recipes_tags;
 pub mod registry;
 pub mod registry_sync;
 pub mod session;
