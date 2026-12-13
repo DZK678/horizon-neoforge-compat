@@ -110,5 +110,7 @@ into `ContentTransactionHost` (`src/content_transaction.rs`):
   (`GOAL.md` steps 21–24).
 - Both production finish refusals (`Loader::finish_configuration`,
   `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
-  latch) and all default opt-outs remain completely unchanged. Offline
-  synthetic tests only; no Minecraft server was started. **CANNOT JOIN.**
+  latch) and all default opt-outs remain completely unchanged. Offline synthetic tests only; no Minecraft server was started. Closed on
+  verified hosted run `49053906774` (commit
+  `7e676cd23fc2bc294aa306ae3a3ddce0b209d287`; see
+  `docs/validation-items-hosted.md`). Tracker moves to **78/100; CANNOT JOIN.**

@@ -23,8 +23,8 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, message):
             report.validate(self.data)
 
-    def test_baseline_valid_and_sixty_six_percent(self):
-        self.assertEqual(report.score(report.validate(self.data)), 66)
+    def test_baseline_valid_and_seventy_eight_percent(self):
+        self.assertEqual(report.score(report.validate(self.data)), 78)
 
     def test_non_object_metadata_root_refuses(self):
         for value in (None, [], 'metadata'):
@@ -59,7 +59,7 @@ class ReportTests(unittest.TestCase):
         for status in ('blocked', 'in_progress', 'not_started'):
             changed = copy.deepcopy(tasks)
             changed['owner']['status'] = status
-            self.assertEqual(report.score(changed), 62)
+            self.assertEqual(report.score(changed), 74)
 
     def test_weights_must_total_one_hundred(self):
         self.task('pins')['weight'] += 1
@@ -152,7 +152,7 @@ class ReportTests(unittest.TestCase):
     def test_report_is_deterministic_and_contains_no_ready_claim(self):
         first = report.render(self.data)
         self.assertEqual(first, report.render(self.data))
-        self.assertIn('66% (66/100 points)', first)
+        self.assertIn('78% (78/100 points)', first)
         self.assertIn('mod rewrites: NO', first)
         self.assertIn('CANNOT JOIN', first)
         self.assertIn('both finish refusals remain', first)

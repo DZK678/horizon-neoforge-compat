@@ -9,9 +9,9 @@
     "horizon": "ae632edf48f6cae3ba52a5c81523ec712488c9cc"
   },
   "last_engine_validation": {
-    "tested_sha": "ee72094c8da1762b91f079d8128766d7a240c11d",
-    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49037604786",
-    "retained_evidence": "integration/hosted-49037604786-full-check.txt"
+    "tested_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287",
+    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49053906774",
+    "retained_evidence": "integration/hosted-49053906774-full-check.txt"
   },
   "sections": [
     {
@@ -720,9 +720,30 @@
           "id": "items",
           "title": "Items and data components",
           "weight": 4,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Real inbound/outbound item stacks, components and nested content are translated semantically with independent/round-trip tests.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-items-hosted.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "integration/hosted-49053906774-core.txt",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "src/items.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "tests/items.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "docs/ITEMS.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            }
+          ],
           "depends_on": [
             "content-transaction"
           ]
@@ -731,9 +752,30 @@
           "id": "blocks",
           "title": "Blocks, states, chunks and palettes",
           "weight": 5,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Real block/state/chunk/palette paths apply semantic mappings in both directions, including unsupported-content failures.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-blocks-hosted.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "integration/hosted-49053906774-core.txt",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "src/blocks.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "tests/blocks.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "docs/BLOCKS.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            }
+          ],
           "depends_on": [
             "content-transaction"
           ]
@@ -742,9 +784,30 @@
           "id": "entities",
           "title": "Entities and serializers",
           "weight": 3,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Real entity types, metadata serializers and payload paths use verified semantic adapters both ways.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-entities-hosted.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "integration/hosted-49053906774-core.txt",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "src/entities.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "tests/entities.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "docs/ENTITIES.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            }
+          ],
           "depends_on": [
             "content-transaction"
           ]
@@ -753,7 +816,7 @@
           "id": "recipes-tags",
           "title": "Recipes, tags and remaining content-bearing paths",
           "weight": 4,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Audit complete packet/content surface; recipes, tags, menus and remaining relevant IDs/semantics are implemented or explicitly rejected before finish.",
           "evidence": [],
           "depends_on": [
