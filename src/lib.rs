@@ -6,6 +6,7 @@ pub mod component;
 pub mod config_files;
 pub mod content_transaction;
 pub mod data_maps;
+pub mod entities;
 pub mod extensible_enums;
 pub mod extension;
 pub mod feature_flags;

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "rubric_version": 1,
-  "updated": "2026-12-12",
+  "updated": "2026-12-13",
   "baseline": {
     "minecraft": "1.21.1",
     "protocol": 767,
@@ -9,9 +9,9 @@
     "horizon": "ae632edf48f6cae3ba52a5c81523ec712488c9cc"
   },
   "last_engine_validation": {
-    "tested_sha": "9a524a527a51e9299822db2df7a8ae376088206a",
-    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/48981374910",
-    "retained_evidence": "integration/hosted-48981374910-full-check.txt"
+    "tested_sha": "ee72094c8da1762b91f079d8128766d7a240c11d",
+    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49037604786",
+    "retained_evidence": "integration/hosted-49037604786-full-check.txt"
   },
   "sections": [
     {
@@ -682,9 +682,34 @@
           "id": "content-transaction",
           "title": "Real host inventory and atomic publication",
           "weight": 4,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Define supported content inventory and implement transactional both-way semantic validation/publication across real host packet paths, with rollback/refusal.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-content-transaction-hosted.md",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "integration/hosted-49037604786-core.txt",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "src/content_transaction.rs",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "tests/content_transaction.rs",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "src/registry_sync.rs",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "docs/CONTENT_TRANSACTION.md",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            }
+          ],
           "depends_on": [
             "staging",
             "numeric-maps",
@@ -695,7 +720,7 @@
           "id": "items",
           "title": "Items and data components",
           "weight": 4,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Real inbound/outbound item stacks, components and nested content are translated semantically with independent/round-trip tests.",
           "evidence": [],
           "depends_on": [
@@ -706,7 +731,7 @@
           "id": "blocks",
           "title": "Blocks, states, chunks and palettes",
           "weight": 5,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Real block/state/chunk/palette paths apply semantic mappings in both directions, including unsupported-content failures.",
           "evidence": [],
           "depends_on": [
@@ -717,7 +742,7 @@
           "id": "entities",
           "title": "Entities and serializers",
           "weight": 3,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Real entity types, metadata serializers and payload paths use verified semantic adapters both ways.",
           "evidence": [],
           "depends_on": [
@@ -742,7 +767,7 @@
           "id": "resource-semantics",
           "title": "Resource and datapack semantic parity",
           "weight": 2,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Known-pack/resource/datapack claims correspond to actual implemented host semantics, not hash/name equality or forged pack support.",
           "evidence": [],
           "depends_on": [
