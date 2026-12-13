@@ -3098,10 +3098,16 @@ fn into_consumers_reports_error_when_consumer_panics_on_revoke_and_stays_active(
         fn rollback(&mut self, epoch: u64) {
             self.inner.rollback(epoch);
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
         fn finalize_commit(&mut self, epoch: u64) {
             self.inner.finalize_commit(epoch);
         }
         fn revoke_epoch(&mut self, _epoch: u64) {
+            panic!("simulated revoke panic leaving consumer active");
+        }
+        fn revoke_publication(&mut self, _epoch: u64, _publication_id: u64) {
             panic!("simulated revoke panic leaving consumer active");
         }
         fn active_epoch(&self) -> Option<u64> {
@@ -3188,6 +3194,9 @@ fn unfinalized_publication_is_invisible_to_readers_during_finalize_commit() {
         fn rollback(&mut self, epoch: u64) {
             self.inner.rollback(epoch);
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
         fn finalize_commit(&mut self, epoch: u64) {
             self.inner.finalize_commit(epoch);
             let visible = self
@@ -3198,6 +3207,9 @@ fn unfinalized_publication_is_invisible_to_readers_during_finalize_commit() {
         }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
         }
         fn active_epoch(&self) -> Option<u64> {
             self.inner.active_epoch()
@@ -3291,11 +3303,18 @@ fn revoke_epoch_panic_after_clearing_state_still_blocks_into_consumers_handoff()
         fn rollback(&mut self, epoch: u64) {
             self.inner.rollback(epoch);
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
         fn finalize_commit(&mut self, epoch: u64) {
             self.inner.finalize_commit(epoch);
         }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
+            panic!("simulated panic after clearing endpoint table");
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
             panic!("simulated panic after clearing endpoint table");
         }
         fn active_epoch(&self) -> Option<u64> {
@@ -3387,6 +3406,9 @@ fn block_state_table_live_reads_are_gated_on_publication_finality_and_poisoned_m
         fn rollback(&mut self, epoch: u64) {
             self.inner.rollback(epoch);
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
         fn finalize_commit(&mut self, epoch: u64) {
             self.inner.finalize_commit(epoch);
             let res = self
@@ -3405,6 +3427,9 @@ fn block_state_table_live_reads_are_gated_on_publication_finality_and_poisoned_m
         }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
         }
         fn active_epoch(&self) -> Option<u64> {
             self.inner.active_epoch()
@@ -3902,6 +3927,9 @@ fn shared_endpoint_finalization_rejects_other_host_publication_and_preserves_it_
         fn rollback(&mut self, epoch: u64) {
             self.inner.rollback(epoch);
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
         fn finalize_commit(&mut self, epoch: u64) {
             self.inner.finalize_commit(epoch);
             if let Some((mut host_b, batch_b)) = self.host_b.borrow_mut().take() {
@@ -3911,6 +3939,9 @@ fn shared_endpoint_finalization_rejects_other_host_publication_and_preserves_it_
         }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
         }
         fn active_epoch(&self) -> Option<u64> {
             self.inner.active_epoch()
@@ -4073,14 +4104,24 @@ fn rollback_panic_after_clearing_state_still_blocks_into_consumers_handoff() {
             self.inner.rollback(epoch);
             panic!("simulated rollback panic after clearing state");
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+            panic!("simulated rollback panic after clearing state");
+        }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
         }
         fn active_epoch(&self) -> Option<u64> {
             self.inner.active_epoch()
         }
         fn has_staged(&self) -> bool {
             self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_finalized(epoch, publication_id)
         }
     }
 
@@ -4100,14 +4141,23 @@ fn rollback_panic_after_clearing_state_still_blocks_into_consumers_handoff() {
         fn rollback(&mut self, epoch: u64) {
             self.inner.rollback(epoch);
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
         }
         fn active_epoch(&self) -> Option<u64> {
             self.inner.active_epoch()
         }
         fn has_staged(&self) -> bool {
             self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_finalized(epoch, publication_id)
         }
     }
 
@@ -4595,15 +4645,19 @@ fn merchant_item_cost_lookups_stay_pinned_across_same_label_publication_swap() {
 }
 
 #[test]
-fn custom_consumer_without_verify_finalized_fails_closed() {
+fn post_activation_verification_failure_restores_incumbent_on_shared_endpoints() {
+    use horizon_neoforge_compat::blocks::{
+        BlockCatalog, BlockDefinition, BlockPathConsumer, ServerBlockStateLayout,
+        ServerStateLayout, SharedBlockPathConsumer,
+    };
     use horizon_neoforge_compat::content_transaction::{
         ContentTransactionLimits, ContentTransactionState, PublishedRegistryTable,
     };
 
-    struct UnverifiedWrapperConsumer {
+    struct FailingVerifyConsumer {
         inner: PacketPathEndpoint,
     }
-    impl ContentPacketPathConsumer for UnverifiedWrapperConsumer {
+    impl ContentPacketPathConsumer for FailingVerifyConsumer {
         fn path(&self) -> &PacketPath {
             self.inner.path()
         }
@@ -4616,8 +4670,14 @@ fn custom_consumer_without_verify_finalized_fails_closed() {
         fn rollback(&mut self, epoch: u64) {
             self.inner.rollback(epoch);
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
         }
         fn active_epoch(&self) -> Option<u64> {
             self.inner.active_epoch()
@@ -4625,51 +4685,177 @@ fn custom_consumer_without_verify_finalized_fails_closed() {
         fn has_staged(&self) -> bool {
             self.inner.has_staged()
         }
-        // Deliberately inherits default finalize_commit and verify_finalized.
+        fn verify_finalized(&self, _epoch: u64, _publication_id: u64) -> Result<()> {
+            Err(Error::State(
+                "simulated post-activation verification failure",
+            ))
+        }
     }
 
-    let lifetime = ContentLifetime::baseline(1, "unverified-wrapper").unwrap();
-    let p_in =
-        PacketPath::new(ContentDomain::RecipeType, PacketDirection::Inbound, "u:in").unwrap();
-    let p_out = PacketPath::new(
+    let lifetime = ContentLifetime::baseline(1, "verify-fail-restore").unwrap();
+    let def = BlockDefinition::new("minecraft:stone", 1, 0, vec![], false, None).unwrap();
+    let fp = def.semantic_fingerprint();
+    let catalog = BlockCatalog::new(vec![def]).unwrap();
+    let layout = BTreeMap::from([(
+        id("minecraft:stone"),
+        ServerBlockStateLayout::contiguous_same_order(0).unwrap(),
+    )]);
+
+    let blk_in =
+        PacketPath::new(ContentDomain::Block, PacketDirection::Inbound, "v:blk_in").unwrap();
+    let blk_out =
+        PacketPath::new(ContentDomain::Block, PacketDirection::Outbound, "v:blk_out").unwrap();
+    let item_in =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Inbound, "v:item_in").unwrap();
+    let item_out =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Outbound, "v:item_out").unwrap();
+    let fail_in = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Inbound,
+        "v:fail_in",
+    )
+    .unwrap();
+    let fail_out = PacketPath::new(
         ContentDomain::RecipeType,
         PacketDirection::Outbound,
-        "u:out",
+        "v:fail_out",
     )
     .unwrap();
-    let spec = SupportedRegistrySpec::new(
-        ContentDomain::RecipeType,
-        true,
-        vec![p_in.clone(), p_out.clone()],
-        vec![ContentEntrySpec::both_ways("minecraft:crafting", 1, 0x1, "rt").unwrap()],
-        AliasPolicy::RejectAll,
-    )
-    .unwrap();
-    let inv =
-        SupportedContentInventory::new(lifetime, ContentTransactionLimits::default(), vec![spec])
-            .unwrap();
-    let consumers: Vec<Box<dyn ContentPacketPathConsumer>> = vec![
-        Box::new(UnverifiedWrapperConsumer {
-            inner: PacketPathEndpoint::new(p_in),
-        }),
-        Box::new(PacketPathEndpoint::new(p_out)),
-    ];
-    let mut host = ContentTransactionHost::new(inv, consumers).unwrap();
+
+    let shared_blk_in = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_in.clone(),
+            catalog.clone(),
+            ServerStateLayout::Explicit(layout.clone()),
+        )
+        .unwrap(),
+    );
+    let shared_blk_out = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_out.clone(),
+            catalog,
+            ServerStateLayout::Explicit(layout),
+        )
+        .unwrap(),
+    );
+    let shared_item_in = ItemEndpointHandle::new(item_in.clone());
+    let shared_item_out = ItemEndpointHandle::new(item_out.clone());
+
+    let make_inv = |with_fail: bool, item_local_id: u32| {
+        let mut specs = vec![
+            SupportedRegistrySpec::new(
+                ContentDomain::Block,
+                true,
+                vec![blk_in.clone(), blk_out.clone()],
+                vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "blk").unwrap()],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                ContentDomain::Item,
+                true,
+                vec![item_in.clone(), item_out.clone()],
+                vec![
+                    ContentEntrySpec::both_ways("minecraft:stone", item_local_id, 0x1, "item")
+                        .unwrap(),
+                ],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        ];
+        if with_fail {
+            specs.push(
+                SupportedRegistrySpec::new(
+                    ContentDomain::RecipeType,
+                    true,
+                    vec![fail_in.clone(), fail_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:crafting", 1, 0x2, "rt").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            );
+        }
+        SupportedContentInventory::new(lifetime.clone(), ContentTransactionLimits::default(), specs)
+            .unwrap()
+    };
+
     let mut snaps = BTreeMap::new();
-    let mut ids = BTreeMap::new();
-    ids.insert(0, id("minecraft:crafting"));
+    let stone_ids = BTreeMap::from([(0, id("minecraft:stone"))]);
     snaps.insert(
-        id(REGISTRY_RECIPE_TYPE),
+        id("minecraft:block"),
         Snapshot {
-            registry: id(REGISTRY_RECIPE_TYPE),
-            ids,
+            registry: id("minecraft:block"),
+            ids: stone_ids.clone(),
             aliases: BTreeMap::new(),
         },
     );
-    let prepared = host.validate_content(1, &snaps).unwrap();
-    let err = host.commit_atomically(1, prepared).unwrap_err();
+    snaps.insert(
+        id("minecraft:item"),
+        Snapshot {
+            registry: id("minecraft:item"),
+            ids: stone_ids,
+            aliases: BTreeMap::new(),
+        },
+    );
+
+    // Construct both hosts while shared endpoints are clean.
+    let mut host_a = ContentTransactionHost::new(
+        make_inv(false, 100),
+        vec![
+            Box::new(shared_blk_in.clone()),
+            Box::new(shared_blk_out.clone()),
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+        ],
+    )
+    .unwrap();
+    let mut host_b = ContentTransactionHost::new(
+        make_inv(true, 200),
+        vec![
+            Box::new(shared_blk_in.clone()),
+            Box::new(shared_blk_out.clone()),
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+            Box::new(FailingVerifyConsumer {
+                inner: PacketPathEndpoint::new(fail_in),
+            }),
+            Box::new(PacketPathEndpoint::new(fail_out)),
+        ],
+    )
+    .unwrap();
+
+    // Host A commits incumbent tables on shared block and item endpoints.
+    let batch_a = host_a.validate_content(1, &snaps).unwrap();
+    host_a.commit_atomically(1, batch_a).unwrap();
+    assert_eq!(host_a.state(), ContentTransactionState::Published);
+
+    // Host B activates on the same shared endpoints + FailingVerifyConsumer.
+    let mut snaps_b = snaps;
+    snaps_b.insert(
+        id(REGISTRY_RECIPE_TYPE),
+        Snapshot {
+            registry: id(REGISTRY_RECIPE_TYPE),
+            ids: BTreeMap::from([(0, id("minecraft:crafting"))]),
+            aliases: BTreeMap::new(),
+        },
+    );
+    let batch_b = host_b.validate_content(1, &snaps_b).unwrap();
+    let err = host_b.commit_atomically(1, batch_b).unwrap_err();
     assert!(matches!(err, Error::State(_)));
-    assert_eq!(host.state(), ContentTransactionState::Poisoned);
+    assert_eq!(host_b.state(), ContentTransactionState::Poisoned);
+
+    // Host A's incumbent tables must be restored on BOTH shared endpoints.
+    assert_eq!(host_a.state(), ContentTransactionState::Published);
+    assert_eq!(
+        shared_item_in
+            .translate_inbound(1, &lifetime, 0)
+            .unwrap()
+            .local_id,
+        100
+    );
+    assert!(shared_blk_in
+        .with_consumer(|c| c.translate_state_inbound(1, &lifetime, 0))
+        .is_ok());
 }
 
 #[test]
@@ -4893,6 +5079,117 @@ fn competing_host_stage_rejection_preserves_other_hosts_pending_publication() {
     );
     assert!(shared_blk_in
         .with_consumer(|c| c.translate_state_inbound(1, &lifetime, 0))
+        .is_ok());
+    // Block-only competing-stage variant: ensures Host A directly reaches the
+    // shared block path (without failing on Item first) and exercises
+    // SharedBlockPathConsumer::rollback_publication.
+    let blk_only_life = ContentLifetime::baseline(1, "competing-stage-blk-only").unwrap();
+    let blk_only_layout = BTreeMap::from([(
+        id("minecraft:stone"),
+        ServerBlockStateLayout::contiguous_same_order(0).unwrap(),
+    )]);
+    let bo_obs_in = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Inbound,
+        "aaa:bo_obs_in",
+    )
+    .unwrap();
+    let bo_obs_out = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "aaa:bo_obs_out",
+    )
+    .unwrap();
+    let bo_blk_in = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Inbound,
+        "zzz:bo_blk_in",
+    )
+    .unwrap();
+    let bo_blk_out = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "zzz:bo_blk_out",
+    )
+    .unwrap();
+    let bo_shared_in = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            bo_blk_in.clone(),
+            catalog.clone(),
+            ServerStateLayout::Explicit(blk_only_layout.clone()),
+        )
+        .unwrap(),
+    );
+    let bo_shared_out = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            bo_blk_out.clone(),
+            catalog,
+            ServerStateLayout::Explicit(blk_only_layout),
+        )
+        .unwrap(),
+    );
+    let make_blk_inv = |extra_obs: bool| {
+        let mut paths = vec![bo_blk_in.clone(), bo_blk_out.clone()];
+        if extra_obs {
+            paths.push(bo_obs_in.clone());
+            paths.push(bo_obs_out.clone());
+        }
+        SupportedContentInventory::new(
+            blk_only_life.clone(),
+            ContentTransactionLimits::default(),
+            vec![SupportedRegistrySpec::new(
+                ContentDomain::Block,
+                true,
+                paths,
+                vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "blk").unwrap()],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap()],
+        )
+        .unwrap()
+    };
+    let blk_snaps = BTreeMap::from([(
+        id("minecraft:block"),
+        Snapshot {
+            registry: id("minecraft:block"),
+            ids: BTreeMap::from([(0, id("minecraft:stone"))]),
+            aliases: BTreeMap::new(),
+        },
+    )]);
+    let bo_host_a = ContentTransactionHost::new(
+        make_blk_inv(false),
+        vec![
+            Box::new(bo_shared_in.clone()),
+            Box::new(bo_shared_out.clone()),
+        ],
+    )
+    .unwrap();
+    let bo_batch_a = bo_host_a.validate_content(1, &blk_snaps).unwrap();
+    let bo_pending_a: PendingHostA = Rc::new(RefCell::new(Some((bo_host_a, bo_batch_a))));
+    let bo_res_a: HostAResult = Rc::new(RefCell::new(None));
+    let mut bo_host_b = ContentTransactionHost::new(
+        make_blk_inv(true),
+        vec![
+            Box::new(CompetingCommitObserver {
+                inner: PacketPathEndpoint::new(bo_obs_in),
+                host_a: Rc::clone(&bo_pending_a),
+                host_a_result: Rc::clone(&bo_res_a),
+            }),
+            Box::new(PacketPathEndpoint::new(bo_obs_out)),
+            Box::new(bo_shared_in.clone()),
+            Box::new(bo_shared_out.clone()),
+        ],
+    )
+    .unwrap();
+    let bo_batch_b = bo_host_b.validate_content(1, &blk_snaps).unwrap();
+    bo_host_b.commit_atomically(1, bo_batch_b).unwrap();
+    assert_eq!(bo_host_b.state(), ContentTransactionState::Published);
+    assert!(matches!(
+        bo_res_a.borrow().as_ref(),
+        Some(Err(Error::State(_)))
+    ));
+    assert!(bo_shared_in
+        .with_consumer(|c| c.translate_state_inbound(1, &blk_only_life, 0))
         .is_ok());
 }
 
@@ -5270,4 +5567,420 @@ fn decoded_serializer_local_id_mutation_and_outbound_generation_invalidation() {
     assert!(rt_tx
         .encode_outbound_recipe_book_seen(&seen_b, &idx_b)
         .is_ok());
+}
+
+#[test]
+fn local_index_rebuilds_without_outbound_encode_and_relay_forwarding_preserves_index() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let make_pkt = |recipe_name: &str| {
+        UpdateRecipesPacket::new(vec![RecipeHolder {
+            id: id(recipe_name),
+            serializer: lref("minecraft:crafting_special_armordye", 102),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Misc,
+            },
+        }])
+    };
+
+    let set_a = make_pkt("minecraft:recipe_a");
+    let set_b = make_pkt("minecraft:recipe_b");
+
+    // On a fresh translator (no outbound encode yet), build_local_recipe_index(A)
+    // does NOT record LatestRecipeUpdate::Outbound(A), so a subsequent local build
+    // for a different valid set B succeeds and supersedes index A.
+    let local_idx_a = rt_tx.build_local_recipe_index(&set_a).unwrap();
+    let local_idx_b = rt_tx.build_local_recipe_index(&set_b).unwrap();
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(
+            &RecipeBookSeenRecipePacket {
+                recipe_id: id("minecraft:recipe_a"),
+            },
+            &local_idx_a,
+        )
+        .is_err());
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(
+            &RecipeBookSeenRecipePacket {
+                recipe_id: id("minecraft:recipe_b"),
+            },
+            &local_idx_b,
+        )
+        .is_ok());
+
+    // After a real outbound encode of set A, a conflicting local build for B is rejected.
+    let wire_a = rt_tx.encode_outbound_update_recipes(&set_a).unwrap();
+    assert!(matches!(
+        rt_tx.build_local_recipe_index(&set_b),
+        Err(Error::State(_))
+    ));
+    assert!(rt_tx.build_local_recipe_index(&set_a).is_ok());
+
+    // Relay scenario: decode inbound set A, index it, and forward the exact same
+    // decoded packet outbound. Both the active index and decoded origin stay valid.
+    let decoded_a = rt_tx.decode_inbound_update_recipes(&wire_a).unwrap();
+    let relay_idx_a = rt_tx.build_recipe_index(&decoded_a).unwrap();
+    let forwarded_wire = rt_tx.encode_outbound_update_recipes(&decoded_a).unwrap();
+    assert_eq!(forwarded_wire, wire_a);
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(
+            &RecipeBookSeenRecipePacket {
+                recipe_id: id("minecraft:recipe_a"),
+            },
+            &relay_idx_a,
+        )
+        .is_ok());
+    let rebuilt_idx_a = rt_tx.build_recipe_index(&decoded_a).unwrap();
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(
+            &RecipeBookSeenRecipePacket {
+                recipe_id: id("minecraft:recipe_a"),
+            },
+            &rebuilt_idx_a,
+        )
+        .is_ok());
+
+    // Forwarding a different set B still invalidates the preserved index and decoded origin.
+    let _wire_b = rt_tx.encode_outbound_update_recipes(&set_b).unwrap();
+    assert!(matches!(
+        rt_tx.encode_outbound_recipe_book_seen(
+            &RecipeBookSeenRecipePacket {
+                recipe_id: id("minecraft:recipe_a"),
+            },
+            &rebuilt_idx_a,
+        ),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.build_recipe_index(&decoded_a),
+        Err(Error::State(_))
+    ));
+}
+
+#[test]
+fn custom_callback_publication_revocation_fails_closed_in_packet_codec() {
+    use horizon_neoforge_compat::items::{
+        CustomComponentCodec, CustomComponentContext, CustomComponentValue, DataComponentEntry,
+        DataComponentPatch, DataComponentValue,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct RevokeDuringComponentCodec {
+        comp_id: Id,
+        handles: Arc<Mutex<Vec<ItemEndpointHandle>>>,
+    }
+    impl CustomComponentCodec for RevokeDuringComponentCodec {
+        fn component_id(&self) -> &Id {
+            &self.comp_id
+        }
+        fn decode_inbound(
+            &self,
+            r: &mut ComponentWireReader<'_>,
+            _ctx: &mut CustomComponentContext<'_, '_>,
+        ) -> Result<CustomComponentValue> {
+            let b = r.read_u8()?;
+            for h in self.handles.lock().unwrap().iter_mut() {
+                h.revoke_epoch(1);
+            }
+            Ok(CustomComponentValue {
+                component_id: self.comp_id.clone(),
+                local_payload: vec![b],
+                nested_stacks: Vec::new(),
+                nbt_payloads: Vec::new(),
+                holder_sets: Vec::new(),
+            })
+        }
+        fn encode_outbound(
+            &self,
+            val: &CustomComponentValue,
+            w: &mut ComponentWireWriter,
+            _ctx: &mut CustomComponentContext<'_, '_>,
+        ) -> Result<()> {
+            w.write_u8(*val.local_payload.first().unwrap_or(&0))?;
+            for h in self.handles.lock().unwrap().iter_mut() {
+                h.revoke_epoch(1);
+            }
+            Ok(())
+        }
+    }
+
+    let build_custom_merchant_fixture = |label: &str, revoke: bool| {
+        let lifetime = ContentLifetime::baseline(1, label).unwrap();
+        let mut specs = Vec::new();
+        let mut consumers: Vec<Box<dyn ContentPacketPathConsumer>> = Vec::new();
+        let mut item_handles = Vec::new();
+        let mut rt_readers = Vec::new();
+        for (domain, in_id, out_id, entries, is_item) in [
+            (
+                ContentDomain::Item,
+                "c:item_in",
+                "c:item_out",
+                vec![
+                    ContentEntrySpec::both_ways("minecraft:emerald", 1, 0x11, "i").unwrap(),
+                    ContentEntrySpec::both_ways("minecraft:stick", 2, 0x12, "i").unwrap(),
+                ],
+                true,
+            ),
+            (
+                ContentDomain::DataComponentType,
+                "c:comp_in",
+                "c:comp_out",
+                vec![ContentEntrySpec::both_ways("mymod:revoke_comp", 10, 0x21, "c").unwrap()],
+                true,
+            ),
+            (
+                ContentDomain::RecipeType,
+                "c:rt_in",
+                "c:rt_out",
+                vec![ContentEntrySpec::both_ways("minecraft:crafting", 1, 0x31, "rt").unwrap()],
+                false,
+            ),
+            (
+                ContentDomain::RecipeSerializer,
+                "c:rs_in",
+                "c:rs_out",
+                vec![ContentEntrySpec::both_ways(
+                    "minecraft:crafting_special_armordye",
+                    1,
+                    0x32,
+                    "rs",
+                )
+                .unwrap()],
+                false,
+            ),
+            (
+                ContentDomain::from_registry_id(&id(REGISTRY_MENU)),
+                "c:menu_in",
+                "c:menu_out",
+                vec![ContentEntrySpec::both_ways("minecraft:merchant", 1, 0x33, "m").unwrap()],
+                false,
+            ),
+        ] {
+            let p_in = PacketPath::new(domain.clone(), PacketDirection::Inbound, in_id).unwrap();
+            let p_out = PacketPath::new(domain.clone(), PacketDirection::Outbound, out_id).unwrap();
+            if is_item {
+                let h_in = ItemEndpointHandle::new(p_in.clone());
+                let h_out = ItemEndpointHandle::new(p_out.clone());
+                item_handles.push(h_in.clone());
+                item_handles.push(h_out.clone());
+                consumers.push(Box::new(h_in));
+                consumers.push(Box::new(h_out));
+            } else {
+                let h_in = RecipesTagsEndpointHandle::new(p_in.clone());
+                let h_out = RecipesTagsEndpointHandle::new(p_out.clone());
+                rt_readers.push(h_in.reader());
+                rt_readers.push(h_out.reader());
+                consumers.push(Box::new(h_in));
+                consumers.push(Box::new(h_out));
+            }
+            specs.push(
+                SupportedRegistrySpec::new(
+                    domain,
+                    true,
+                    vec![p_in, p_out],
+                    entries,
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            );
+        }
+        let inv = SupportedContentInventory::new(
+            lifetime.clone(),
+            horizon_neoforge_compat::content_transaction::ContentTransactionLimits::default(),
+            specs,
+        )
+        .unwrap();
+        let mut host = ContentTransactionHost::new(inv, consumers).unwrap();
+        let mut snaps = BTreeMap::new();
+        snaps.insert(
+            id(REGISTRY_ITEM),
+            Snapshot {
+                registry: id(REGISTRY_ITEM),
+                ids: BTreeMap::from([(0, id("minecraft:emerald")), (1, id("minecraft:stick"))]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        snaps.insert(
+            id(REGISTRY_DATA_COMPONENT_TYPE),
+            Snapshot {
+                registry: id(REGISTRY_DATA_COMPONENT_TYPE),
+                ids: BTreeMap::from([(0, id("mymod:revoke_comp"))]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        snaps.insert(
+            id(REGISTRY_RECIPE_TYPE),
+            Snapshot {
+                registry: id(REGISTRY_RECIPE_TYPE),
+                ids: BTreeMap::from([(0, id("minecraft:crafting"))]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        snaps.insert(
+            id(REGISTRY_RECIPE_SERIALIZER),
+            Snapshot {
+                registry: id(REGISTRY_RECIPE_SERIALIZER),
+                ids: BTreeMap::from([(0, id("minecraft:crafting_special_armordye"))]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        snaps.insert(
+            id(REGISTRY_MENU),
+            Snapshot {
+                registry: id(REGISTRY_MENU),
+                ids: BTreeMap::from([(0, id("minecraft:merchant"))]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        let prepared = host.validate_content(1, &snaps).unwrap();
+        host.commit_atomically(1, prepared).unwrap();
+
+        let mut item_codecs = CustomComponentRegistry::new();
+        item_codecs
+            .register(Box::new(RevokeDuringComponentCodec {
+                comp_id: id("mymod:revoke_comp"),
+                handles: Arc::new(Mutex::new(if revoke {
+                    item_handles.clone()
+                } else {
+                    Vec::new()
+                })),
+            }))
+            .unwrap();
+        (lifetime, host, item_handles, rt_readers, item_codecs)
+    };
+
+    let mut patch = DataComponentPatch::default();
+    patch.added.push(DataComponentEntry {
+        component_type: lref("mymod:revoke_comp", 10),
+        value: DataComponentValue::Custom(CustomComponentValue {
+            component_id: id("mymod:revoke_comp"),
+            local_payload: vec![7],
+            nested_stacks: Vec::new(),
+            nbt_payloads: Vec::new(),
+            holder_sets: Vec::new(),
+        }),
+    });
+    let result_stack = NonEmptyItemStack {
+        item: lref("minecraft:stick", 2),
+        count: 1,
+        patch,
+    };
+    let pkt = MerchantOffersPacket {
+        container_id: 1,
+        offers: vec![MerchantOffer {
+            base_cost_a: ItemCost {
+                item: lref("minecraft:emerald", 1),
+                count: 1,
+                components: vec![],
+            },
+            result: result_stack,
+            cost_b: None,
+            out_of_stock: false,
+            uses: 0,
+            max_uses: 8,
+            xp: 1,
+            special_price_diff: 0,
+            price_multiplier_bits: 0.0f32.to_bits(),
+            demand: 0,
+        }],
+        villager_level: 1,
+        villager_xp: 0,
+        show_progress: true,
+        can_restock: true,
+    };
+
+    // 1. Outbound merchant offer with cost_b == None: callback revokes publication
+    //    and has no trailing item lookup afterwards; must still fail closed.
+    let (life_out, _host_out, item_out, rt_out, codecs_out) =
+        build_custom_merchant_fixture("cb-revoke-out", true);
+    let item_tx_out = ItemSemanticTranslator::from_endpoints(
+        1,
+        life_out.clone(),
+        ItemCodecLimits::default(),
+        item_out,
+        codecs_out,
+    )
+    .unwrap();
+    let rt_tx_out = RecipesTagsTranslator::from_endpoints(
+        1,
+        life_out,
+        RecipesTagsLimits::default(),
+        &item_tx_out,
+        None,
+        rt_out,
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        rt_tx_out.encode_outbound_merchant_offers(&pkt),
+        Err(Error::State(_))
+    ));
+
+    // 2. Inbound merchant offer with cost_b == None: encode cleanly, then decode with
+    //    callback revoking publication; must fail closed.
+    let (life_enc, _host_enc, item_enc, rt_enc, codecs_enc) =
+        build_custom_merchant_fixture("cb-revoke-in-enc", false);
+    let item_tx_enc = ItemSemanticTranslator::from_endpoints(
+        1,
+        life_enc.clone(),
+        ItemCodecLimits::default(),
+        item_enc,
+        codecs_enc,
+    )
+    .unwrap();
+    let rt_tx_enc = RecipesTagsTranslator::from_endpoints(
+        1,
+        life_enc,
+        RecipesTagsLimits::default(),
+        &item_tx_enc,
+        None,
+        rt_enc,
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+    let wire = rt_tx_enc.encode_outbound_merchant_offers(&pkt).unwrap();
+
+    let (life_dec, _host_dec, item_dec, rt_dec, codecs_dec) =
+        build_custom_merchant_fixture("cb-revoke-in-dec", true);
+    let item_tx_dec = ItemSemanticTranslator::from_endpoints(
+        1,
+        life_dec.clone(),
+        ItemCodecLimits::default(),
+        item_dec,
+        codecs_dec,
+    )
+    .unwrap();
+    let rt_tx_dec = RecipesTagsTranslator::from_endpoints(
+        1,
+        life_dec,
+        RecipesTagsLimits::default(),
+        &item_tx_dec,
+        None,
+        rt_dec,
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        rt_tx_dec.decode_inbound_merchant_offers(&wire),
+        Err(Error::State(_))
+    ));
 }

@@ -2435,7 +2435,11 @@ static NEXT_RECIPE_UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LatestRecipeUpdate {
-    Inbound(u64),
+    Inbound {
+        seq: u64,
+        publication_id: u64,
+        membership: BTreeMap<Id, LocalRegistryRef>,
+    },
     Outbound {
         publication_id: u64,
         membership: BTreeMap<Id, LocalRegistryRef>,
@@ -2816,7 +2820,13 @@ impl<'a> RecipesTagsTranslator<'a> {
     ) -> Result<T> {
         let pub_id = self.verify_active_publication()?;
         let pinned_item = self.item_translator.pinned_to_publication(pub_id);
-        f(pub_id, &pinned_item)
+        let result = f(pub_id, &pinned_item)?;
+        if self.verify_active_publication()? != pub_id {
+            return Err(Error::State(
+                "recipes/tags publication changed during packet codec",
+            ));
+        }
+        Ok(result)
     }
 
     fn ensure_registry_bound(&self, registry: &str, expected_pub_id: u64) -> Result<()> {
@@ -2952,7 +2962,15 @@ impl<'a> RecipesTagsTranslator<'a> {
             .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        if state.latest_update != Some(LatestRecipeUpdate::Inbound(origin.update_seq)) {
+        let matches_latest_inbound = matches!(
+            &state.latest_update,
+            Some(LatestRecipeUpdate::Inbound {
+                seq,
+                publication_id: rec_pub,
+                ..
+            }) if *seq == origin.update_seq && *rec_pub == publication_id
+        );
+        if !matches_latest_inbound {
             return Err(Error::State(
                 "decoded UpdateRecipesPacket has been superseded by a newer recipe update",
             ));
@@ -3005,7 +3023,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
         match &state.latest_update {
-            Some(LatestRecipeUpdate::Inbound(_)) => {
+            Some(LatestRecipeUpdate::Inbound { .. }) => {
                 return Err(Error::State(
                     "local UpdateRecipesPacket cannot supersede a newer inbound recipe update without encoding a new outbound recipe set",
                 ));
@@ -3021,10 +3039,6 @@ impl<'a> RecipesTagsTranslator<'a> {
             _ => {}
         }
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
-        state.latest_update = Some(LatestRecipeUpdate::Outbound {
-            publication_id,
-            membership: recipes.clone(),
-        });
         state.active_generation = Some(generation);
         Ok(RecipeIndex {
             translator_id: self.translator_id,
@@ -3577,19 +3591,28 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
 
             r.finish()?;
+            if self.verify_active_publication()? != pub_id {
+                return Err(Error::State(
+                    "recipes/tags publication changed during UpdateRecipes decode",
+                ));
+            }
             // Decoding a new inbound recipe set invalidates any previously issued RecipeIndex
             // and records a monotonic update sequence bound to this translator & publication.
+            let decoded_membership: BTreeMap<Id, LocalRegistryRef> = recipes
+                .iter()
+                .map(|h| (h.id.clone(), h.serializer.clone()))
+                .collect();
             let update_seq = NEXT_RECIPE_UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
             let mut state = self
                 .recipe_index_state
                 .lock()
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
             state.active_generation = None;
-            state.latest_update = Some(LatestRecipeUpdate::Inbound(update_seq));
-            let decoded_membership: BTreeMap<Id, LocalRegistryRef> = recipes
-                .iter()
-                .map(|h| (h.id.clone(), h.serializer.clone()))
-                .collect();
+            state.latest_update = Some(LatestRecipeUpdate::Inbound {
+                seq: update_seq,
+                publication_id: pub_id,
+                membership: decoded_membership.clone(),
+            });
             Ok(UpdateRecipesPacket {
                 recipes,
                 decoded_origin: Some(DecodedRecipeOrigin {
@@ -3896,18 +3919,34 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
             }
             let wire = w.finish();
+            if self.verify_active_publication()? != pub_id {
+                return Err(Error::State(
+                    "recipes/tags publication changed during UpdateRecipes encode",
+                ));
+            }
             let mut state = self
                 .recipe_index_state
                 .lock()
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-            let next = LatestRecipeUpdate::Outbound {
-                publication_id: pub_id,
-                membership: outbound_membership,
+            let matches_current = match &state.latest_update {
+                Some(LatestRecipeUpdate::Inbound {
+                    publication_id,
+                    membership,
+                    ..
+                })
+                | Some(LatestRecipeUpdate::Outbound {
+                    publication_id,
+                    membership,
+                }) => *publication_id == pub_id && membership == &outbound_membership,
+                None => false,
             };
-            if state.latest_update.as_ref() != Some(&next) {
+            if !matches_current {
                 state.active_generation = None;
+                state.latest_update = Some(LatestRecipeUpdate::Outbound {
+                    publication_id: pub_id,
+                    membership: outbound_membership,
+                });
             }
-            state.latest_update = Some(next);
             Ok(wire)
         })
     }

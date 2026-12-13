@@ -890,16 +890,18 @@ pub trait ContentPacketPathConsumer {
     /// Roll back only the specific `(epoch, publication_id)` that failed during
     /// staging or activation, leaving any unrelated publication on a shared
     /// consumer untouched.
-    fn rollback_publication(&mut self, epoch: u64, _publication_id: u64) {
-        self.rollback(epoch);
-    }
+    ///
+    /// Consumers with exclusive ownership may explicitly delegate to
+    /// [`Self::rollback`]; shared consumers must check publication identity.
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64);
     fn finalize_commit(&mut self, _epoch: u64) {}
     fn revoke_epoch(&mut self, epoch: u64);
     /// Revoke only the specific `(epoch, publication_id)` installed by a batch,
     /// leaving any unrelated publication on a shared consumer untouched.
-    fn revoke_publication(&mut self, epoch: u64, _publication_id: u64) {
-        self.revoke_epoch(epoch);
-    }
+    ///
+    /// Consumers with exclusive ownership may explicitly delegate to
+    /// [`Self::revoke_epoch`]; shared consumers must check publication identity.
+    fn revoke_publication(&mut self, epoch: u64, publication_id: u64);
     fn active_epoch(&self) -> Option<u64>;
     fn has_staged(&self) -> bool {
         false
@@ -914,17 +916,13 @@ pub trait ContentPacketPathConsumer {
         }
         Ok(())
     }
-    /// Verify that this consumer completed `finalize_commit` cleanly for
+    /// Verify that this consumer activated and finalized cleanly for
     /// `(epoch, publication_id)` (for example, its internal lock was not
     /// poisoned and no other host replaced its active publication).
     ///
-    /// Fails closed by default so custom consumers cannot report successful
-    /// finalization without implementing an explicit verification check.
-    fn verify_finalized(&self, _epoch: u64, _publication_id: u64) -> Result<()> {
-        Err(Error::State(
-            "packet path consumer must implement verify_finalized",
-        ))
-    }
+    /// Required so custom consumers cannot silently compile without
+    /// implementing an explicit verification contract.
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()>;
 }
 
 /// Concrete transactional in-memory packet-path endpoint implementing
@@ -953,10 +951,6 @@ impl PacketPathEndpoint {
 
     pub fn active_table(&self) -> Option<&PublishedRegistryTable> {
         self.active.as_ref()
-    }
-
-    pub(crate) fn has_rollback_backup(&self) -> bool {
-        self.rollback_backup.is_some()
     }
 
     pub fn has_staged(&self) -> bool {
@@ -1152,7 +1146,11 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
             .active
             .as_ref()
             .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id);
-        if !active_matches || self.has_rollback_backup() {
+        let foreign_backup = self
+            .rollback_backup
+            .as_ref()
+            .is_some_and(|(e, p, _)| *e != epoch || *p != publication_id);
+        if !active_matches || self.has_staged() || foreign_backup {
             return Err(Error::State(
                 "packet path endpoint did not complete finalize_commit cleanly",
             ));
@@ -1518,6 +1516,28 @@ impl ContentTransactionHost {
         all_clean
     }
 
+    fn rollback_consumers_for_publication(
+        &mut self,
+        epoch: u64,
+        publication_id: u64,
+        paths: &BTreeSet<PacketPath>,
+    ) -> bool {
+        let mut all_ok = true;
+        for path in paths.iter().rev() {
+            if let Some(consumer) = self.consumers.get_mut(path) {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    consumer.rollback_publication(epoch, publication_id);
+                }))
+                .is_err()
+                {
+                    self.revocation_failed = true;
+                    all_ok = false;
+                }
+            }
+        }
+        all_ok
+    }
+
     fn known_inventory_checked(&self) -> Result<&SupportedContentInventory> {
         match &self.inventory_state {
             ContentInventoryState::Unavailable(_) => {
@@ -1824,6 +1844,24 @@ impl RegistrySyncHost for ContentTransactionHost {
             }
         }
 
+        // Phase 3: verify activated state across all bound consumers while
+        // rollback backups are still intact under `guard`. Any error or panic
+        // here rolls back in reverse order and restores incumbent tables on
+        // shared endpoints.
+        for (path, _) in &bindings {
+            let result = match guard.host.consumers.get(path) {
+                Some(consumer) => consumer.verify_finalized(batch_epoch, publication_id),
+                None => Err(Error::Missing(format!(
+                    "consumer missing during verify_finalized for {}",
+                    path.path_id
+                ))),
+            };
+            if let Err(err) = result {
+                guard.host.failure.get_or_insert(err.clone());
+                return Err(err);
+            }
+        }
+
         let bound_paths: BTreeSet<PacketPath> =
             bindings.into_iter().map(|(path, _)| path).collect();
         let finalize_paths = bound_paths.clone();
@@ -1861,16 +1899,22 @@ impl RegistrySyncHost for ContentTransactionHost {
         }
         if let Some(payload) = finalize_panic {
             self.active_snapshot = None;
-            let _ =
-                self.revoke_consumers_for_publication(batch_epoch, publication_id, &finalize_paths);
+            let _ = self.rollback_consumers_for_publication(
+                batch_epoch,
+                publication_id,
+                &finalize_paths,
+            );
             self.revoked_epochs.insert(batch_epoch);
             self.state = ContentTransactionState::Poisoned;
             std::panic::resume_unwind(payload);
         }
         if let Some(err) = finalize_err {
             self.active_snapshot = None;
-            let _ =
-                self.revoke_consumers_for_publication(batch_epoch, publication_id, &finalize_paths);
+            let _ = self.rollback_consumers_for_publication(
+                batch_epoch,
+                publication_id,
+                &finalize_paths,
+            );
             self.revoked_epochs.insert(batch_epoch);
             self.state = ContentTransactionState::Poisoned;
             self.failure.get_or_insert(err.clone());

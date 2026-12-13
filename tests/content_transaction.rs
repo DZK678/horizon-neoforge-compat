@@ -1909,6 +1909,12 @@ fn panic_isolation_in_finalize_commit_rollback_and_revoke() {
                 panic!("simulated rollback panic");
             }
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+            if self.panic_on_rollback {
+                panic!("simulated rollback panic");
+            }
+        }
         fn finalize_commit(&mut self, epoch: u64) {
             self.inner.finalize_commit(epoch);
             if self.panic_on_finalize {
@@ -1917,6 +1923,12 @@ fn panic_isolation_in_finalize_commit_rollback_and_revoke() {
         }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
+            if self.panic_on_revoke {
+                panic!("simulated revoke_epoch panic");
+            }
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
             if self.panic_on_revoke {
                 panic!("simulated revoke_epoch panic");
             }

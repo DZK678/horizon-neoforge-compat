@@ -3590,7 +3590,11 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
             .active
             .as_ref()
             .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id);
-        if !active_matches || self.rollback_backup.is_some() {
+        let foreign_backup = self
+            .rollback_backup
+            .as_ref()
+            .is_some_and(|(e, p, _)| *e != epoch || *p != publication_id);
+        if !active_matches || self.has_staged() || foreign_backup {
             return Err(Error::State(
                 "block path consumer did not complete finalize_commit cleanly",
             ));
