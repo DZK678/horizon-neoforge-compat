@@ -2476,8 +2476,9 @@ struct RecipeIndexState {
 ///
 /// # Recipe-Set Peer Cutover & In-Flight Drop Policy
 /// Because Minecraft 1.21.1 (`protocol 767`) has no explicit acknowledgment
-/// packet for `minecraft:update_recipes`, this translator intentionally
-/// enforces a strict single-active-generation, fail-closed cutover:
+/// packet for `minecraft:update_recipes` and dependent wire packets carry only
+/// a recipe `ResourceLocation` (not a recipe-set generation tag), this
+/// translator enforces a strict single-active-[`RecipeIndex`] cutover:
 /// - Accepting a new inbound `UpdateRecipesPacket` via
 ///   [`Self::decode_inbound_update_recipes`] immediately retires the prior
 ///   active [`RecipeIndex`] generation before downstream delivery completes.
@@ -2485,15 +2486,22 @@ struct RecipeIndexState {
 ///   [`Self::encode_outbound_update_recipes`] or
 ///   [`Self::encode_outbound_update_recipes_and_index`] likewise advances local
 ///   recipe-set tracking at encode time before network transmission completes.
-/// - Any dependent recipe packet (`PlaceRecipe`, `PlaceGhostRecipe`,
-///   `RecipeBookSeenRecipe`, `RecipeBookChangeSettings`) referencing the
-///   superseded generation during the cutover interval is **explicitly dropped
-///   / refused** with [`Error::State`] rather than translated against a stale
-///   recipe set.
+/// - Any dependent recipe call (`PlaceRecipe`, `PlaceGhostRecipe`,
+///   `RecipeBookSeenRecipe`, `RecipeBookChangeSettings`) invoked with a retired
+///   [`RecipeIndex`]—or referencing a recipe ID absent from the newly active
+///   [`RecipeIndex`]—is **explicitly refused** with [`Error::State`] as a
+///   cutover drop.
+/// - **Reused recipe-ID caveat:** because wire requests carry no generation
+///   identifier, once the caller installs the new active [`RecipeIndex`], a
+///   delayed wire request from a peer still on the old set will pass membership
+///   validation if the new set reuses the same recipe ID (resolving against the
+///   successor recipe definition), even when codec and send calls are
+///   serialized.
 /// - Callers relaying `UpdateRecipes` must serialize codec and send ordering
-///   with dependent recipe traffic and either treat in-flight old-set
-///   rejections as expected cutover drops (until the peer processes the new
-///   `UpdateRecipes` packet) or fence/drain peer traffic around the update.
+///   with dependent recipe traffic; embeddings that modify recipe definitions
+///   under reused recipe IDs and cannot tolerate cutover ambiguity **must
+///   fence or drain peer traffic** around `UpdateRecipes` rather than relying
+///   on index-based cutover drops alone.
 pub struct RecipesTagsTranslator<'a> {
     translator_id: u64,
     epoch: u64,
@@ -3114,12 +3122,14 @@ impl<'a> RecipesTagsTranslator<'a> {
     ///
     /// # Peer cutover & delivery ordering policy
     /// Local recipe-set tracking advances once wire encoding succeeds, prior to
-    /// network transmission. During the cutover interval before the peer
-    /// processes the new packet, in-flight dependent recipe requests for the
-    /// superseded set are explicitly refused (`Error::State`) as cutover drops.
-    /// If outbound delivery fails or is interrupted, the caller must halt
-    /// dependent recipe traffic and re-establish a known common recipe set (or
-    /// restart the session).
+    /// network transmission. Calls using a retired [`RecipeIndex`] or a recipe
+    /// ID absent from the new index are refused (`Error::State`) as cutover
+    /// drops; however, because wire requests carry no generation tag, a delayed
+    /// peer request for a recipe ID reused by the new set can match the
+    /// successor definition unless the embedding fences or drains peer traffic
+    /// around the update. If outbound delivery fails or is interrupted, the
+    /// caller must halt dependent recipe traffic and re-establish a known
+    /// common recipe set (or restart the session).
     pub fn encode_outbound_update_recipes_and_index(
         &self,
         pkt: &UpdateRecipesPacket,
@@ -3422,10 +3432,12 @@ impl<'a> RecipesTagsTranslator<'a> {
     ///
     /// # Peer cutover policy
     /// On success, any previously active [`RecipeIndex`] generation is retired
-    /// immediately before downstream delivery completes. In-flight dependent
-    /// recipe requests referencing the superseded set are explicitly refused
-    /// (`Error::State`) as cutover drops until the caller indexes the new set
-    /// via [`Self::build_recipe_index`] and the peer catches up.
+    /// immediately before downstream delivery completes. Calls using a retired
+    /// [`RecipeIndex`] or a recipe ID absent from the newly installed index are
+    /// refused (`Error::State`) as cutover drops; once the new index is
+    /// installed via [`Self::build_recipe_index`], delayed wire requests from a
+    /// peer still on the old set can match a reused recipe ID under the
+    /// successor definition unless the embedding fences or drains peer traffic.
     pub fn decode_inbound_update_recipes(&self, bytes: &[u8]) -> Result<UpdateRecipesPacket> {
         self.with_packet_publication(|pub_id, item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
@@ -3719,12 +3731,14 @@ impl<'a> RecipesTagsTranslator<'a> {
     ///
     /// # Peer cutover & delivery ordering policy
     /// Local recipe-set tracking advances once wire encoding succeeds, prior to
-    /// network transmission. During the cutover interval before the peer
-    /// processes the new packet, in-flight dependent recipe requests for the
-    /// superseded set are explicitly refused (`Error::State`) as cutover drops.
-    /// If outbound delivery fails or is interrupted, the caller must halt
-    /// dependent recipe traffic and re-establish a known common recipe set (or
-    /// restart the session).
+    /// network transmission. Calls using a retired [`RecipeIndex`] or a recipe
+    /// ID absent from the new index are refused (`Error::State`) as cutover
+    /// drops; however, because wire requests carry no generation tag, a delayed
+    /// peer request for a recipe ID reused by the new set can match the
+    /// successor definition unless the embedding fences or drains peer traffic
+    /// around the update. If outbound delivery fails or is interrupted, the
+    /// caller must halt dependent recipe traffic and re-establish a known
+    /// common recipe set (or restart the session).
     pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
         if let Some(origin) = &pkt.decoded_origin {
             if origin.translator_id != self.translator_id {
