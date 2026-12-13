@@ -43,14 +43,6 @@ use std::sync::Arc;
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PUBLICATION_ID: AtomicU64 = AtomicU64::new(1);
 
-static COMMIT_PUBLICATION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(crate) fn lock_commit_publication_gate() -> std::sync::MutexGuard<'static, ()> {
-    COMMIT_PUBLICATION_GATE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 /// Maximum byte length of a host content profile identifier.
 pub const MAX_PROFILE_ID_BYTES: usize = 128;
 /// Maximum byte length of a semantic audit tag on a supported content entry.
@@ -926,6 +918,11 @@ impl PublishedContentSnapshot {
 /// [`Self::finalize_commit`], or [`Self::revoke_epoch`] (especially `rollback`,
 /// which runs inside [`Drop`] during unwind). Consumers should also ignore
 /// `revoke_epoch` or `finalize_commit` calls for unknown epochs.
+#[doc(hidden)]
+pub trait PublicationLockGuard {}
+
+impl<T: ?Sized> PublicationLockGuard for T {}
+
 pub trait ContentPacketPathConsumer {
     fn path(&self) -> &PacketPath;
     fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()>;
@@ -995,6 +992,21 @@ pub trait ContentPacketPathConsumer {
     #[doc(hidden)]
     fn is_builtin_endpoint(&self) -> bool {
         false
+    }
+
+    #[doc(hidden)]
+    fn publication_lock_key(&self) -> Option<usize> {
+        None
+    }
+
+    #[doc(hidden)]
+    fn lock_and_verify_finalized<'a>(
+        &'a self,
+        epoch: u64,
+        publication_id: u64,
+    ) -> Result<Option<Box<dyn PublicationLockGuard + 'a>>> {
+        self.verify_finalized(epoch, publication_id)?;
+        Ok(None)
     }
 }
 
@@ -1654,15 +1666,20 @@ impl ContentTransactionHost {
     /// Fails closed if any consumer panicked during revocation or retains
     /// active/staged state after teardown.
     ///
-    /// Callers transferring shared endpoint handles (such as direct
-    /// [`crate::items::ItemEndpointHandle`] readers) to a replacement host must
-    /// ensure any retained [`crate::items::ItemSemanticTranslator`] is already
-    /// pinned to the prior host's publication before the successor host commits
-    /// (an unpinned translator would otherwise pin the successor publication on
-    /// its first lookup and apply it to queued work). If that guarantee cannot
-    /// be made—or when using direct handle lookups without `*_for_publication`—
-    /// advance `(epoch, lifetime)` or retire prior readers and their queued
-    /// work before committing the successor host.
+    /// Callers transferring consumers that remain reachable from retained live
+    /// readers—including [`crate::items::ItemEndpointHandle`],
+    /// [`crate::items::ItemSemanticTranslator`],
+    /// [`crate::blocks::SharedBlockPathConsumer`],
+    /// [`crate::entities::EntityRuntime`],
+    /// [`crate::recipes_tags::RecipesTagsEndpointHandle`], and
+    /// [`crate::recipes_tags::RecipesTagsTranslator`]—must either advance
+    /// `(epoch, lifetime)` or retire all retained readers and their queued work
+    /// before committing the successor host. The only exception is a reader
+    /// whose lookups are already scoped to the prior publication (for example,
+    /// `*_for_publication` lookups or a translator that has already pinned the
+    /// prior host's publication before the successor commits; an unpinned
+    /// translator would otherwise pin the successor publication on its first
+    /// lookup and apply it to queued work).
     pub fn into_consumers(mut self) -> Result<Vec<Box<dyn ContentPacketPathConsumer>>> {
         let revoked_cleanly = self.close_checked();
         let consumers: Vec<Box<dyn ContentPacketPathConsumer>> =
@@ -2148,18 +2165,44 @@ impl RegistrySyncHost for ContentTransactionHost {
                 }
             }
         }
-        // Pass 2: hold the built-in publication gate across built-in
-        // `verify_finalized` and `finalized.store(true, Ordering::Release)` so
-        // no concurrent host can mutate a shared built-in endpoint between
-        // verification and publication visibility.
+        // Pass 2: lock this commit's shared built-in endpoints in canonical
+        // pointer-address order across `verify_finalized` and
+        // `finalized.store(true, Ordering::Release)` without any process-wide
+        // mutex. Disjoint endpoints never block each other, and overlapping
+        // hosts cannot interleave a mutation between verification and
+        // publication visibility.
         if finalize_panic.is_none() && finalize_err.is_none() {
-            let _pub_gate = lock_commit_publication_gate();
+            builtin_verify_paths.sort_by(|a, b| {
+                let ka = self
+                    .consumers
+                    .get(a)
+                    .and_then(|c| c.publication_lock_key())
+                    .unwrap_or(0);
+                let kb = self
+                    .consumers
+                    .get(b)
+                    .and_then(|c| c.publication_lock_key())
+                    .unwrap_or(0);
+                ka.cmp(&kb).then_with(|| a.cmp(b))
+            });
+            let mut held_guards: Vec<Box<dyn PublicationLockGuard + '_>> =
+                Vec::with_capacity(builtin_verify_paths.len());
+            let mut locked_keys: BTreeSet<usize> = BTreeSet::new();
             for path in &builtin_verify_paths {
                 if let Some(consumer) = self.consumers.get(path) {
+                    let lock_key = consumer.publication_lock_key();
+                    if let Some(key) = lock_key {
+                        if !locked_keys.insert(key) {
+                            continue;
+                        }
+                    }
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        consumer.verify_finalized(batch_epoch, publication_id)
+                        consumer.lock_and_verify_finalized(batch_epoch, publication_id)
                     })) {
-                        Ok(Ok(())) => {}
+                        Ok(Ok(Some(guard))) => {
+                            held_guards.push(guard);
+                        }
+                        Ok(Ok(None)) => {}
                         Ok(Err(err)) => {
                             finalize_err = Some(err);
                             break;
@@ -2177,6 +2220,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                 // `verify_finalized` cleanly.
                 finalized.store(true, Ordering::Release);
             }
+            drop(held_guards);
         }
         if let Some(payload) = finalize_panic {
             if let Some(old) = self.active_snapshot.take() {

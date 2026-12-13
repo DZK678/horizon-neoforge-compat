@@ -382,7 +382,6 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
     }
 
     fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
-        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         let mut guard = self
             .inner
             .lock()
@@ -391,7 +390,6 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
     }
 
     fn activate(&mut self, epoch: u64) -> Result<()> {
-        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         let mut guard = self
             .inner
             .lock()
@@ -400,35 +398,30 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
     }
 
     fn rollback(&mut self, epoch: u64) {
-        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.rollback(epoch);
         }
     }
 
     fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
-        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.rollback_publication(epoch, publication_id);
         }
     }
 
     fn finalize_commit(&mut self, epoch: u64) {
-        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.finalize_commit(epoch);
         }
     }
 
     fn revoke_epoch(&mut self, epoch: u64) {
-        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.revoke_epoch(epoch);
         }
     }
 
     fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
-        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.revoke_publication(epoch, publication_id);
         }
@@ -468,6 +461,23 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
 
     fn is_builtin_endpoint(&self) -> bool {
         true
+    }
+
+    fn publication_lock_key(&self) -> Option<usize> {
+        Some(Arc::as_ptr(&self.inner) as usize)
+    }
+
+    fn lock_and_verify_finalized<'a>(
+        &'a self,
+        epoch: u64,
+        publication_id: u64,
+    ) -> Result<Option<Box<dyn crate::content_transaction::PublicationLockGuard + 'a>>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        guard.verify_finalized(epoch, publication_id)?;
+        Ok(Some(Box::new(guard)))
     }
 }
 

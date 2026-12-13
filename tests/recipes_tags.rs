@@ -8055,3 +8055,149 @@ fn edited_decoded_update_recipes_rejected_before_custom_codec_runs() {
         "custom recipe codec must not run when rejecting an edited decoded packet"
     );
 }
+
+#[test]
+fn block_with_consumer_callback_can_revoke_disjoint_item_while_block_host_mutates() {
+    use horizon_neoforge_compat::blocks::{
+        BlockCatalog, BlockDefinition, BlockPathConsumer, ServerStateLayout,
+        SharedBlockPathConsumer,
+    };
+    use horizon_neoforge_compat::content_transaction::{
+        AliasPolicy, ContentEntrySpec, ContentLifetime, ContentPacketPathConsumer,
+        ContentTransactionHost, ContentTransactionLimits, PacketDirection, PacketPath,
+        SupportedContentInventory, SupportedRegistrySpec,
+    };
+    use horizon_neoforge_compat::items::ItemEndpointHandle;
+    use horizon_neoforge_compat::registry::Snapshot;
+    use std::sync::{Arc, Barrier};
+
+    let lifetime = ContentLifetime::baseline(1, "disjoint-lock-order-test").unwrap();
+    let blk_in_path =
+        PacketPath::new(ContentDomain::Block, PacketDirection::Inbound, "dl:blk_in").unwrap();
+    let blk_out_path = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "dl:blk_out",
+    )
+    .unwrap();
+    let item_in_path =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Inbound, "dl:item_in").unwrap();
+    let item_out_path = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Outbound,
+        "dl:item_out",
+    )
+    .unwrap();
+
+    let air_def = BlockDefinition::new("minecraft:air", 0, 0, vec![], true, None).unwrap();
+    let air_fp = air_def.semantic_fingerprint();
+    let catalog = BlockCatalog::new(vec![air_def]).unwrap();
+    let shared_blk_in = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_in_path.clone(),
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let shared_blk_out = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_out_path.clone(),
+            catalog,
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let disjoint_item_in = ItemEndpointHandle::new(item_in_path.clone());
+    let disjoint_item_out = ItemEndpointHandle::new(item_out_path.clone());
+
+    let blk_inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![SupportedRegistrySpec::new(
+            ContentDomain::Block,
+            true,
+            vec![blk_in_path, blk_out_path],
+            vec![ContentEntrySpec::both_ways("minecraft:air", 0, air_fp, "blk").unwrap()],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let mut blk_host = ContentTransactionHost::new(
+        blk_inv,
+        vec![
+            Box::new(shared_blk_in.clone()),
+            Box::new(shared_blk_out.clone()),
+        ],
+    )
+    .unwrap();
+    let blk_snaps = BTreeMap::from([(
+        id("minecraft:block"),
+        Snapshot {
+            registry: id("minecraft:block"),
+            ids: BTreeMap::from([(0, id("minecraft:air"))]),
+            aliases: BTreeMap::new(),
+        },
+    )]);
+    let blk_batch = blk_host.validate_content(1, &blk_snaps).unwrap();
+    blk_host.commit_atomically(1, blk_batch).unwrap();
+
+    let item_inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![SupportedRegistrySpec::new(
+            ContentDomain::Item,
+            true,
+            vec![item_in_path, item_out_path],
+            vec![ContentEntrySpec::both_ways("minecraft:stone", 1, 22, "item").unwrap()],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let mut item_host = ContentTransactionHost::new(
+        item_inv,
+        vec![
+            Box::new(disjoint_item_in.clone()),
+            Box::new(disjoint_item_out.clone()),
+        ],
+    )
+    .unwrap();
+    let item_snaps = BTreeMap::from([(
+        id("minecraft:item"),
+        Snapshot {
+            registry: id("minecraft:item"),
+            ids: BTreeMap::from([(0, id("minecraft:stone"))]),
+            aliases: BTreeMap::new(),
+        },
+    )]);
+    let item_batch = item_host.validate_content(1, &item_snaps).unwrap();
+    item_host.commit_atomically(1, item_batch).unwrap();
+
+    // Thread R holds `shared_blk_in`'s mutex in `with_consumer`, waits until
+    // Thread W is about to revoke `blk_host` (blocking on `shared_blk_in`),
+    // and then revokes `disjoint_item_in`. Without a global gate, both
+    // threads complete cleanly without deadlocking.
+    let barrier = Arc::new(Barrier::new(2));
+    let b_r = Arc::clone(&barrier);
+    let reader_blk = shared_blk_in.clone();
+    let mut reader_item = disjoint_item_in.clone();
+    let reader = std::thread::spawn(move || {
+        reader_blk
+            .with_consumer(|c| {
+                assert_eq!(c.active_epoch(), Some(1));
+                b_r.wait();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                reader_item.revoke_epoch(1);
+                Ok(())
+            })
+            .unwrap();
+    });
+
+    barrier.wait();
+    blk_host.revoke_epoch(1);
+    reader.join().unwrap();
+    assert_eq!(shared_blk_in.active_epoch(), None);
+    assert_eq!(disjoint_item_in.active_epoch(), None);
+}
