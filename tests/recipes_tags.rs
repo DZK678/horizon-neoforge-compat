@@ -6063,9 +6063,6 @@ fn finalize_flag_consumer_passes_while_omitted_finalize_restores_shared_incumben
             }
             self.inner.verify_finalized(epoch, publication_id)
         }
-        fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
-            self.inner.release_finalized_backup(epoch, publication_id);
-        }
     }
 
     let lifetime_ok = ContentLifetime::baseline(1, "finalize-flag-ok").unwrap();
@@ -6626,9 +6623,12 @@ fn rejected_recipe_codec_preserves_last_accepted_recipe_index() {
     ));
 
     // Roll back the competing unfinalized activation, restoring incumbent epoch 1.
-    if let Some((mut ep, ep_num)) = pending_rollback.lock().unwrap().take() {
-        ep.rollback(ep_num);
-    }
+    let (mut ep, ep_num) = pending_rollback
+        .lock()
+        .unwrap()
+        .take()
+        .expect("competing activation must have run inside custom recipe codec");
+    ep.rollback(ep_num);
 
     // The previously accepted RecipeIndex A MUST still be valid!
     let seen_a = RecipeBookSeenRecipePacket {
@@ -6697,4 +6697,292 @@ fn snapshot_backed_recipe_index_invalidates_on_host_revocation() {
         ),
         Err(Error::State(_))
     ));
+}
+
+#[test]
+fn competing_stage_during_verify_finalized_preserves_incumbent_backups() {
+    use horizon_neoforge_compat::blocks::{
+        BlockCatalog, BlockDefinition, BlockPathConsumer, ServerBlockStateLayout,
+        ServerStateLayout, SharedBlockPathConsumer,
+    };
+    use horizon_neoforge_compat::content_transaction::{
+        AliasPolicy, ContentEntrySpec, ContentLifetime, ContentPacketPathConsumer,
+        ContentTransactionHost, ContentTransactionLimits, ContentTransactionState, PacketDirection,
+        PacketPath, PacketPathEndpoint, PublishedRegistryTable, SupportedContentInventory,
+        SupportedRegistrySpec,
+    };
+    use horizon_neoforge_compat::items::ItemEndpointHandle;
+    use horizon_neoforge_compat::registry::Snapshot;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let lifetime = ContentLifetime::baseline(1, "competing-stage-verify-finalized").unwrap();
+    let stone_def = BlockDefinition::simple("minecraft:stone", 1, 0, false).unwrap();
+    let fp = stone_def.semantic_fingerprint();
+    let catalog = BlockCatalog::new(vec![stone_def]).unwrap();
+    let server_layout = BTreeMap::from([(
+        id("minecraft:stone"),
+        ServerBlockStateLayout::contiguous_same_order(0).unwrap(),
+    )]);
+
+    let item_in =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Inbound, "aaa:item_in").unwrap();
+    let item_out = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Outbound,
+        "aaa:item_out",
+    )
+    .unwrap();
+    let blk_in =
+        PacketPath::new(ContentDomain::Block, PacketDirection::Inbound, "aaa:blk_in").unwrap();
+    let blk_out = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "aaa:blk_out",
+    )
+    .unwrap();
+    let gate_in =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Inbound, "zzz:gate_in").unwrap();
+    let gate_out = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Outbound,
+        "zzz:gate_out",
+    )
+    .unwrap();
+
+    let shared_item_in = ItemEndpointHandle::new(item_in.clone());
+    let shared_item_out = ItemEndpointHandle::new(item_out.clone());
+    let shared_blk_in = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_in.clone(),
+            catalog.clone(),
+            ServerStateLayout::Explicit(server_layout.clone()),
+        )
+        .unwrap(),
+    );
+    let shared_blk_out = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_out.clone(),
+            catalog,
+            ServerStateLayout::Explicit(server_layout),
+        )
+        .unwrap(),
+    );
+
+    let make_inv = |with_gate: bool| {
+        let mut item_paths = vec![item_in.clone(), item_out.clone()];
+        if with_gate {
+            item_paths.push(gate_in.clone());
+            item_paths.push(gate_out.clone());
+        }
+        SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            vec![
+                SupportedRegistrySpec::new(
+                    ContentDomain::Item,
+                    true,
+                    item_paths,
+                    vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "item").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+                SupportedRegistrySpec::new(
+                    ContentDomain::Block,
+                    true,
+                    vec![blk_in.clone(), blk_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "blk").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+
+    let make_snaps = |item_wire_id: i32| {
+        BTreeMap::from([
+            (
+                id("minecraft:item"),
+                Snapshot {
+                    registry: id("minecraft:item"),
+                    ids: BTreeMap::from([(item_wire_id, id("minecraft:stone"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+            (
+                id("minecraft:block"),
+                Snapshot {
+                    registry: id("minecraft:block"),
+                    ids: BTreeMap::from([(0, id("minecraft:stone"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+        ])
+    };
+
+    // 1. Host A publishes epoch 1 on the shared Item + Block endpoints.
+    let mut host_a = ContentTransactionHost::new(
+        make_inv(false),
+        vec![
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+            Box::new(shared_blk_in.clone()),
+            Box::new(shared_blk_out.clone()),
+        ],
+    )
+    .unwrap();
+    let batch_a = host_a.validate_content(1, &make_snaps(10)).unwrap();
+
+    // 2. Host C is prepared to stage on the same shared Item + Block endpoints,
+    //    then fail staging on its later `zzz:gate_in` path (rolling back C).
+    struct FailOnStageConsumer {
+        inner: PacketPathEndpoint,
+    }
+    impl ContentPacketPathConsumer for FailOnStageConsumer {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, _epoch: u64, _table: &PublishedRegistryTable) -> Result<()> {
+            Err(Error::State("simulated Host C stage failure"))
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_finalized(epoch, publication_id)
+        }
+    }
+
+    let host_c = ContentTransactionHost::new(
+        make_inv(true),
+        vec![
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+            Box::new(shared_blk_in.clone()),
+            Box::new(shared_blk_out.clone()),
+            Box::new(FailOnStageConsumer {
+                inner: PacketPathEndpoint::new(gate_in.clone()),
+            }),
+            Box::new(PacketPathEndpoint::new(gate_out.clone())),
+        ],
+    )
+    .unwrap();
+    let batch_c = host_c.validate_content(3, &make_snaps(30)).unwrap();
+
+    // 3. Host B stages, activates, and finalizes on the shared endpoints, then
+    //    inside `verify_finalized` on `zzz:gate_in`, runs Host C (which stages
+    //    on shared Item + Block endpoints and rolls back before activation) and
+    //    then fails Host B's own `verify_finalized`.
+    struct HostBVerifyFailObserver {
+        inner: PacketPathEndpoint,
+        host_c: Rc<
+            RefCell<
+                Option<(
+                    ContentTransactionHost,
+                    horizon_neoforge_compat::content_transaction::PreparedContentBatch,
+                )>,
+            >,
+        >,
+    }
+    impl ContentPacketPathConsumer for HostBVerifyFailObserver {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_finalized(&self, _epoch: u64, _publication_id: u64) -> Result<()> {
+            let (mut hc, bc) = self
+                .host_c
+                .borrow_mut()
+                .take()
+                .expect("Host C must run during Host B verify_finalized");
+            assert!(matches!(hc.commit_atomically(3, bc), Err(Error::State(_))));
+            Err(Error::State("simulated Host B verify_finalized failure"))
+        }
+    }
+
+    let host_c_slot = Rc::new(RefCell::new(Some((host_c, batch_c))));
+    let mut host_b = ContentTransactionHost::new(
+        make_inv(true),
+        vec![
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+            Box::new(shared_blk_in.clone()),
+            Box::new(shared_blk_out.clone()),
+            Box::new(HostBVerifyFailObserver {
+                inner: PacketPathEndpoint::new(gate_in),
+                host_c: Rc::clone(&host_c_slot),
+            }),
+            Box::new(PacketPathEndpoint::new(gate_out)),
+        ],
+    )
+    .unwrap();
+    let batch_b = host_b.validate_content(2, &make_snaps(20)).unwrap();
+    host_a.commit_atomically(1, batch_a).unwrap();
+    assert_eq!(host_a.state(), ContentTransactionState::Published);
+    assert!(matches!(
+        host_b.commit_atomically(2, batch_b),
+        Err(Error::State(_))
+    ));
+    assert!(host_c_slot.borrow().is_none(), "Host C must have executed");
+
+    // 4. Host B's rollback MUST have restored Host A's incumbent epoch 1 tables
+    //    on BOTH the shared PacketPathEndpoint and the shared BlockPathConsumer.
+    assert_eq!(
+        shared_item_in
+            .translate_inbound(1, &lifetime, 10)
+            .expect("incumbent Host A item table must be restored")
+            .id,
+        id("minecraft:stone")
+    );
+    assert!(shared_blk_in
+        .with_consumer(|c| c.translate_state_inbound(1, &lifetime, 0))
+        .is_ok());
 }

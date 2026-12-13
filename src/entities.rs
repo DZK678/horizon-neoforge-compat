@@ -1118,11 +1118,6 @@ impl CachedEndpoint {
         self.endpoint.verify_finalized(epoch, publication_id)
     }
 
-    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
-        self.endpoint
-            .release_finalized_backup(epoch, publication_id);
-    }
-
     fn require_table_rc(
         &self,
         epoch: u64,
@@ -1358,14 +1353,6 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
         state
             .endpoint(self.slot)
             .verify_finalized(epoch, publication_id)
-    }
-
-    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
-        if let Ok(mut state) = self.shared.try_borrow_mut() {
-            state
-                .endpoint_mut(self.slot)
-                .release_finalized_backup(epoch, publication_id);
-        }
     }
 }
 

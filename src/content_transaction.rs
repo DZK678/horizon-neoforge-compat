@@ -907,8 +907,9 @@ impl PublishedContentSnapshot {
 ///    staged table for `epoch`.
 /// 3. [`Self::rollback`]: if any consumer fails or panics during `stage` or
 ///    `activate`, restore the exact pre-transaction state for `epoch`.
-/// 4. [`Self::finalize_commit`]: release post-commit rollback backups once all
-///    bound consumers have activated for `epoch`.
+/// 4. [`Self::finalize_commit`]: record commit finalization for `epoch` once
+///    all bound consumers have activated while retaining incumbent rollback
+///    backups through post-finalization verification.
 /// 5. [`Self::revoke_epoch`]: on disconnect, reconfigure, lifetime rotation, or
 ///    later-stage task failure, tear down published state for `epoch`.
 ///
@@ -965,17 +966,19 @@ pub trait ContentPacketPathConsumer {
         Ok(())
     }
     /// Verify that this consumer completed [`Self::finalize_commit`] cleanly
-    /// for `(epoch, publication_id)` (for example, its rollback backup was
-    /// released, its internal lock was not poisoned, and no other host replaced
+    /// for `(epoch, publication_id)` (for example, `finalize_commit` recorded
+    /// completion, no staged table or unfinalized pre-commit rollback backup
+    /// remains, its internal lock was not poisoned, and no other host replaced
     /// its active publication).
+    ///
+    /// Custom consumers must retain any incumbent rollback backup until all
+    /// bound consumers pass `verify_finalized`, and discard settled backups
+    /// only once a subsequent commit finalizes or the publication is revoked.
     ///
     /// Runs after [`Self::finalize_commit`]. Required so custom consumers
     /// cannot silently compile without implementing an explicit verification
     /// contract.
     fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()>;
-    /// Release any incumbent rollback backup retained across post-finalization
-    /// verification once every bound consumer has passed [`Self::verify_finalized`].
-    fn release_finalized_backup(&mut self, _epoch: u64, _publication_id: u64) {}
 }
 
 /// Concrete transactional in-memory packet-path endpoint implementing
@@ -984,13 +987,15 @@ pub trait ContentPacketPathConsumer {
 /// Enforces direction (`Inbound` vs `Outbound`), exact epoch and lifetime match,
 /// two-phase staging/activation, exact rollback to prior state, and fail-closed
 /// translation when unpublished or revoked.
+type EndpointBackup = (u64, u64, Arc<AtomicBool>, Option<PublishedRegistryTable>);
+
 #[derive(Debug, Clone)]
 pub struct PacketPathEndpoint {
     path: PacketPath,
     active: Option<PublishedRegistryTable>,
     staged: Option<PublishedRegistryTable>,
-    rollback_backup: Option<(u64, u64, Option<PublishedRegistryTable>)>,
-    finalized_rollback_backup: Option<(u64, u64, Option<PublishedRegistryTable>)>,
+    rollback_backup: Option<EndpointBackup>,
+    finalized_rollback_backups: Vec<EndpointBackup>,
 }
 
 impl PacketPathEndpoint {
@@ -1000,7 +1005,7 @@ impl PacketPathEndpoint {
             active: None,
             staged: None,
             rollback_backup: None,
-            finalized_rollback_backup: None,
+            finalized_rollback_backups: Vec::new(),
         }
     }
 
@@ -1073,7 +1078,6 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         if self.staged.is_some() || self.rollback_backup.is_some() {
             return Err(Error::State("packet path already has staged transaction"));
         }
-        self.finalized_rollback_backup = None;
         self.staged = Some(table.clone());
         Ok(())
     }
@@ -1091,8 +1095,9 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
             .take()
             .ok_or(Error::State("no staged table to activate"))?;
         let publication_id = staged.publication_id();
+        let finalized_flag = staged.finalization_flag();
         let previous = self.active.replace(staged);
-        self.rollback_backup = Some((epoch, publication_id, previous));
+        self.rollback_backup = Some((epoch, publication_id, finalized_flag, previous));
         Ok(())
     }
 
@@ -1100,22 +1105,24 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         if self.staged.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.staged = None;
         }
-        if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.take() {
+        if let Some((backup_epoch, backup_pub, flag, previous)) = self.rollback_backup.take() {
             if backup_epoch == epoch {
                 self.active = previous;
                 return;
             }
             // Preserve unrelated backup if epoch does not match.
-            self.rollback_backup = Some((backup_epoch, backup_pub, previous));
+            self.rollback_backup = Some((backup_epoch, backup_pub, flag, previous));
         }
-        if let Some((backup_epoch, backup_pub, previous)) = self.finalized_rollback_backup.take() {
-            if backup_epoch == epoch {
-                if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
-                    self.active = previous;
-                }
-                return;
+        if let Some(pos) = self
+            .finalized_rollback_backups
+            .iter()
+            .rposition(|(backup_epoch, _, _, _)| *backup_epoch == epoch)
+        {
+            let (_, _, _, previous) = self.finalized_rollback_backups.remove(pos);
+            if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                self.active = previous;
             }
-            self.finalized_rollback_backup = Some((backup_epoch, backup_pub, previous));
+            return;
         }
         if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
@@ -1130,26 +1137,30 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         {
             self.staged = None;
         }
-        if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.take() {
+        if let Some((backup_epoch, backup_pub, flag, previous)) = self.rollback_backup.take() {
             if backup_epoch == epoch && backup_pub == publication_id {
                 self.active = previous;
                 return;
             }
             // Preserve unrelated backup if epoch or publication_id does not match.
-            self.rollback_backup = Some((backup_epoch, backup_pub, previous));
+            self.rollback_backup = Some((backup_epoch, backup_pub, flag, previous));
         }
-        if let Some((backup_epoch, backup_pub, previous)) = self.finalized_rollback_backup.take() {
-            if backup_epoch == epoch && backup_pub == publication_id {
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
-                {
-                    self.active = previous;
-                }
-                return;
+        if let Some(pos) =
+            self.finalized_rollback_backups
+                .iter()
+                .rposition(|(backup_epoch, backup_pub, _, _)| {
+                    *backup_epoch == epoch && *backup_pub == publication_id
+                })
+        {
+            let (_, _, _, previous) = self.finalized_rollback_backups.remove(pos);
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+            {
+                self.active = previous;
             }
-            self.finalized_rollback_backup = Some((backup_epoch, backup_pub, previous));
+            return;
         }
         if self
             .active
@@ -1164,19 +1175,15 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         if self
             .rollback_backup
             .as_ref()
-            .is_some_and(|(e, _, _)| *e == epoch)
+            .is_some_and(|(e, _, _, _)| *e == epoch)
         {
-            self.finalized_rollback_backup = self.rollback_backup.take();
-        }
-    }
-
-    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
-        if self
-            .finalized_rollback_backup
-            .as_ref()
-            .is_some_and(|(e, p, _)| *e == epoch && *p == publication_id)
-        {
-            self.finalized_rollback_backup = None;
+            // Prune settled backups from earlier commits that already published,
+            // while retaining any still-unsettled backups for concurrent hosts.
+            self.finalized_rollback_backups
+                .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
+            if let Some(backup) = self.rollback_backup.take() {
+                self.finalized_rollback_backups.push(backup);
+            }
         }
     }
 
@@ -1184,20 +1191,23 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         if self.staged.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.staged = None;
         }
-        if let Some((backup_epoch, _, previous)) = self.rollback_backup.as_mut() {
+        if let Some((backup_epoch, _, _, previous)) = self.rollback_backup.as_mut() {
             if *backup_epoch == epoch {
                 self.rollback_backup = None;
             } else if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
                 *previous = None;
             }
         }
-        if let Some((backup_epoch, _, previous)) = self.finalized_rollback_backup.as_mut() {
-            if *backup_epoch == epoch {
-                self.finalized_rollback_backup = None;
-            } else if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
-                *previous = None;
-            }
-        }
+        self.finalized_rollback_backups
+            .retain_mut(|(backup_epoch, _, _, previous)| {
+                if *backup_epoch == epoch {
+                    return false;
+                }
+                if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                    *previous = None;
+                }
+                true
+            });
         if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
         }
@@ -1211,7 +1221,7 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         {
             self.staged = None;
         }
-        if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.as_mut() {
+        if let Some((backup_epoch, backup_pub, _, previous)) = self.rollback_backup.as_mut() {
             if *backup_epoch == epoch && *backup_pub == publication_id {
                 self.rollback_backup = None;
             } else if previous
@@ -1221,17 +1231,19 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
                 *previous = None;
             }
         }
-        if let Some((backup_epoch, backup_pub, previous)) = self.finalized_rollback_backup.as_mut()
-        {
-            if *backup_epoch == epoch && *backup_pub == publication_id {
-                self.finalized_rollback_backup = None;
-            } else if previous
-                .as_ref()
-                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
-            {
-                *previous = None;
-            }
-        }
+        self.finalized_rollback_backups
+            .retain_mut(|(backup_epoch, backup_pub, _, previous)| {
+                if *backup_epoch == epoch && *backup_pub == publication_id {
+                    return false;
+                }
+                if previous
+                    .as_ref()
+                    .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+                {
+                    *previous = None;
+                }
+                true
+            });
         if self
             .active
             .as_ref()
@@ -1257,7 +1269,7 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         let foreign_backup = self
             .rollback_backup
             .as_ref()
-            .is_some_and(|(e, p, _)| *e != epoch || *p != publication_id);
+            .is_some_and(|(e, p, _, _)| *e != epoch || *p != publication_id);
         if !active_matches || self.has_staged() || foreign_backup {
             return Err(Error::State(
                 "packet path endpoint did not activate cleanly",
@@ -2051,15 +2063,6 @@ impl RegistrySyncHost for ContentTransactionHost {
             self.state = ContentTransactionState::Poisoned;
             self.failure.get_or_insert(err.clone());
             return Err(err);
-        }
-        // Phase 6: release retained incumbent rollback backups now that every
-        // bound consumer has passed `verify_finalized`.
-        for path in &finalize_paths {
-            if let Some(consumer) = self.consumers.get_mut(path) {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    consumer.release_finalized_backup(batch_epoch, publication_id);
-                }));
-            }
         }
         // Only expose the committed tables to concurrent readers once every
         // consumer has completed `finalize_commit` and `verify_finalized` cleanly.

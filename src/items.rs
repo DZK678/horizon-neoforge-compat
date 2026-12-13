@@ -457,12 +457,6 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
         guard.verify_finalized(epoch, publication_id)
     }
-
-    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.release_finalized_backup(epoch, publication_id);
-        }
-    }
 }
 
 /// Java modified-UTF-8 string carried inside network NBT.

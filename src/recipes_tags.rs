@@ -1436,12 +1436,6 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
         guard.verify_finalized(epoch, publication_id)
     }
-
-    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.release_finalized_backup(epoch, publication_id);
-        }
-    }
 }
 
 /// Canonical [`PacketPath`] helpers for Step 23 core domains.
@@ -4026,6 +4020,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         if !index.contains(&recipe_id) {
             return Err(Error::Missing(format!("unknown recipe {recipe_id}")));
         }
+        self.verify_recipe_index(index)?;
         Ok(PlaceGhostRecipePacket {
             container_id,
             recipe_id,
@@ -4045,6 +4040,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         w.write_i8(pkt.container_id)?;
         w.write_id(&pkt.recipe_id)?;
+        self.verify_recipe_index(index)?;
         Ok(w.finish())
     }
 
@@ -4062,6 +4058,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         w.write_i8(pkt.container_id)?;
         w.write_id(&pkt.recipe_id)?;
         w.write_bool(pkt.shift_down)?;
+        self.verify_recipe_index(index)?;
         Ok(w.finish())
     }
 
@@ -4080,6 +4077,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         if !index.contains(&recipe_id) {
             return Err(Error::Missing(format!("unknown recipe {recipe_id}")));
         }
+        self.verify_recipe_index(index)?;
         Ok(PlaceRecipePacket {
             container_id,
             recipe_id,
@@ -4099,6 +4097,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         w.write_id(&pkt.recipe_id)?;
+        self.verify_recipe_index(index)?;
         Ok(w.finish())
     }
 
@@ -4115,6 +4114,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         if !index.contains(&recipe_id) {
             return Err(Error::Missing(format!("unknown recipe {recipe_id}")));
         }
+        self.verify_recipe_index(index)?;
         Ok(RecipeBookSeenRecipePacket { recipe_id })
     }
 
@@ -4221,6 +4221,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             _ => return Err(Error::Invalid("recipe book action state")),
         };
         r.finish()?;
+        self.verify_recipe_index(index)?;
         Ok(pkt)
     }
 
@@ -4254,6 +4255,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 self.write_verified_recipe_list(recipes, &mut w, index)?;
             }
         }
+        self.verify_recipe_index(index)?;
         Ok(w.finish())
     }
 
