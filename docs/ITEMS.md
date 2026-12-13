@@ -34,10 +34,15 @@ into `ContentTransactionHost` (`src/content_transaction.rs`):
     codecs plus the 6 `persistent`-only NBT-backed codecs
     (`minecraft:intangible_projectile` as an empty NBT compound `0x0a 0x00`,
     `minecraft:map_decorations`, `minecraft:debug_stick_state`,
-    `minecraft:recipes`, `minecraft:lock`, and `minecraft:container_loot`).
+    `minecraft:recipes`, `minecraft:lock`, and `minecraft:container_loot`; note
+    that vanilla MC 1.21.1 does not register `.networkSynchronized(...)` on
+    these 6 types, so live peer wiring must gate or filter them on outbound
+    `DataComponentPatch` streams).
   - Empty stacks (`count == 0`) are accepted only in optional positions and
     rejected in non-empty positions (`bundle_contents`, `charged_projectiles`,
-    `food.using_converts_to`, `decode_inbound_non_empty_item_stack`).
+    `food.using_converts_to`, `decode_inbound_non_empty_item_stack`);
+    `minecraft:air` with `count > 0` is rejected on both inbound decode and
+    outbound encode to match `ItemStack.isEmpty()`.
   - Negative counts and counts above `ItemCodecLimits::max_stack_count` (hard
     ceiling `99`) fail closed.
   - Duplicate component types within `added`, within `removed`, or across both
@@ -70,10 +75,11 @@ into `ContentTransactionHost` (`src/content_transaction.rs`):
     component envelope validation for `minecraft:custom_name`,
     `minecraft:item_name`, `minecraft:lore`, `minecraft:written_book_content`,
     `minecraft:trim`, and `minecraft:jukebox_playable`.
-  - **Item-bearing play packets**: clientbound `ContainerSetSlot` and
-    `ContainerSetContent`, plus serverbound `SetCreativeModeSlot` and
-    `ContainerClick`, using signed `i8` `container_id` (supporting `-1` cursor
-    and `-2` player inventory).
+  - **Item-bearing play packets**: clientbound `ContainerSetSlot` (signed `i8`
+    `container_id`, supporting `-1` cursor and `-2` player inventory) and
+    `ContainerSetContent` (unsigned `u8` `container_id`, `0..=255`), plus
+    serverbound `SetCreativeModeSlot` and `ContainerClick` (signed `i8`
+    `container_id`).
 - **Fail-closed unsupported/modded components (`CustomComponentCodec`, `CustomComponentContext`, `CustomComponentRegistry`)**:
   - Any unknown or uncertified data component type (even if present in
     `minecraft:data_component_type` or in the `removed` list) fails closed with

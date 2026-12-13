@@ -1205,7 +1205,7 @@ pub struct ContainerSetSlot {
 /// Clientbound `minecraft:container_set_content` packet body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerSetContent {
-    pub container_id: i8,
+    pub container_id: u8,
     pub state_id: i32,
     pub items: Vec<ItemStack>,
     pub carried_item: ItemStack,
@@ -1407,13 +1407,12 @@ impl ComponentWireWriter {
     }
 
     pub fn write_slice(&mut self, slice: &[u8]) -> Result<()> {
-        let next = self
+        let _ = self
             .bytes
             .len()
             .checked_add(slice.len())
             .filter(|n| *n <= self.max_bytes)
             .ok_or(Error::Limit("item wire buffer"))?;
-        let _ = next;
         self.bytes.extend_from_slice(slice);
         Ok(())
     }
@@ -1939,7 +1938,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         let mut r = ComponentWireReader::new(bytes, self.limits)?;
         let mut budget = StackBudget::new(self.limits);
         let mut nbt_budget = NbtBudget::default();
-        let container_id = r.read_i8()?;
+        let container_id = r.read_u8()?;
         let state_id = r.read_varint()?;
         let count = r.read_count(self.limits.max_container_slots)?;
         let mut items = Vec::with_capacity(count);
@@ -2050,6 +2049,11 @@ impl<'a> ItemSemanticTranslator<'a> {
     ) -> Result<NonEmptyItemStack> {
         let server_item_id = r.read_varint()?;
         let item = self.translate_inbound(REGISTRY_ITEM, server_item_id)?;
+        if item.id.as_str() == "minecraft:air" {
+            return Err(Error::Invalid(
+                "non-empty item stack cannot be minecraft:air",
+            ));
+        }
         let patch = self.decode_patch(r, depth, budget, nbt_budget)?;
         Ok(NonEmptyItemStack { count, item, patch })
     }
@@ -2099,6 +2103,11 @@ impl<'a> ItemSemanticTranslator<'a> {
         if stack.count > self.limits.max_stack_count {
             return Err(Error::Limit("item stack count"));
         }
+        if stack.item.id.as_str() == "minecraft:air" {
+            return Err(Error::Invalid(
+                "non-empty item stack cannot be minecraft:air",
+            ));
+        }
         let server_item_id = self.translate_outbound(REGISTRY_ITEM, &stack.item)?;
         w.write_varint(stack.count)?;
         w.write_varint(server_item_id)?;
@@ -2114,11 +2123,10 @@ impl<'a> ItemSemanticTranslator<'a> {
     ) -> Result<DataComponentPatch> {
         let added_count = r.read_count(self.limits.max_patch_components)?;
         let removed_count = r.read_count(self.limits.max_patch_components)?;
-        let total = added_count
+        let _ = added_count
             .checked_add(removed_count)
             .filter(|n| *n <= self.limits.max_patch_components)
             .ok_or(Error::Limit("data component patch entries"))?;
-        let _ = total;
 
         let mut seen = BTreeSet::new();
         let mut added = Vec::with_capacity(added_count);
@@ -2162,13 +2170,12 @@ impl<'a> ItemSemanticTranslator<'a> {
         budget: &mut StackBudget,
         nbt_budget: &mut NbtBudget,
     ) -> Result<()> {
-        let total = patch
+        let _ = patch
             .added
             .len()
             .checked_add(patch.removed.len())
             .filter(|n| *n <= self.limits.max_patch_components)
             .ok_or(Error::Limit("data component patch entries"))?;
-        let _ = total;
 
         let mut seen = BTreeSet::new();
         w.write_count(patch.added.len(), self.limits.max_patch_components)?;

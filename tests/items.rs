@@ -123,6 +123,7 @@ impl PublishedFixture {
         let lifetime = ContentLifetime::baseline(1, "horizon-items-test").expect("lifetime");
 
         let items: &[(&'static str, u32, i32)] = &[
+            ("minecraft:air", 0, 0),
             ("minecraft:stone", 10, 101),
             ("minecraft:diamond_sword", 11, 202),
             ("minecraft:shulker_box", 12, 303),
@@ -2328,4 +2329,57 @@ fn shared_nbt_budget_caps_cumulative_strings_across_lore_lines() {
         tr.encode_outbound_item_stack(&stack),
         Err(Error::Limit("item NBT string total"))
     ));
+}
+
+#[test]
+fn non_empty_air_rejected_and_container_set_content_uses_u8_id() {
+    let fx = PublishedFixture::build(true, &[]);
+    let tr = fx.translator(CustomComponentRegistry::new());
+
+    // Non-empty minecraft:air must fail closed on both inbound decode and outbound encode.
+    let mut raw_air = RawWire::default();
+    raw_air
+        .varint(1)
+        .varint(fx.server_id(REGISTRY_ITEM, "minecraft:air"))
+        .varint(0)
+        .varint(0);
+    let air_bytes = raw_air.into_vec();
+    assert!(matches!(
+        tr.decode_inbound_item_stack(&air_bytes),
+        Err(Error::Invalid(
+            "non-empty item stack cannot be minecraft:air"
+        ))
+    ));
+    assert!(matches!(
+        tr.decode_inbound_non_empty_item_stack(&air_bytes),
+        Err(Error::Invalid(
+            "non-empty item stack cannot be minecraft:air"
+        ))
+    ));
+
+    let air_stack = NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:air"),
+        patch: DataComponentPatch::default(),
+    };
+    assert!(matches!(
+        tr.encode_outbound_item_stack(&ItemStack::NonEmpty(air_stack.clone())),
+        Err(Error::Invalid(
+            "non-empty item stack cannot be minecraft:air"
+        ))
+    ));
+    assert!(matches!(
+        tr.encode_outbound_non_empty_item_stack(&air_stack),
+        Err(Error::Invalid(
+            "non-empty item stack cannot be minecraft:air"
+        ))
+    ));
+
+    // ContainerSetContent uses unsigned u8 container_id (0..=255), so modded IDs >= 128 stay positive.
+    let mut raw_content = RawWire::default();
+    raw_content.u8(200).varint(3).varint(0).varint(0);
+    let content_pkt = tr
+        .decode_inbound_container_set_content(&raw_content.into_vec())
+        .expect("decode ContainerSetContent with container_id 200");
+    assert_eq!(content_pkt.container_id, 200_u8);
 }
