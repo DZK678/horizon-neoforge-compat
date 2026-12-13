@@ -897,27 +897,6 @@ impl PublishedContentSnapshot {
     }
 }
 
-/// Transactional host packet-path consumer participating in atomic content
-/// publication.
-///
-/// Consumers participate in two-phase commit:
-/// 1. [`Self::stage`]: validate/store the incoming table for `epoch` without
-///    mutating externally visible live packet translation state.
-/// 2. [`Self::activate`]: atomically switch live translation state to the
-///    staged table for `epoch`.
-/// 3. [`Self::rollback`]: if any consumer fails or panics during `stage` or
-///    `activate`, restore the exact pre-transaction state for `epoch`.
-/// 4. [`Self::finalize_commit`]: record commit finalization for `epoch` once
-///    all bound consumers have activated while retaining incumbent rollback
-///    backups through post-finalization verification.
-/// 5. [`Self::revoke_epoch`]: on disconnect, reconfigure, lifetime rotation, or
-///    later-stage task failure, tear down published state for `epoch`.
-///
-/// # Non-panicking teardown contract
-/// Implementations MUST NOT panic inside [`Self::rollback`],
-/// [`Self::finalize_commit`], or [`Self::revoke_epoch`] (especially `rollback`,
-/// which runs inside [`Drop`] during unwind). Consumers should also ignore
-/// `revoke_epoch` or `finalize_commit` calls for unknown epochs.
 /// Crate-owned handle to a shared built-in endpoint mutex used during atomic
 /// finalization verification and publication visibility.
 #[doc(hidden)]
@@ -1057,6 +1036,44 @@ fn acquire_all_builtin_publication_locks_with_hook<'a, F: FnMut(usize)>(
     }
 }
 
+/// Transactional host packet-path consumer participating in atomic content
+/// publication.
+///
+/// Consumers participate in two-phase commit:
+/// 1. [`Self::stage`]: validate/store the incoming table for `epoch` without
+///    mutating externally visible live packet translation state.
+/// 2. [`Self::activate`]: atomically switch live translation state to the
+///    staged table for `epoch`.
+/// 3. [`Self::rollback`] / [`Self::rollback_publication`]: if any consumer
+///    fails or panics during `stage`, `activate`, or finalization verification,
+///    restore the exact pre-transaction state for that publication.
+/// 4. [`Self::finalize_commit`] + [`Self::verify_finalized`]: record commit
+///    finalization for `epoch` once all bound consumers have activated while
+///    retaining incumbent rollback backups through post-finalization
+///    verification.
+/// 5. [`Self::revoke_epoch`] / [`Self::revoke_publication`]: on disconnect,
+///    reconfigure, lifetime rotation, or later-stage task failure, tear down
+///    published state for that epoch or publication.
+///
+/// # Migration & Isolation Contract
+/// [`Self::rollback_publication`], [`Self::revoke_publication`], and
+/// [`Self::verify_finalized`] are intentionally required methods (with no
+/// epoch-only default) so every implementor explicitly chooses its isolation
+/// semantics:
+/// - **Exclusive consumers** (owned by a single [`ContentTransactionHost`]) may
+///   delegate `rollback_publication` / `revoke_publication` to `rollback` /
+///   `revoke_epoch`.
+/// - **Shared consumers** (whose backing handle can be observed or replaced
+///   across hosts) MUST track exact `(epoch, publication_id)` identity and
+///   retain predecessor backups across post-finalization verification rather
+///   than falling back to epoch-only teardown.
+///
+/// # Non-panicking teardown contract
+/// Implementations MUST NOT panic inside [`Self::rollback`],
+/// [`Self::rollback_publication`], [`Self::finalize_commit`],
+/// [`Self::revoke_epoch`], or [`Self::revoke_publication`] (especially rollback
+/// methods, which run inside [`Drop`] during unwind). Consumers should also
+/// ignore teardown or finalization calls for unknown epochs/publications.
 pub trait ContentPacketPathConsumer {
     fn path(&self) -> &PacketPath;
     fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()>;

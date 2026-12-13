@@ -2471,6 +2471,29 @@ struct RecipeIndexState {
     latest_update: Option<LatestRecipeUpdate>,
 }
 
+/// Bidirectional semantic translator for Step 23 recipes, tags, menus,
+/// merchants, particles, stats, sounds, mob effects, and attributes.
+///
+/// # Recipe-Set Peer Cutover & In-Flight Drop Policy
+/// Because Minecraft 1.21.1 (`protocol 767`) has no explicit acknowledgment
+/// packet for `minecraft:update_recipes`, this translator intentionally
+/// enforces a strict single-active-generation, fail-closed cutover:
+/// - Accepting a new inbound `UpdateRecipesPacket` via
+///   [`Self::decode_inbound_update_recipes`] immediately retires the prior
+///   active [`RecipeIndex`] generation before downstream delivery completes.
+/// - Encoding an authored outbound `UpdateRecipesPacket` via
+///   [`Self::encode_outbound_update_recipes`] or
+///   [`Self::encode_outbound_update_recipes_and_index`] likewise advances local
+///   recipe-set tracking at encode time before network transmission completes.
+/// - Any dependent recipe packet (`PlaceRecipe`, `PlaceGhostRecipe`,
+///   `RecipeBookSeenRecipe`, `RecipeBookChangeSettings`) referencing the
+///   superseded generation during the cutover interval is **explicitly dropped
+///   / refused** with [`Error::State`] rather than translated against a stale
+///   recipe set.
+/// - Callers relaying `UpdateRecipes` must serialize codec and send ordering
+///   with dependent recipe traffic and either treat in-flight old-set
+///   rejections as expected cutover drops (until the peer processes the new
+///   `UpdateRecipes` packet) or fence/drain peer traffic around the update.
 pub struct RecipesTagsTranslator<'a> {
     translator_id: u64,
     epoch: u64,
@@ -3089,10 +3112,14 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// publication even if its recipe IDs and serializers match a prior inbound
     /// update.
     ///
-    /// Note on delivery ordering: local recipe-set tracking advances once wire
-    /// encoding succeeds, prior to network transmission. If outbound delivery
-    /// fails or is interrupted, the caller must halt dependent recipe traffic
-    /// and re-establish a known common recipe set (or restart the session).
+    /// # Peer cutover & delivery ordering policy
+    /// Local recipe-set tracking advances once wire encoding succeeds, prior to
+    /// network transmission. During the cutover interval before the peer
+    /// processes the new packet, in-flight dependent recipe requests for the
+    /// superseded set are explicitly refused (`Error::State`) as cutover drops.
+    /// If outbound delivery fails or is interrupted, the caller must halt
+    /// dependent recipe traffic and re-establish a known common recipe set (or
+    /// restart the session).
     pub fn encode_outbound_update_recipes_and_index(
         &self,
         pkt: &UpdateRecipesPacket,
@@ -3392,6 +3419,13 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode and semantically translate an inbound `ClientboundUpdateRecipesPacket`
     /// (`minecraft:update_recipes`).
+    ///
+    /// # Peer cutover policy
+    /// On success, any previously active [`RecipeIndex`] generation is retired
+    /// immediately before downstream delivery completes. In-flight dependent
+    /// recipe requests referencing the superseded set are explicitly refused
+    /// (`Error::State`) as cutover drops until the caller indexes the new set
+    /// via [`Self::build_recipe_index`] and the peer catches up.
     pub fn decode_inbound_update_recipes(&self, bytes: &[u8]) -> Result<UpdateRecipesPacket> {
         self.with_packet_publication(|pub_id, item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
@@ -3683,10 +3717,14 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode a local [`UpdateRecipesPacket`] into outbound wire bytes.
     ///
-    /// Note on delivery ordering: local recipe-set tracking advances once wire
-    /// encoding succeeds, prior to network transmission. If outbound delivery
-    /// fails or is interrupted, the caller must halt dependent recipe traffic
-    /// and re-establish a known common recipe set (or restart the session).
+    /// # Peer cutover & delivery ordering policy
+    /// Local recipe-set tracking advances once wire encoding succeeds, prior to
+    /// network transmission. During the cutover interval before the peer
+    /// processes the new packet, in-flight dependent recipe requests for the
+    /// superseded set are explicitly refused (`Error::State`) as cutover drops.
+    /// If outbound delivery fails or is interrupted, the caller must halt
+    /// dependent recipe traffic and re-establish a known common recipe set (or
+    /// restart the session).
     pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
         if let Some(origin) = &pkt.decoded_origin {
             if origin.translator_id != self.translator_id {
