@@ -2460,14 +2460,14 @@ enum LatestRecipeUpdate {
     },
     Outbound {
         publication_id: u64,
-        membership: BTreeMap<Id, LocalRegistryRef>,
+        recipes: Vec<RecipeHolder>,
     },
 }
 
 #[derive(Debug, Default)]
 struct RecipeIndexState {
     active_generation: Option<u64>,
-    active_membership: Option<(u64, BTreeMap<Id, LocalRegistryRef>)>,
+    active_local_recipes: Option<(u64, Vec<RecipeHolder>)>,
     latest_update: Option<LatestRecipeUpdate>,
 }
 
@@ -2488,9 +2488,13 @@ struct RecipeIndexState {
 ///   recipe-set tracking at encode time before network transmission completes.
 /// - Any dependent recipe call (`PlaceRecipe`, `PlaceGhostRecipe`,
 ///   `RecipeBookSeenRecipe`, `RecipeBookChangeSettings`) invoked with a retired
-///   [`RecipeIndex`]—or referencing a recipe ID absent from the newly active
-///   [`RecipeIndex`]—is **explicitly refused** with [`Error::State`] as a
-///   cutover drop.
+///   [`RecipeIndex`] (or revoked publication) is **explicitly refused** with
+///   [`Error::State`]; calls invoked with the newly active [`RecipeIndex`]
+///   whose wire packet references a recipe ID absent from that index are
+///   refused with [`Error::Missing`]. Relays handling cutover drops should
+///   treat both `Error::State` (retired index) and `Error::Missing` (absent
+///   recipe ID in the current index) on dependent recipe packets as cutover
+///   refusals.
 /// - **Reused recipe-ID caveat:** because wire requests carry no generation
 ///   identifier, once the caller installs the new active [`RecipeIndex`], a
 ///   delayed wire request from a peer still on the old set will pass membership
@@ -3037,7 +3041,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
         state.active_generation = Some(generation);
-        state.active_membership = Some((publication_id, recipes.clone()));
+        state.active_local_recipes = None;
         Ok(RecipeIndex {
             translator_id: self.translator_id,
             publication_id,
@@ -3091,8 +3095,8 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
             Some(LatestRecipeUpdate::Outbound {
                 publication_id: recorded_pub,
-                membership: latest_outbound,
-            }) if *recorded_pub == publication_id && latest_outbound != &recipes => {
+                recipes: latest_outbound,
+            }) if *recorded_pub == publication_id && latest_outbound != &pkt.recipes => {
                 return Err(Error::State(
                     "local UpdateRecipesPacket does not match the latest outbound-encoded recipe set for this publication",
                 ));
@@ -3101,7 +3105,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
         state.active_generation = Some(generation);
-        state.active_membership = Some((publication_id, recipes.clone()));
+        state.active_local_recipes = Some((publication_id, pkt.recipes.clone()));
         Ok(RecipeIndex {
             translator_id: self.translator_id,
             publication_id,
@@ -3122,9 +3126,10 @@ impl<'a> RecipesTagsTranslator<'a> {
     ///
     /// # Peer cutover & delivery ordering policy
     /// Local recipe-set tracking advances once wire encoding succeeds, prior to
-    /// network transmission. Calls using a retired [`RecipeIndex`] or a recipe
-    /// ID absent from the new index are refused (`Error::State`) as cutover
-    /// drops; however, because wire requests carry no generation tag, a delayed
+    /// network transmission. Calls using a retired [`RecipeIndex`] are refused
+    /// with `Error::State` and calls using the new index for a recipe ID absent
+    /// from it are refused with `Error::Missing`; however, because wire
+    /// requests carry no generation tag, a delayed
     /// peer request for a recipe ID reused by the new set can match the
     /// successor definition unless the embedding fences or drains peer traffic
     /// around the update. If outbound delivery fails or is interrupted, the
@@ -3146,10 +3151,10 @@ impl<'a> RecipesTagsTranslator<'a> {
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
         state.active_generation = Some(generation);
-        state.active_membership = Some((pub_id, outbound_membership.clone()));
+        state.active_local_recipes = Some((pub_id, pkt.recipes.clone()));
         state.latest_update = Some(LatestRecipeUpdate::Outbound {
             publication_id: pub_id,
-            membership: outbound_membership.clone(),
+            recipes: pkt.recipes.clone(),
         });
         Ok((
             wire,
@@ -3433,8 +3438,9 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// # Peer cutover policy
     /// On success, any previously active [`RecipeIndex`] generation is retired
     /// immediately before downstream delivery completes. Calls using a retired
-    /// [`RecipeIndex`] or a recipe ID absent from the newly installed index are
-    /// refused (`Error::State`) as cutover drops; once the new index is
+    /// [`RecipeIndex`] are refused with `Error::State` and calls using the
+    /// newly installed index for a recipe ID absent from it are refused with
+    /// `Error::Missing`; once the new index is
     /// installed via [`Self::build_recipe_index`], delayed wire requests from a
     /// peer still on the old set can match a reused recipe ID under the
     /// successor definition unless the embedding fences or drains peer traffic.
@@ -3709,7 +3715,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
             let update_seq = NEXT_RECIPE_UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
             state.active_generation = None;
-            state.active_membership = None;
+            state.active_local_recipes = None;
             state.latest_update = Some(LatestRecipeUpdate::Inbound {
                 seq: update_seq,
                 publication_id: pub_id,
@@ -3731,9 +3737,10 @@ impl<'a> RecipesTagsTranslator<'a> {
     ///
     /// # Peer cutover & delivery ordering policy
     /// Local recipe-set tracking advances once wire encoding succeeds, prior to
-    /// network transmission. Calls using a retired [`RecipeIndex`] or a recipe
-    /// ID absent from the new index are refused (`Error::State`) as cutover
-    /// drops; however, because wire requests carry no generation tag, a delayed
+    /// network transmission. Calls using a retired [`RecipeIndex`] are refused
+    /// with `Error::State` and calls using the new index for a recipe ID absent
+    /// from it are refused with `Error::Missing`; however, because wire
+    /// requests carry no generation tag, a delayed
     /// peer request for a recipe ID reused by the new set can match the
     /// successor definition unless the embedding fences or drains peer traffic
     /// around the update. If outbound delivery fails or is interrupted, the
@@ -3780,20 +3787,20 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
             return Ok(wire);
         }
-        let matches_active_index =
+        let matches_active_local =
             state
-                .active_membership
+                .active_local_recipes
                 .as_ref()
-                .is_some_and(|(active_pub, membership)| {
-                    *active_pub == pub_id && membership == &outbound_membership
+                .is_some_and(|(active_pub, active_recipes)| {
+                    *active_pub == pub_id && active_recipes == &pkt.recipes
                 });
-        if !matches_active_index {
+        if !matches_active_local {
             state.active_generation = None;
-            state.active_membership = None;
+            state.active_local_recipes = None;
         }
         state.latest_update = Some(LatestRecipeUpdate::Outbound {
             publication_id: pub_id,
-            membership: outbound_membership,
+            recipes: pkt.recipes.clone(),
         });
         Ok(wire)
     }

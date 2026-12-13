@@ -6435,6 +6435,33 @@ fn combined_encode_and_index_authored_same_membership_and_first_local_encode_pre
         rt_tx.build_recipe_index(&decoded_a),
         Err(Error::State(_))
     ));
+
+    // 3. Plain encode_outbound_update_recipes with a changed recipe body under the same
+    //    recipe ID and serializer MUST retire the prior active index (idx_edited),
+    //    reject re-indexing the stale definition, and allow indexing the new definition.
+    let _wire_a1_plain = rt_tx.encode_outbound_update_recipes(&pkt_a1).unwrap();
+    assert!(matches!(
+        rt_tx.encode_outbound_recipe_book_seen(&seen_a, &idx_edited),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.build_local_recipe_index(&pkt_a2_edited),
+        Err(Error::State(_))
+    ));
+    let idx_a1_new = rt_tx.build_local_recipe_index(&pkt_a1).unwrap();
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(&seen_a, &idx_a1_new)
+        .is_ok());
+
+    // 4. After indexing an inbound UpdateRecipesPacket, plain encode_outbound_update_recipes
+    //    with an authored packet MUST retire the inbound index even when IDs/bodies match.
+    let decoded_a2 = rt_tx.decode_inbound_update_recipes(&wire_a).unwrap();
+    let idx_in = rt_tx.build_recipe_index(&decoded_a2).unwrap();
+    let _wire_authored_over_in = rt_tx.encode_outbound_update_recipes(&pkt_a1).unwrap();
+    assert!(matches!(
+        rt_tx.encode_outbound_recipe_book_seen(&seen_a, &idx_in),
+        Err(Error::State(_))
+    ));
 }
 
 #[test]
