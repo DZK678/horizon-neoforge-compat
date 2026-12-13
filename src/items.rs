@@ -414,6 +414,12 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
         }
     }
 
+    fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.revoke_publication(epoch, publication_id);
+        }
+    }
+
     fn active_epoch(&self) -> Option<u64> {
         ItemEndpointHandle::active_epoch(self)
     }
@@ -430,12 +436,12 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
         guard.verify_clean_state()
     }
 
-    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
-        guard.verify_finalized(epoch)
+        guard.verify_finalized(epoch, publication_id)
     }
 }
 
@@ -1851,8 +1857,8 @@ impl CustomComponentRegistry {
 /// [`ItemSemanticTranslator`].
 enum TranslationBacking<'a> {
     Endpoints {
-        inbound: BTreeMap<Id, ItemEndpointHandle>,
-        outbound: BTreeMap<Id, ItemEndpointHandle>,
+        inbound: Arc<BTreeMap<Id, ItemEndpointHandle>>,
+        outbound: Arc<BTreeMap<Id, ItemEndpointHandle>>,
     },
     Snapshot(&'a PublishedContentSnapshot),
 }
@@ -1869,7 +1875,7 @@ pub struct ItemSemanticTranslator<'a> {
     lifetime: ContentLifetime,
     limits: ItemCodecLimits,
     backing: TranslationBacking<'a>,
-    custom_codecs: CustomComponentRegistry,
+    custom_codecs: Arc<CustomComponentRegistry>,
     pinned_publication_id: Option<u64>,
 }
 
@@ -1939,8 +1945,11 @@ impl<'a> ItemSemanticTranslator<'a> {
             epoch,
             lifetime,
             limits,
-            backing: TranslationBacking::Endpoints { inbound, outbound },
-            custom_codecs,
+            backing: TranslationBacking::Endpoints {
+                inbound: Arc::new(inbound),
+                outbound: Arc::new(outbound),
+            },
+            custom_codecs: Arc::new(custom_codecs),
             pinned_publication_id: None,
         })
     }
@@ -1974,7 +1983,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             lifetime,
             limits,
             backing: TranslationBacking::Snapshot(snapshot),
-            custom_codecs,
+            custom_codecs: Arc::new(custom_codecs),
             pinned_publication_id: None,
         })
     }
@@ -2001,8 +2010,8 @@ impl<'a> ItemSemanticTranslator<'a> {
     pub(crate) fn pinned_to_publication(&self, expected_publication_id: u64) -> Self {
         let backing = match &self.backing {
             TranslationBacking::Endpoints { inbound, outbound } => TranslationBacking::Endpoints {
-                inbound: inbound.clone(),
-                outbound: outbound.clone(),
+                inbound: Arc::clone(inbound),
+                outbound: Arc::clone(outbound),
             },
             TranslationBacking::Snapshot(snapshot) => TranslationBacking::Snapshot(snapshot),
         };
@@ -2011,7 +2020,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             lifetime: self.lifetime.clone(),
             limits: self.limits,
             backing,
-            custom_codecs: self.custom_codecs.clone(),
+            custom_codecs: Arc::clone(&self.custom_codecs),
             pinned_publication_id: Some(expected_publication_id),
         }
     }
@@ -2065,7 +2074,7 @@ impl<'a> ItemSemanticTranslator<'a> {
                 }
                 let expected =
                     common_pub.ok_or(Error::State("item translator has no required endpoints"))?;
-                for (reg, in_handle) in inbound {
+                for (reg, in_handle) in inbound.iter() {
                     if reg == &item_reg || reg == &comp_reg {
                         continue;
                     }
@@ -2141,7 +2150,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             lifetime,
             self.limits,
             snapshot,
-            self.custom_codecs.clone(),
+            self.custom_codecs.as_ref().clone(),
         )
     }
 

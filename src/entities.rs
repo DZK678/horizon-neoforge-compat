@@ -1073,6 +1073,19 @@ impl CachedEndpoint {
         }
     }
 
+    fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+        self.endpoint.revoke_publication(epoch, publication_id);
+        if self.endpoint.active_table().is_none() {
+            self.active = None;
+        } else if self
+            .active
+            .as_ref()
+            .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+        {
+            self.active = self.endpoint.active_table().cloned().map(Rc::new);
+        }
+    }
+
     fn active_epoch(&self) -> Option<u64> {
         self.endpoint.active_epoch()
     }
@@ -1085,8 +1098,8 @@ impl CachedEndpoint {
         self.endpoint.verify_clean_state()
     }
 
-    fn verify_finalized(&self, epoch: u64) -> Result<()> {
-        self.endpoint.verify_finalized(epoch)
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        self.endpoint.verify_finalized(epoch, publication_id)
     }
 
     fn require_table_rc(
@@ -1266,6 +1279,16 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
         state.endpoint_mut(self.slot).revoke_epoch(epoch);
     }
 
+    fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+        let mut state = self
+            .shared
+            .try_borrow_mut()
+            .expect("entity runtime borrow conflict during revoke_publication");
+        state
+            .endpoint_mut(self.slot)
+            .revoke_publication(epoch, publication_id);
+    }
+
     fn active_epoch(&self) -> Option<u64> {
         self.shared
             .try_borrow()
@@ -1288,11 +1311,13 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
         state.endpoint(self.slot).verify_clean_state()
     }
 
-    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
         let state = self.shared.try_borrow().map_err(|_| {
             Error::State("entity runtime borrow conflict during finalize verification")
         })?;
-        state.endpoint(self.slot).verify_finalized(epoch)
+        state
+            .endpoint(self.slot)
+            .verify_finalized(epoch, publication_id)
     }
 }
 
@@ -1648,6 +1673,21 @@ impl EntityRuntime {
         endpoint.require_table_rc(epoch, lifetime)
     }
 
+    fn require_same_publication(
+        endpoint: &CachedEndpoint,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+        expected_publication_id: u64,
+    ) -> Result<Rc<PublishedRegistryTable>> {
+        let table = endpoint.require_table_rc(epoch, lifetime)?;
+        if table.publication_id() != expected_publication_id {
+            return Err(Error::State(
+                "entity content publication changed during packet translation",
+            ));
+        }
+        Ok(table)
+    }
+
     /// Decode and semantically translate an inbound (`Server -> Client`)
     /// MC 1.21.1 `ClientboundAddEntityPacket`.
     pub fn translate_add_entity_inbound(
@@ -1735,10 +1775,13 @@ impl EntityRuntime {
         lifetime: &ContentLifetime,
         wire: &[u8],
     ) -> Result<SetEntityDataPacket> {
-        let entity_types = {
+        let (entity_types, entity_pub, serializer_pub) = {
             let state = self.borrow_state()?;
-            let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
-            Self::require_table(&state.entity_type_inbound, epoch, lifetime)?
+            let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+            let entity_pub = entity_types.publication_id();
+            let serializer_pub = serializers.publication_id();
+            (entity_types, entity_pub, serializer_pub)
         };
 
         let mut r = EntityWireReader::new(wire)?;
@@ -1766,7 +1809,18 @@ impl EntityRuntime {
 
             let (local_serializer_id, serializer_id, resolved) = {
                 let state = self.borrow_state()?;
-                let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+                let _ = Self::require_same_publication(
+                    &state.entity_type_inbound,
+                    epoch,
+                    lifetime,
+                    entity_pub,
+                )?;
+                let _ = Self::require_same_publication(
+                    &state.serializer_inbound,
+                    epoch,
+                    lifetime,
+                    serializer_pub,
+                )?;
                 let translated = state.serializer_inbound.translate_inbound(
                     epoch,
                     lifetime,
@@ -1806,11 +1860,21 @@ impl EntityRuntime {
                         return Err(Error::Limit("custom entity serializer"));
                     }
                     let _ = r.slice(consumed)?;
-                    // Re-verify active epoch/lifetime in case the external adapter
-                    // triggered a re-entrant disconnect or revocation.
+                    // Re-verify active epoch/lifetime and publication identity in case the
+                    // external adapter triggered a re-entrant disconnect, revocation, or swap.
                     let state = self.borrow_state()?;
-                    let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-                    let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+                    let _ = Self::require_same_publication(
+                        &state.entity_type_inbound,
+                        epoch,
+                        lifetime,
+                        entity_pub,
+                    )?;
+                    let _ = Self::require_same_publication(
+                        &state.serializer_inbound,
+                        epoch,
+                        lifetime,
+                        serializer_pub,
+                    )?;
                     EntityMetadataValue::Custom {
                         serializer_id: serializer_id.clone(),
                         data: semantic,
@@ -1840,10 +1904,13 @@ impl EntityRuntime {
         if packet.entries.len() > MAX_METADATA_ENTRIES {
             return Err(Error::Limit("entity metadata entries"));
         }
-        let entity_types = {
+        let (entity_types, entity_pub, serializer_pub) = {
             let state = self.borrow_state()?;
-            let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
-            Self::require_table(&state.entity_type_outbound, epoch, lifetime)?
+            let serializers = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+            let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
+            let entity_pub = entity_types.publication_id();
+            let serializer_pub = serializers.publication_id();
+            (entity_types, entity_pub, serializer_pub)
         };
 
         let mut w = EntityWireWriter::new();
@@ -1868,7 +1935,18 @@ impl EntityRuntime {
 
             let (server_serializer_id, serializer_id, resolved) = {
                 let state = self.borrow_state()?;
-                let _ = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
+                let _ = Self::require_same_publication(
+                    &state.entity_type_outbound,
+                    epoch,
+                    lifetime,
+                    entity_pub,
+                )?;
+                let _ = Self::require_same_publication(
+                    &state.serializer_outbound,
+                    epoch,
+                    lifetime,
+                    serializer_pub,
+                )?;
                 let translated = state.serializer_outbound.translate_outbound(
                     epoch,
                     lifetime,
@@ -1919,10 +1997,20 @@ impl EntityRuntime {
                         if wire_bytes.len() > MAX_CUSTOM_SERIALIZER_BYTES {
                             return Err(Error::Limit("custom entity serializer"));
                         }
-                        // Re-verify active epoch/lifetime after external callback.
+                        // Re-verify active epoch/lifetime and publication identity after external callback.
                         let state = self.borrow_state()?;
-                        let _ = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-                        let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+                        let _ = Self::require_same_publication(
+                            &state.entity_type_outbound,
+                            epoch,
+                            lifetime,
+                            entity_pub,
+                        )?;
+                        let _ = Self::require_same_publication(
+                            &state.serializer_outbound,
+                            epoch,
+                            lifetime,
+                            serializer_pub,
+                        )?;
                         w.raw(&wire_bytes)?;
                     }
                     _ => {
@@ -1992,11 +2080,21 @@ impl EntityRuntime {
             return Err(Error::Limit("advanced add entity payload"));
         }
 
-        // Re-verify active epoch/lifetime after external callback.
+        // Re-verify active epoch/lifetime and publication identity after external callback.
         {
             let state = self.borrow_state()?;
-            let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-            let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            let _ = Self::require_same_publication(
+                &state.entity_type_inbound,
+                epoch,
+                lifetime,
+                entity_types.publication_id(),
+            )?;
+            let _ = Self::require_same_publication(
+                &state.serializer_inbound,
+                epoch,
+                lifetime,
+                serializers.publication_id(),
+            )?;
         }
 
         Ok(AdvancedAddEntityPacket {
@@ -2056,11 +2154,21 @@ impl EntityRuntime {
         let wire_payload =
             adapter.encode_outbound(&packet.semantic_payload, &entity_types, &serializers)?;
 
-        // Re-verify active epoch/lifetime after external callback.
+        // Re-verify active epoch/lifetime and publication identity after external callback.
         {
             let state = self.borrow_state()?;
-            let _ = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-            let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+            let _ = Self::require_same_publication(
+                &state.entity_type_outbound,
+                epoch,
+                lifetime,
+                entity_types.publication_id(),
+            )?;
+            let _ = Self::require_same_publication(
+                &state.serializer_outbound,
+                epoch,
+                lifetime,
+                serializers.publication_id(),
+            )?;
         }
 
         let mut w = EntityWireWriter::new();
@@ -2193,6 +2301,18 @@ impl EntityRuntime {
 
         let (local_type_id, type_id, adapter) = {
             let state = self.borrow_state()?;
+            let _ = Self::require_same_publication(
+                &state.entity_type_inbound,
+                epoch,
+                lifetime,
+                entity_types.publication_id(),
+            )?;
+            let _ = Self::require_same_publication(
+                &state.serializer_inbound,
+                epoch,
+                lifetime,
+                serializers.publication_id(),
+            )?;
             let translated =
                 state
                     .entity_type_inbound
@@ -2219,11 +2339,21 @@ impl EntityRuntime {
             return Err(Error::Limit("entity custom payload"));
         }
 
-        // Re-verify active epoch/lifetime after external callback.
+        // Re-verify active epoch/lifetime and publication identity after external callback.
         {
             let state = self.borrow_state()?;
-            let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-            let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            let _ = Self::require_same_publication(
+                &state.entity_type_inbound,
+                epoch,
+                lifetime,
+                entity_types.publication_id(),
+            )?;
+            let _ = Self::require_same_publication(
+                &state.serializer_inbound,
+                epoch,
+                lifetime,
+                serializers.publication_id(),
+            )?;
         }
 
         Ok(EntityCustomPayload {
@@ -2289,11 +2419,21 @@ impl EntityRuntime {
         let wire_payload =
             adapter.encode_outbound(&payload.semantic_payload, &entity_types, &serializers)?;
 
-        // Re-verify active epoch/lifetime after external callback.
+        // Re-verify active epoch/lifetime and publication identity after external callback.
         {
             let state = self.borrow_state()?;
-            let _ = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-            let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+            let _ = Self::require_same_publication(
+                &state.entity_type_outbound,
+                epoch,
+                lifetime,
+                entity_types.publication_id(),
+            )?;
+            let _ = Self::require_same_publication(
+                &state.serializer_outbound,
+                epoch,
+                lifetime,
+                serializers.publication_id(),
+            )?;
         }
 
         let mut w = EntityWireWriter::new();

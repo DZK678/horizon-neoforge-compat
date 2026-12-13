@@ -3525,7 +3525,7 @@ fn block_state_table_live_reads_are_gated_on_publication_finality_and_poisoned_m
     }));
     assert!(matches!(host.into_consumers(), Err(Error::State(_))));
 
-    // Case 3: Poisoning the shared block mutex during finalize_commit fails commit_atomically cleanly.
+    // Case 3: Poisoning the shared block mutex after block finalize_commit fails commit_atomically cleanly.
     let (mut host3, batch3, _, _, _) = make_block_setup("aaa:observer_in", true);
     assert!(matches!(
         host3.commit_atomically(1, batch3),
@@ -3533,6 +3533,83 @@ fn block_state_table_live_reads_are_gated_on_publication_finality_and_poisoned_m
     ));
     assert_eq!(host3.state(), ContentTransactionState::Poisoned);
     assert!(host3.active_snapshot().is_none());
+
+    // Case 4: Poisoning the shared block mutex BEFORE block finalize_commit runs (same ContentDomain::Block,
+    // path ID sorting before "block:in") ensures a skipped finalize_commit hook still fails closed.
+    let lifetime4 = ContentLifetime::baseline(1, "block-finality-pre").unwrap();
+    let obs_block_in = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Inbound,
+        "aaa:block_obs",
+    )
+    .unwrap();
+    let block_in4 =
+        PacketPath::new(ContentDomain::Block, PacketDirection::Inbound, "block:in").unwrap();
+    let block_out4 =
+        PacketPath::new(ContentDomain::Block, PacketDirection::Outbound, "block:out").unwrap();
+    let def4 = BlockDefinition::simple("minecraft:stone", 1, 0, false).unwrap();
+    let fp4 = def4.semantic_fingerprint();
+    let catalog4 = BlockCatalog::new(vec![def4]).unwrap();
+    let block_spec4 = SupportedRegistrySpec::new(
+        ContentDomain::Block,
+        true,
+        vec![obs_block_in.clone(), block_in4.clone(), block_out4.clone()],
+        vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp4, "stone").unwrap()],
+        AliasPolicy::RejectAll,
+    )
+    .unwrap();
+    let inv4 = SupportedContentInventory::new(
+        lifetime4.clone(),
+        ContentTransactionLimits::default(),
+        vec![block_spec4],
+    )
+    .unwrap();
+    let shared_block_in4 = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            block_in4,
+            catalog4.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let shared_block_out4 = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            block_out4,
+            catalog4,
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let consumers4: Vec<Box<dyn ContentPacketPathConsumer>> = vec![
+        Box::new(FinalizeBlockReadObserver {
+            inner: PacketPathEndpoint::new(obs_block_in),
+            block_reader: shared_block_in4.clone(),
+            lifetime: lifetime4.clone(),
+            saw_read_rejected: Arc::new(AtomicBool::new(false)),
+            poison_block_lock: true,
+        }),
+        Box::new(shared_block_in4),
+        Box::new(shared_block_out4),
+    ];
+    let mut host4 = ContentTransactionHost::new(inv4, consumers4).unwrap();
+    let mut snaps4 = BTreeMap::new();
+    let mut b_ids4 = BTreeMap::new();
+    b_ids4.insert(0, id("minecraft:stone"));
+    snaps4.insert(
+        id("minecraft:block"),
+        Snapshot {
+            registry: id("minecraft:block"),
+            ids: b_ids4,
+            aliases: BTreeMap::new(),
+        },
+    );
+    let batch4 = host4.validate_content(1, &snaps4).unwrap();
+    assert!(matches!(
+        host4.commit_atomically(1, batch4),
+        Err(Error::State(_))
+    ));
+    assert_eq!(host4.state(), ContentTransactionState::Poisoned);
+    assert!(host4.active_snapshot().is_none());
 }
 
 #[test]
@@ -3773,4 +3850,723 @@ fn local_recipe_index_works_after_inbound_decode_and_supersedes_prior_decoded_pa
         rt_tx.build_recipe_index(&decoded_in),
         Err(Error::State(_))
     ));
+}
+
+#[test]
+fn shared_endpoint_finalization_rejects_other_host_publication_and_preserves_it_on_revoke() {
+    use horizon_neoforge_compat::content_transaction::{
+        ContentTransactionLimits, ContentTransactionState, PreparedContentBatch,
+        PublishedRegistryTable,
+    };
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type PendingHostB = Rc<RefCell<Option<(ContentTransactionHost, PreparedContentBatch)>>>;
+    type CommittedHostB = Rc<RefCell<Option<ContentTransactionHost>>>;
+
+    struct HostBCommitObserver {
+        inner: PacketPathEndpoint,
+        host_b: PendingHostB,
+        committed_host_b: CommittedHostB,
+    }
+    impl ContentPacketPathConsumer for HostBCommitObserver {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+            if let Some((mut host_b, batch_b)) = self.host_b.borrow_mut().take() {
+                host_b.commit_atomically(1, batch_b).unwrap();
+                *self.committed_host_b.borrow_mut() = Some(host_b);
+            }
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+    }
+
+    let lifetime = ContentLifetime::baseline(1, "shared-ep-pub").unwrap();
+    let item_in =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Inbound, "item:in").unwrap();
+    let item_out =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Outbound, "item:out").unwrap();
+    let obs_in = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Inbound,
+        "zzz:obs_in",
+    )
+    .unwrap();
+    let obs_out = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Outbound,
+        "zzz:obs_out",
+    )
+    .unwrap();
+
+    let shared_item_in = ItemEndpointHandle::new(item_in.clone());
+    let shared_item_out = ItemEndpointHandle::new(item_out.clone());
+
+    let item_spec = SupportedRegistrySpec::new(
+        ContentDomain::Item,
+        true,
+        vec![item_in.clone(), item_out.clone()],
+        vec![ContentEntrySpec::both_ways("minecraft:stone", 1, 0x1, "item").unwrap()],
+        AliasPolicy::RejectAll,
+    )
+    .unwrap();
+    let obs_spec = SupportedRegistrySpec::new(
+        ContentDomain::RecipeType,
+        true,
+        vec![obs_in.clone(), obs_out.clone()],
+        vec![ContentEntrySpec::both_ways("minecraft:crafting", 1, 0x2, "rt").unwrap()],
+        AliasPolicy::RejectAll,
+    )
+    .unwrap();
+
+    // Host B shares the item endpoints and commits at the exact same epoch 1 + lifetime with a different server ID (42 vs 7).
+    let inv_b = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![item_spec.clone()],
+    )
+    .unwrap();
+    let host_b = ContentTransactionHost::new(
+        inv_b,
+        vec![
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+        ],
+    )
+    .unwrap();
+    let mut snaps_b = BTreeMap::new();
+    let mut ids_b = BTreeMap::new();
+    ids_b.insert(42, id("minecraft:stone"));
+    snaps_b.insert(
+        id("minecraft:item"),
+        Snapshot {
+            registry: id("minecraft:item"),
+            ids: ids_b,
+            aliases: BTreeMap::new(),
+        },
+    );
+    let batch_b = host_b.validate_content(1, &snaps_b).unwrap();
+
+    // Host A registers the same shared item endpoints plus an observer that runs after Item finalize_commit.
+    let inv_a = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![item_spec, obs_spec],
+    )
+    .unwrap();
+    let host_b_slot = Rc::new(RefCell::new(Some((host_b, batch_b))));
+    let committed_host_b = Rc::new(RefCell::new(None));
+    let mut host_a = ContentTransactionHost::new(
+        inv_a,
+        vec![
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+            Box::new(HostBCommitObserver {
+                inner: PacketPathEndpoint::new(obs_in),
+                host_b: Rc::clone(&host_b_slot),
+                committed_host_b: Rc::clone(&committed_host_b),
+            }),
+            Box::new(PacketPathEndpoint::new(obs_out)),
+        ],
+    )
+    .unwrap();
+    let mut snaps_a = BTreeMap::new();
+    let mut ids_a = BTreeMap::new();
+    ids_a.insert(7, id("minecraft:stone"));
+    snaps_a.insert(
+        id("minecraft:item"),
+        Snapshot {
+            registry: id("minecraft:item"),
+            ids: ids_a,
+            aliases: BTreeMap::new(),
+        },
+    );
+    let mut rt_ids = BTreeMap::new();
+    rt_ids.insert(0, id("minecraft:crafting"));
+    snaps_a.insert(
+        id(REGISTRY_RECIPE_TYPE),
+        Snapshot {
+            registry: id(REGISTRY_RECIPE_TYPE),
+            ids: rt_ids,
+            aliases: BTreeMap::new(),
+        },
+    );
+    let batch_a = host_a.validate_content(1, &snaps_a).unwrap();
+
+    // Host A's verify_finalized must reject Host B's replacement publication, poison Host A,
+    // and Host A's publication-scoped revoke must NOT clear Host B's active table on the shared endpoint.
+    assert!(matches!(
+        host_a.commit_atomically(1, batch_a),
+        Err(Error::State(_))
+    ));
+    assert_eq!(host_a.state(), ContentTransactionState::Poisoned);
+    assert!(host_a.active_snapshot().is_none());
+    let translated = shared_item_in
+        .translate_inbound(1, &lifetime, 42)
+        .expect("Host B's active publication must remain intact on shared endpoint");
+    assert_eq!(translated.id, id("minecraft:stone"));
+    drop(committed_host_b);
+}
+
+#[test]
+fn rollback_panic_after_clearing_state_still_blocks_into_consumers_handoff() {
+    use horizon_neoforge_compat::content_transaction::{
+        ContentTransactionLimits, ContentTransactionState, PublishedRegistryTable,
+    };
+
+    struct ClearThenPanicRollbackConsumer {
+        inner: PacketPathEndpoint,
+    }
+    impl ContentPacketPathConsumer for ClearThenPanicRollbackConsumer {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+            panic!("simulated rollback panic after clearing state");
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+    }
+
+    struct FailingActivateConsumer {
+        inner: PacketPathEndpoint,
+    }
+    impl ContentPacketPathConsumer for FailingActivateConsumer {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, _epoch: u64) -> Result<()> {
+            Err(Error::State("forced activate failure"))
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+    }
+
+    let lifetime = ContentLifetime::baseline(1, "rollback-panic-handoff").unwrap();
+    let p_in = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Inbound,
+        "aaa:in",
+    )
+    .unwrap();
+    let p_out = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Outbound,
+        "zzz:out",
+    )
+    .unwrap();
+    let spec = SupportedRegistrySpec::new(
+        ContentDomain::RecipeType,
+        true,
+        vec![p_in.clone(), p_out.clone()],
+        vec![ContentEntrySpec::both_ways("minecraft:crafting", 1, 0x1, "rt").unwrap()],
+        AliasPolicy::RejectAll,
+    )
+    .unwrap();
+    let inv =
+        SupportedContentInventory::new(lifetime, ContentTransactionLimits::default(), vec![spec])
+            .unwrap();
+    let mut host = ContentTransactionHost::new(
+        inv,
+        vec![
+            Box::new(ClearThenPanicRollbackConsumer {
+                inner: PacketPathEndpoint::new(p_in),
+            }),
+            Box::new(FailingActivateConsumer {
+                inner: PacketPathEndpoint::new(p_out),
+            }),
+        ],
+    )
+    .unwrap();
+    let mut snaps = BTreeMap::new();
+    let mut ids = BTreeMap::new();
+    ids.insert(0, id("minecraft:crafting"));
+    snaps.insert(
+        id(REGISTRY_RECIPE_TYPE),
+        Snapshot {
+            registry: id(REGISTRY_RECIPE_TYPE),
+            ids,
+            aliases: BTreeMap::new(),
+        },
+    );
+    let batch = host.validate_content(1, &snaps).unwrap();
+    assert!(matches!(
+        host.commit_atomically(1, batch),
+        Err(Error::State(_))
+    ));
+    assert_eq!(host.state(), ContentTransactionState::Poisoned);
+    // Even though ClearThenPanicRollbackConsumer cleared its table before panicking,
+    // into_consumers must still fail closed.
+    assert!(matches!(host.into_consumers(), Err(Error::State(_))));
+}
+
+#[test]
+fn decoded_recipe_mutation_and_deferred_stale_local_index_are_rejected() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    // 1. Mutating a decoded UpdateRecipesPacket::recipes must be rejected by build_recipe_index.
+    let pkt_in = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:server_recipe"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let wire_in = rt_tx.encode_outbound_update_recipes(&pkt_in).unwrap();
+    let mut decoded_in = rt_tx.decode_inbound_update_recipes(&wire_in).unwrap();
+    decoded_in.recipes[0].id = id("minecraft:tampered_recipe");
+    assert!(matches!(
+        rt_tx.build_recipe_index(&decoded_in),
+        Err(Error::State(_))
+    ));
+
+    // 2. Encoding local set A, then encoding & indexing B, then attempting deferred build_local_recipe_index(&A)
+    // must be rejected while B's index stays active.
+    let pkt_a = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:local_a"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let pkt_b = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:local_b"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let _wire_a = rt_tx.encode_outbound_update_recipes(&pkt_a).unwrap();
+    let (_wire_b, idx_b) = rt_tx
+        .encode_outbound_update_recipes_and_index(&pkt_b)
+        .unwrap();
+    assert!(matches!(
+        rt_tx.build_local_recipe_index(&pkt_a),
+        Err(Error::State(_))
+    ));
+    let seen_b = RecipeBookSeenRecipePacket {
+        recipe_id: id("minecraft:local_b"),
+    };
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(&seen_b, &idx_b)
+        .is_ok());
+}
+
+#[test]
+fn merchant_item_cost_lookups_stay_pinned_across_same_label_publication_swap() {
+    use horizon_neoforge_compat::content_transaction::ContentTransactionLimits;
+    use horizon_neoforge_compat::items::{
+        ComponentWireReader, ComponentWireWriter, CustomComponentCodec, CustomComponentContext,
+        CustomComponentValue, DataComponentEntry, DataComponentValue,
+    };
+    use std::sync::{Arc, Mutex};
+
+    type SwapAction = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    struct SwapOnResultComponentCodec {
+        swap_action: SwapAction,
+    }
+    impl CustomComponentCodec for SwapOnResultComponentCodec {
+        fn component_id(&self) -> &Id {
+            static ID: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
+            ID.get_or_init(|| id("mymod:swap_trigger"))
+        }
+        fn decode_inbound(
+            &self,
+            r: &mut ComponentWireReader<'_>,
+            _ctx: &mut CustomComponentContext<'_, '_>,
+        ) -> Result<CustomComponentValue> {
+            let b = r.read_u8()?;
+            if let Some(f) = self.swap_action.lock().unwrap().take() {
+                f();
+            }
+            Ok(CustomComponentValue {
+                component_id: self.component_id().clone(),
+                local_payload: vec![b],
+                nested_stacks: Vec::new(),
+                nbt_payloads: Vec::new(),
+                holder_sets: Vec::new(),
+            })
+        }
+        fn encode_outbound(
+            &self,
+            value: &CustomComponentValue,
+            w: &mut ComponentWireWriter,
+            _ctx: &mut CustomComponentContext<'_, '_>,
+        ) -> Result<()> {
+            w.write_u8(*value.local_payload.first().unwrap_or(&0))?;
+            if let Some(f) = self.swap_action.lock().unwrap().take() {
+                f();
+            }
+            Ok(())
+        }
+    }
+
+    let lifetime = ContentLifetime::baseline(1, "merchant-pin-swap").unwrap();
+    let mut specs = Vec::new();
+    let mut consumers: Vec<Box<dyn ContentPacketPathConsumer>> = Vec::new();
+    let mut item_handles = Vec::new();
+    let mut rt_handles = Vec::new();
+
+    for (domain, in_id, out_id, entries, is_item) in [
+        (
+            ContentDomain::Item,
+            "item:in",
+            "item:out",
+            vec![
+                ContentEntrySpec::both_ways("minecraft:emerald", 1, 0x1, "item").unwrap(),
+                ContentEntrySpec::both_ways("minecraft:diamond", 2, 0x2, "item").unwrap(),
+                ContentEntrySpec::both_ways("minecraft:stick", 3, 0x3, "item").unwrap(),
+            ],
+            true,
+        ),
+        (
+            ContentDomain::DataComponentType,
+            "comp:in",
+            "comp:out",
+            vec![ContentEntrySpec::both_ways("mymod:swap_trigger", 10, 0x10, "comp").unwrap()],
+            true,
+        ),
+        (
+            ContentDomain::RecipeType,
+            "rt:in",
+            "rt:out",
+            vec![ContentEntrySpec::both_ways("minecraft:crafting", 1, 0x20, "rt").unwrap()],
+            false,
+        ),
+        (
+            ContentDomain::RecipeSerializer,
+            "rs:in",
+            "rs:out",
+            vec![
+                ContentEntrySpec::both_ways("minecraft:crafting_special_armordye", 1, 0x21, "rs")
+                    .unwrap(),
+            ],
+            false,
+        ),
+        (
+            ContentDomain::MenuType,
+            "menu:in",
+            "menu:out",
+            vec![ContentEntrySpec::both_ways("minecraft:merchant", 1, 0x22, "menu").unwrap()],
+            false,
+        ),
+        (
+            ContentDomain::Custom(id(REGISTRY_STAT_TYPE)),
+            "stat:in",
+            "stat:out",
+            vec![ContentEntrySpec::both_ways("minecraft:custom", 1, 0x23, "stat").unwrap()],
+            false,
+        ),
+        (
+            ContentDomain::Custom(id(REGISTRY_PARTICLE_TYPE)),
+            "part:in",
+            "part:out",
+            vec![ContentEntrySpec::both_ways("minecraft:flame", 1, 0x24, "part").unwrap()],
+            false,
+        ),
+    ] {
+        let p_in = PacketPath::new(domain.clone(), PacketDirection::Inbound, in_id).unwrap();
+        let p_out = PacketPath::new(domain.clone(), PacketDirection::Outbound, out_id).unwrap();
+        if is_item {
+            let h_in = ItemEndpointHandle::new(p_in.clone());
+            let h_out = ItemEndpointHandle::new(p_out.clone());
+            item_handles.push(h_in.clone());
+            item_handles.push(h_out.clone());
+            consumers.push(Box::new(h_in));
+            consumers.push(Box::new(h_out));
+        } else {
+            let h_in = RecipesTagsEndpointHandle::new(p_in.clone());
+            let h_out = RecipesTagsEndpointHandle::new(p_out.clone());
+            rt_handles.push(h_in.reader());
+            rt_handles.push(h_out.reader());
+            consumers.push(Box::new(h_in));
+            consumers.push(Box::new(h_out));
+        }
+        specs.push(
+            SupportedRegistrySpec::new(
+                domain,
+                true,
+                vec![p_in, p_out],
+                entries,
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        );
+    }
+
+    let make_snaps = |shift: i32| {
+        let mut snaps = BTreeMap::new();
+        let mut items = BTreeMap::new();
+        items.insert(1 + shift, id("minecraft:emerald"));
+        items.insert(2 + shift, id("minecraft:diamond"));
+        items.insert(3 + shift, id("minecraft:stick"));
+        snaps.insert(
+            id("minecraft:item"),
+            Snapshot {
+                registry: id("minecraft:item"),
+                ids: items,
+                aliases: BTreeMap::new(),
+            },
+        );
+        let mut comps = BTreeMap::new();
+        comps.insert(10 + shift, id("mymod:swap_trigger"));
+        snaps.insert(
+            id("minecraft:data_component_type"),
+            Snapshot {
+                registry: id("minecraft:data_component_type"),
+                ids: comps,
+                aliases: BTreeMap::new(),
+            },
+        );
+        for (reg, name) in [
+            (REGISTRY_RECIPE_TYPE, "minecraft:crafting"),
+            (
+                REGISTRY_RECIPE_SERIALIZER,
+                "minecraft:crafting_special_armordye",
+            ),
+            ("minecraft:menu", "minecraft:merchant"),
+            (REGISTRY_STAT_TYPE, "minecraft:custom"),
+            (REGISTRY_PARTICLE_TYPE, "minecraft:flame"),
+        ] {
+            let mut m = BTreeMap::new();
+            m.insert(0, id(name));
+            snaps.insert(
+                id(reg),
+                Snapshot {
+                    registry: id(reg),
+                    ids: m,
+                    aliases: BTreeMap::new(),
+                },
+            );
+        }
+        snaps
+    };
+
+    let inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        specs.clone(),
+    )
+    .unwrap();
+    let mut host_a = ContentTransactionHost::new(inv, consumers).unwrap();
+    let batch_a = host_a.validate_content(1, &make_snaps(0)).unwrap();
+    host_a.commit_atomically(1, batch_a).unwrap();
+
+    thread_local! {
+        static MERCHANT_SWAP_HOST: std::cell::RefCell<Option<ContentTransactionHost>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    MERCHANT_SWAP_HOST.with(|cell| *cell.borrow_mut() = Some(host_a));
+    let swap_action: SwapAction = Arc::new(Mutex::new(None));
+    let mut codecs = CustomComponentRegistry::new();
+    codecs
+        .register(Box::new(SwapOnResultComponentCodec {
+            swap_action: Arc::clone(&swap_action),
+        }))
+        .unwrap();
+
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        ItemCodecLimits::default(),
+        item_handles,
+        codecs,
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let offer = MerchantOffer {
+        base_cost_a: ItemCost {
+            item: lref("minecraft:emerald", 1),
+            count: 2,
+            components: Vec::new(),
+        },
+        result: NonEmptyItemStack {
+            count: 1,
+            item: lref("minecraft:diamond", 2),
+            patch: DataComponentPatch {
+                added: vec![DataComponentEntry {
+                    component_type: lref("mymod:swap_trigger", 10),
+                    value: DataComponentValue::Custom(CustomComponentValue {
+                        component_id: id("mymod:swap_trigger"),
+                        local_payload: vec![7],
+                        nested_stacks: Vec::new(),
+                        nbt_payloads: Vec::new(),
+                        holder_sets: Vec::new(),
+                    }),
+                }],
+                removed: Vec::new(),
+            },
+        },
+        cost_b: Some(ItemCost {
+            item: lref("minecraft:stick", 3),
+            count: 1,
+            components: Vec::new(),
+        }),
+        out_of_stock: false,
+        uses: 0,
+        max_uses: 10,
+        xp: 1,
+        special_price_diff: 0,
+        price_multiplier_bits: 0.05_f32.to_bits(),
+        demand: 0,
+    };
+    let pkt = MerchantOffersPacket {
+        container_id: 1,
+        offers: vec![offer],
+        villager_level: 1,
+        villager_xp: 0,
+        show_progress: true,
+        can_restock: true,
+    };
+
+    // Baseline encode without swap succeeds
+    let wire_a = rt_tx.encode_outbound_merchant_offers(&pkt).unwrap();
+
+    // Arm swap during result stack encode so cost_b (with no predicate components) sees publication B
+    let lifetime_c = lifetime.clone();
+    let specs_c = specs.clone();
+    let snaps_b = make_snaps(100);
+    *swap_action.lock().unwrap() = Some(Box::new(move || {
+        MERCHANT_SWAP_HOST.with(|cell| {
+            let host_old = cell.borrow_mut().take().unwrap();
+            let reused = host_old.into_consumers().unwrap();
+            let inv_b = SupportedContentInventory::new(
+                lifetime_c,
+                ContentTransactionLimits::default(),
+                specs_c,
+            )
+            .unwrap();
+            let mut host_b = ContentTransactionHost::new(inv_b, reused).unwrap();
+            let batch_b = host_b.validate_content(1, &snaps_b).unwrap();
+            host_b.commit_atomically(1, batch_b).unwrap();
+            *cell.borrow_mut() = Some(host_b);
+        });
+    }));
+    assert!(
+        matches!(
+            rt_tx.encode_outbound_merchant_offers(&pkt),
+            Err(Error::State(_))
+        ),
+        "outbound second ItemCost must reject a same-label publication swap triggered during result encoding"
+    );
+
+    // Bind a fresh translator to publication B, encode under B, then arm a swap to C during inbound result decode
+    let rt_tx_b = RecipesTagsTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        rt_handles,
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+    let wire_b = rt_tx_b.encode_outbound_merchant_offers(&pkt).unwrap();
+    assert_ne!(wire_a, wire_b);
+    let lifetime_c2 = lifetime.clone();
+    let specs_c2 = specs;
+    let snaps_c = make_snaps(200);
+    *swap_action.lock().unwrap() = Some(Box::new(move || {
+        MERCHANT_SWAP_HOST.with(|cell| {
+            let host_old = cell.borrow_mut().take().unwrap();
+            let reused = host_old.into_consumers().unwrap();
+            let inv_c = SupportedContentInventory::new(
+                lifetime_c2,
+                ContentTransactionLimits::default(),
+                specs_c2,
+            )
+            .unwrap();
+            let mut host_c = ContentTransactionHost::new(inv_c, reused).unwrap();
+            let batch_c = host_c.validate_content(1, &snaps_c).unwrap();
+            host_c.commit_atomically(1, batch_c).unwrap();
+            *cell.borrow_mut() = Some(host_c);
+        });
+    }));
+    assert!(
+        matches!(
+            rt_tx_b.decode_inbound_merchant_offers(&wire_b),
+            Err(Error::State(_))
+        ),
+        "inbound second ItemCost must reject a same-label publication swap triggered during result decoding"
+    );
+    MERCHANT_SWAP_HOST.with(|cell| {
+        let _ = cell.borrow_mut().take();
+    });
 }

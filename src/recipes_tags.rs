@@ -1393,6 +1393,12 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
         }
     }
 
+    fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.revoke_publication(epoch, publication_id);
+        }
+    }
+
     fn active_epoch(&self) -> Option<u64> {
         RecipesTagsEndpointHandle::active_epoch(self)
     }
@@ -1409,12 +1415,12 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
         guard.verify_clean_state()
     }
 
-    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
-        guard.verify_finalized(epoch)
+        guard.verify_finalized(epoch, publication_id)
     }
 }
 
@@ -1751,11 +1757,12 @@ pub struct RecipeHolder {
     pub body: RecipeBody,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DecodedRecipeOrigin {
     translator_id: u64,
     publication_id: u64,
     update_seq: u64,
+    decoded_membership: BTreeMap<Id, Id>,
 }
 
 /// MC 1.21.1 `ClientboundUpdateRecipesPacket` (`minecraft:update_recipes`).
@@ -2424,6 +2431,7 @@ static NEXT_RECIPE_UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
 struct RecipeIndexState {
     active_generation: Option<u64>,
     latest_update_seq: Option<u64>,
+    latest_outbound_membership: Option<(u64, BTreeMap<Id, Id>)>,
 }
 
 pub struct RecipesTagsTranslator<'a> {
@@ -2904,7 +2912,7 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// [`Self::build_local_recipe_index`].
     pub fn build_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
         let publication_id = self.verify_active_publication()?;
-        let origin = pkt.decoded_origin.ok_or(Error::State(
+        let origin = pkt.decoded_origin.as_ref().ok_or(Error::State(
             "locally authored UpdateRecipesPacket must be indexed via build_local_recipe_index",
         ))?;
         if origin.translator_id != self.translator_id || origin.publication_id != publication_id {
@@ -2913,6 +2921,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             ));
         }
         let mut recipes = BTreeMap::new();
+        let mut membership = BTreeMap::new();
         for holder in &pkt.recipes {
             if recipes
                 .insert(holder.id.clone(), holder.serializer.clone())
@@ -2920,6 +2929,12 @@ impl<'a> RecipesTagsTranslator<'a> {
             {
                 return Err(Error::Duplicate(format!("recipe {}", holder.id)));
             }
+            membership.insert(holder.id.clone(), holder.serializer.id.clone());
+        }
+        if membership != origin.decoded_membership {
+            return Err(Error::State(
+                "decoded UpdateRecipesPacket was modified after decode; use build_local_recipe_index for locally edited recipe sets",
+            ));
         }
         let mut state = self
             .recipe_index_state
@@ -2948,8 +2963,10 @@ impl<'a> RecipesTagsTranslator<'a> {
     ///
     /// Validates every recipe serializer against the current publication,
     /// rejects packets decoded from inbound wire traffic (which must use
-    /// [`Self::build_recipe_index`]), and advances the translator's recipe
-    /// update sequence so earlier decoded packets or indexes cannot be reused.
+    /// [`Self::build_recipe_index`]), rejects stale local sets that do not
+    /// match the latest outbound-encoded recipe set on this publication, and
+    /// advances the translator's recipe update sequence so earlier decoded
+    /// packets or indexes cannot be reused.
     pub fn build_local_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
         let publication_id = self.verify_active_publication()?;
         if pkt.decoded_origin.is_some() {
@@ -2958,6 +2975,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             ));
         }
         let mut recipes = BTreeMap::new();
+        let mut membership = BTreeMap::new();
         for holder in &pkt.recipes {
             let _ = self.translate_outbound(
                 REGISTRY_RECIPE_SERIALIZER,
@@ -2970,11 +2988,19 @@ impl<'a> RecipesTagsTranslator<'a> {
             {
                 return Err(Error::Duplicate(format!("recipe {}", holder.id)));
             }
+            membership.insert(holder.id.clone(), holder.serializer.id.clone());
         }
         let mut state = self
             .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+        if let Some((recorded_pub, ref latest_outbound)) = state.latest_outbound_membership {
+            if recorded_pub == publication_id && latest_outbound != &membership {
+                return Err(Error::State(
+                    "local UpdateRecipesPacket does not match the latest outbound-encoded recipe set for this publication",
+                ));
+            }
+        }
         let update_seq = NEXT_RECIPE_UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
         state.latest_update_seq = Some(update_seq);
@@ -2987,6 +3013,23 @@ impl<'a> RecipesTagsTranslator<'a> {
             generation,
             recipes,
         })
+    }
+
+    /// Atomically encode a locally authored [`UpdateRecipesPacket`] into
+    /// outbound wire bytes and activate its [`RecipeIndex`] under the same
+    /// active publication.
+    pub fn encode_outbound_update_recipes_and_index(
+        &self,
+        pkt: &UpdateRecipesPacket,
+    ) -> Result<(Vec<u8>, RecipeIndex)> {
+        if pkt.decoded_origin.is_some() {
+            return Err(Error::State(
+                "decoded UpdateRecipesPacket must be indexed via build_recipe_index on its originating publication",
+            ));
+        }
+        let wire = self.encode_outbound_update_recipes(pkt)?;
+        let index = self.build_local_recipe_index(pkt)?;
+        Ok((wire, index))
     }
 
     fn verify_recipe_index(&self, index: &RecipeIndex) -> Result<()> {
@@ -3517,12 +3560,17 @@ impl<'a> RecipesTagsTranslator<'a> {
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
             state.active_generation = None;
             state.latest_update_seq = Some(update_seq);
+            let decoded_membership: BTreeMap<Id, Id> = recipes
+                .iter()
+                .map(|h| (h.id.clone(), h.serializer.id.clone()))
+                .collect();
             Ok(UpdateRecipesPacket {
                 recipes,
                 decoded_origin: Some(DecodedRecipeOrigin {
                     translator_id: self.translator_id,
                     publication_id: pub_id,
                     update_seq,
+                    decoded_membership,
                 }),
             })
         })
@@ -3540,11 +3588,13 @@ impl<'a> RecipesTagsTranslator<'a> {
 
             w.write_count(pkt.recipes.len(), self.limits.max_recipes)?;
             let mut seen_ids = BTreeSet::new();
+            let mut outbound_membership = BTreeMap::new();
 
             for holder in &pkt.recipes {
                 if !seen_ids.insert(holder.id.clone()) {
                     return Err(Error::Duplicate(format!("recipe {}", holder.id)));
                 }
+                outbound_membership.insert(holder.id.clone(), holder.serializer.id.clone());
                 w.write_id(&holder.id)?;
                 let serializer_server_id = self.translate_outbound(
                     REGISTRY_RECIPE_SERIALIZER,
@@ -3814,7 +3864,13 @@ impl<'a> RecipesTagsTranslator<'a> {
                     }
                 }
             }
-            Ok(w.finish())
+            let wire = w.finish();
+            let mut state = self
+                .recipe_index_state
+                .lock()
+                .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+            state.latest_outbound_membership = Some((pub_id, outbound_membership));
+            Ok(wire)
         })
     }
 
@@ -4272,9 +4328,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         item_tx: &ItemSemanticTranslator<'a>,
     ) -> Result<ItemCost> {
         let item_server_id = r.read_varint()?;
-        let item = self
-            .item_translator
-            .translate_inbound(REGISTRY_ITEM, item_server_id)?;
+        let item = item_tx.translate_inbound(REGISTRY_ITEM, item_server_id)?;
         if item.id.as_str() == "minecraft:air" {
             return Err(Error::Invalid("merchant ItemCost cannot be minecraft:air"));
         }
@@ -4290,9 +4344,8 @@ impl<'a> RecipesTagsTranslator<'a> {
         let mut seen = BTreeSet::new();
         for _ in 0..comp_count {
             let comp_server_id = r.read_varint()?;
-            let component_type = self
-                .item_translator
-                .translate_inbound(REGISTRY_DATA_COMPONENT_TYPE, comp_server_id)?;
+            let component_type =
+                item_tx.translate_inbound(REGISTRY_DATA_COMPONENT_TYPE, comp_server_id)?;
             if !seen.insert(component_type.id.clone()) {
                 return Err(Error::Duplicate(format!(
                     "merchant predicate component {}",
@@ -4336,9 +4389,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         if cost.count > item_tx.limits().max_stack_count {
             return Err(Error::Limit("merchant ItemCost count"));
         }
-        let item_server_id = self
-            .item_translator
-            .translate_outbound(REGISTRY_ITEM, &cost.item)?;
+        let item_server_id = item_tx.translate_outbound(REGISTRY_ITEM, &cost.item)?;
         w.write_varint(item_server_id)?;
         w.write_varint(cost.count)?;
         w.write_count(
@@ -4359,9 +4410,8 @@ impl<'a> RecipesTagsTranslator<'a> {
                     "merchant predicate component value does not match component_type",
                 ));
             }
-            let comp_server_id = self
-                .item_translator
-                .translate_outbound(REGISTRY_DATA_COMPONENT_TYPE, &entry.component_type)?;
+            let comp_server_id =
+                item_tx.translate_outbound(REGISTRY_DATA_COMPONENT_TYPE, &entry.component_type)?;
             w.write_varint(comp_server_id)?;
             item_tx.encode_component_value(
                 &entry.component_type.id,
