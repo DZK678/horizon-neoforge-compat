@@ -35,15 +35,23 @@ payload paths on top of [`src/content_transaction.rs`](../src/content_transactio
   - `SetEntityDataPacket` (`ClientboundSetEntityDataPacket`): bounded entries
     terminated by `0xFF`, rejecting duplicate indices, reserved `0xFF` index,
     missing terminator, trailing bytes, unknown serializer IDs, and value-kind
-    mismatches. Supports 16 built-in MC 1.21.1 serializer kinds (`Byte`,
-    `VarInt`, `VarLong`, `Float`, `String`, `Boolean`, `Rotations`, `BlockPos`,
-    `OptionalBlockPos`, `Direction`, `OptionalUuid`, `Pose` 0..=17,
-    `OptionalUnsignedInt`, `Vector3`, `Quaternion`, and nested `EntityTypeRef`)
-    plus custom modded serializers via `CustomEntitySerializerAdapter`.
+    mismatches. `BuiltinSerializerKind` implements 15 vanilla MC 1.21.1
+    primitive/structural serializers (`Byte`, `VarInt`, `VarLong`, `Float`,
+    `String`, `Boolean`, `Rotations`, `BlockPos`, `OptionalBlockPos`,
+    `Direction`, `OptionalUuid`, `Pose` 0..=17, `OptionalUnsignedInt`,
+    `Vector3`, `Quaternion`) plus `horizon:entity_type_ref` (`EntityTypeRef`).
+    `MAX_METADATA_STRING_BYTES` (`32_767`) is a conservative raw UTF-8 byte
+    local safety cap (stricter than MC 1.21.1's 32,767 UTF-16 code-unit limit).
+    Custom modded serializers plug in via `CustomEntitySerializerAdapter`, which
+    reads directly from the remaining `RegistryFriendlyByteBuf` slice (returning
+    `bytes_consumed`) and writes raw encoded bytes with **no** outer length
+    prefix, matching MC 1.21.1 / NeoForge 21.1.248 `SynchedEntityData.DataValue`.
   - `AdvancedAddEntityPacket` (NeoForge `neoforge:advanced_add_entity` /
     `IEntityWithComplexSpawn`) and `EntityCustomPayload`: translated both ways
     through registered `EntityPayloadAdapter` instances with access to both
-    published entity-type and serializer tables.
+    published entity-type and serializer tables. `neoforge:advanced_add_entity`
+    requires symmetric `supports_complex_spawn = true` registration and is
+    strictly rejected on the generic `translate_entity_payload_*` path.
   - `InteractEntityPacket` (`ServerboundInteractPacket`): `Interact`, `Attack`,
     and `InteractAt` verified against the active published entity-type table
     for the exact `(epoch, lifetime)`.
@@ -53,7 +61,13 @@ payload paths on top of [`src/content_transaction.rs`](../src/content_transactio
 - Core entity adapter module (`src/entities.rs`), integration tests
   (`tests/entities.rs`), `pub mod entities;` in `src/lib.rs`, and this document.
 - Does **not** implement items/components, blocks/chunks/palettes, recipes/tags,
-  or resource/datapack semantics (`GOAL.md` steps 20, 21, 23, 24).
+  or resource/datapack semantics (`GOAL.md` steps 20, 21, 23, 24). Accordingly,
+  vanilla `EntityDataSerializers` that depend on those domains or rich NBT/chat
+  codecs (`COMPONENT`/`OPTIONAL_COMPONENT`, `ITEM_STACK`,
+  `BLOCK_STATE`/`OPTIONAL_BLOCK_STATE`, `PARTICLE`/`PARTICLES`,
+  `VILLAGER_DATA`, `COMPOUND_TAG`, and registry-backed variant/state enums) are
+  intentionally excluded from `BuiltinSerializerKind` and require either Steps
+  20/21 or an explicit `CustomEntitySerializerAdapter`.
 - Both production finish refusals (`Loader::finish_configuration`,
   `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
   latch) and all default opt-outs remain completely unchanged. Offline

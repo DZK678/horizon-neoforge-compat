@@ -109,18 +109,23 @@ impl CustomEntitySerializerAdapter for ModContraptionLinkSerializer {
 
     fn decode_inbound(
         &self,
-        wire: &[u8],
+        wire_remaining: &[u8],
         entity_types: &horizon_neoforge_compat::content_transaction::PublishedRegistryTable,
-    ) -> Result<Vec<u8>> {
-        if wire.len() != 6 {
-            return Err(Error::Invalid("contraption link wire length"));
+    ) -> Result<(Vec<u8>, usize)> {
+        if wire_remaining.len() < 6 {
+            return Err(Error::Truncated);
         }
-        let server_type = i32::from_be_bytes([wire[0], wire[1], wire[2], wire[3]]);
+        let server_type = i32::from_be_bytes([
+            wire_remaining[0],
+            wire_remaining[1],
+            wire_remaining[2],
+            wire_remaining[3],
+        ]);
         let entry = entity_types.translate_inbound(server_type)?;
         let mut out = Vec::with_capacity(6);
         out.extend_from_slice(&entry.local_id.to_be_bytes());
-        out.extend_from_slice(&wire[4..6]);
-        Ok(out)
+        out.extend_from_slice(&wire_remaining[4..6]);
+        Ok((out, 6))
     }
 
     fn encode_outbound(
@@ -1395,4 +1400,319 @@ fn consumer_stage_rejects_mismatched_fingerprint_table() {
         ))
     );
     assert_eq!(runtime_a.active_epoch(), None);
+}
+
+#[test]
+fn custom_serializer_uses_raw_buffer_framing_and_enforces_consumed_bounds() {
+    let lifetime = ContentLifetime::baseline(1, "horizon-entities-raw-framing").unwrap();
+    let (runtime, _sync, epoch) =
+        build_and_publish_full_runtime(&lifetime, AliasPolicy::RejectAll, &[]);
+
+    // Custom serializer entry (index 5, local serializer 2000 -> server serializer 301)
+    // followed immediately by a vanilla Byte entry (index 6, local serializer 1000 -> server 0).
+    // Local payload: local_type 101 (minecraft:pig -> server_id 77) + tag [0xAB, 0xCD].
+    let mut custom_local = Vec::new();
+    custom_local.extend_from_slice(&101u32.to_be_bytes());
+    custom_local.extend_from_slice(&[0xAB, 0xCD]);
+
+    let packet = SetEntityDataPacket {
+        entity_id: 7,
+        entries: vec![
+            EntityMetadataEntry {
+                index: 5,
+                local_serializer_id: 2000,
+                serializer_id: id("create:contraption_link"),
+                value: EntityMetadataValue::Custom {
+                    serializer_id: id("create:contraption_link"),
+                    data: custom_local,
+                },
+            },
+            EntityMetadataEntry {
+                index: 6,
+                local_serializer_id: 1000,
+                serializer_id: id("minecraft:byte"),
+                value: EntityMetadataValue::Byte(42),
+            },
+        ],
+    };
+
+    let wire = runtime
+        .translate_set_entity_data_outbound(epoch, &lifetime, &packet)
+        .expect("outbound raw custom serializer");
+
+    // Verify exact MC 1.21.1 / NeoForge 21.1.248 SynchedEntityData.DataValue layout:
+    // NO outer VarInt length prefix before the 6-byte custom serializer value.
+    let mut expected_wire = Vec::new();
+    encode_varint(7, &mut expected_wire); // entity_id
+    expected_wire.push(5); // index 5
+    encode_varint(301, &mut expected_wire); // server serializer ID for create:contraption_link
+    expected_wire.extend_from_slice(&77i32.to_be_bytes()); // raw 4-byte server entity_type ID
+    expected_wire.extend_from_slice(&[0xAB, 0xCD]); // raw 2-byte tag
+    expected_wire.push(6); // index 6
+    encode_varint(0, &mut expected_wire); // server serializer ID for minecraft:byte
+    expected_wire.push(42); // byte value
+    expected_wire.push(METADATA_TERMINATOR); // 0xFF
+    assert_eq!(wire, expected_wire);
+
+    let decoded = runtime
+        .translate_set_entity_data_inbound(epoch, &lifetime, &wire)
+        .expect("inbound raw custom serializer");
+    assert_eq!(decoded, packet);
+
+    // An adapter that reports consuming more bytes than remain must fail closed.
+    struct OverconsumingSerializer {
+        id: Id,
+    }
+    impl CustomEntitySerializerAdapter for OverconsumingSerializer {
+        fn serializer_id(&self) -> &Id {
+            &self.id
+        }
+        fn semantic_fingerprint(&self) -> u64 {
+            0x0BAD_C0DE
+        }
+        fn audit_tag(&self) -> &str {
+            "test:overconsume-v1"
+        }
+        fn decode_inbound(
+            &self,
+            wire_remaining: &[u8],
+            _entity_types: &horizon_neoforge_compat::content_transaction::PublishedRegistryTable,
+        ) -> Result<(Vec<u8>, usize)> {
+            Ok((vec![1], wire_remaining.len() + 1))
+        }
+        fn encode_outbound(
+            &self,
+            local: &[u8],
+            _entity_types: &horizon_neoforge_compat::content_transaction::PublishedRegistryTable,
+        ) -> Result<Vec<u8>> {
+            Ok(local.to_vec())
+        }
+    }
+
+    let mut bad_cat = EntitySemanticCatalog::new();
+    bad_cat
+        .register_custom_serializer(
+            3000,
+            Box::new(OverconsumingSerializer {
+                id: id("modtest:overconsume"),
+            }),
+        )
+        .unwrap();
+    bad_cat
+        .register_entity_type(
+            EntityTypeRegistration::new("minecraft:pig", 101, 0xE001, "mc:pig")
+                .unwrap()
+                .with_required_serializer("modtest:overconsume")
+                .unwrap(),
+        )
+        .unwrap();
+    let (e_spec, s_spec) = bad_cat
+        .build_registry_specs(AliasPolicy::RejectAll, AliasPolicy::RejectAll, true)
+        .unwrap();
+    let inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![e_spec, s_spec],
+    )
+    .unwrap();
+    let (bad_runtime, consumers) = bad_cat.build_runtime().unwrap();
+    let host = ContentTransactionHost::new(inv, consumers).unwrap();
+    let mut sync = RegistrySync::new(11, host, SyncLimits::default()).unwrap();
+    sync.start(&start_bytes(&[
+        "minecraft:entity_type",
+        "neoforge:entity_data_serializers",
+    ]))
+    .unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "minecraft:entity_type",
+        &[(77, "minecraft:pig")],
+        &[],
+    ))
+    .unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "neoforge:entity_data_serializers",
+        &[(50, "modtest:overconsume")],
+        &[],
+    ))
+    .unwrap();
+    let _ = sync
+        .complete(&FrozenRegistrySyncCompletedPayload.encode())
+        .unwrap();
+    let bad_epoch = bad_runtime.active_epoch().unwrap();
+
+    let mut bad_wire = Vec::new();
+    encode_varint(1, &mut bad_wire);
+    bad_wire.push(0);
+    encode_varint(50, &mut bad_wire);
+    bad_wire.push(0x99);
+    bad_wire.push(METADATA_TERMINATOR);
+    assert!(matches!(
+        bad_runtime.translate_set_entity_data_inbound(bad_epoch, &lifetime, &bad_wire),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn advanced_add_entity_symmetry_and_generic_payload_refusal() {
+    // 1. Catalog symmetry: registering neoforge:advanced_add_entity adapter on an
+    // entity type with supports_complex_spawn == false must be refused.
+    let mut cat = EntitySemanticCatalog::new();
+    cat.register_entity_type(
+        EntityTypeRegistration::new("minecraft:pig", 101, 0xE001, "mc:pig")
+            .unwrap()
+            .with_complex_spawn(false),
+    )
+    .unwrap();
+    cat.register_payload_adapter(Box::new(ComplexEntityAdapter::both_ways(
+        "minecraft:pig",
+        ADVANCED_ADD_ENTITY_CHANNEL,
+        0xCAFE_1234,
+    )))
+    .unwrap();
+    assert!(matches!(
+        cat.build_registry_specs(AliasPolicy::RejectAll, AliasPolicy::RejectAll, true),
+        Err(Error::Invalid(_))
+    ));
+
+    // 2. Generic entity payload path must refuse neoforge:advanced_add_entity both ways.
+    let lifetime = ContentLifetime::baseline(1, "horizon-entities-adv-refuse").unwrap();
+    let (runtime, _sync, epoch) =
+        build_and_publish_full_runtime(&lifetime, AliasPolicy::RejectAll, &[]);
+    let adv_channel = id(ADVANCED_ADD_ENTITY_CHANNEL);
+
+    assert!(matches!(
+        runtime.translate_entity_payload_inbound(epoch, &lifetime, &adv_channel, &[0, 0, 0]),
+        Err(Error::Invalid(_))
+    ));
+    let bogus_payload = EntityCustomPayload {
+        entity_id: 99,
+        local_type_id: 102,
+        type_id: id("create:contraption"),
+        channel: adv_channel,
+        semantic_payload: vec![0; 8],
+    };
+    assert!(matches!(
+        runtime.translate_entity_payload_outbound(epoch, &lifetime, &bogus_payload),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn reentrant_revocation_during_custom_adapter_callback_fails_closed() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type RevokeCallback = Rc<RefCell<Option<Box<dyn FnMut()>>>>;
+
+    struct RevokingSerializer {
+        id: Id,
+        revoke_cb: RevokeCallback,
+    }
+    impl CustomEntitySerializerAdapter for RevokingSerializer {
+        fn serializer_id(&self) -> &Id {
+            &self.id
+        }
+        fn semantic_fingerprint(&self) -> u64 {
+            0xD15C_0AEC
+        }
+        fn audit_tag(&self) -> &str {
+            "test:reentrant-revoke-v1"
+        }
+        fn decode_inbound(
+            &self,
+            wire_remaining: &[u8],
+            _entity_types: &horizon_neoforge_compat::content_transaction::PublishedRegistryTable,
+        ) -> Result<(Vec<u8>, usize)> {
+            if wire_remaining.is_empty() {
+                return Err(Error::Truncated);
+            }
+            if let Some(cb) = self.revoke_cb.borrow_mut().as_mut() {
+                cb();
+            }
+            Ok((vec![wire_remaining[0]], 1))
+        }
+        fn encode_outbound(
+            &self,
+            local: &[u8],
+            _entity_types: &horizon_neoforge_compat::content_transaction::PublishedRegistryTable,
+        ) -> Result<Vec<u8>> {
+            Ok(local.to_vec())
+        }
+    }
+
+    let lifetime = ContentLifetime::baseline(1, "horizon-entities-reentrant").unwrap();
+    let revoke_cb: RevokeCallback = Rc::new(RefCell::new(None));
+
+    let mut cat = EntitySemanticCatalog::new();
+    cat.register_custom_serializer(
+        4000,
+        Box::new(RevokingSerializer {
+            id: id("modtest:revoking"),
+            revoke_cb: Rc::clone(&revoke_cb),
+        }),
+    )
+    .unwrap();
+    cat.register_entity_type(
+        EntityTypeRegistration::new("minecraft:pig", 101, 0xE001, "mc:pig")
+            .unwrap()
+            .with_required_serializer("modtest:revoking")
+            .unwrap(),
+    )
+    .unwrap();
+    let (e_spec, s_spec) = cat
+        .build_registry_specs(AliasPolicy::RejectAll, AliasPolicy::RejectAll, true)
+        .unwrap();
+    let inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![e_spec, s_spec],
+    )
+    .unwrap();
+    let (runtime, consumers) = cat.build_runtime().unwrap();
+    let host = ContentTransactionHost::new(inv, consumers).unwrap();
+    let mut sync = RegistrySync::new(12, host, SyncLimits::default()).unwrap();
+    sync.start(&start_bytes(&[
+        "minecraft:entity_type",
+        "neoforge:entity_data_serializers",
+    ]))
+    .unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "minecraft:entity_type",
+        &[(77, "minecraft:pig")],
+        &[],
+    ))
+    .unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "neoforge:entity_data_serializers",
+        &[(88, "modtest:revoking")],
+        &[],
+    ))
+    .unwrap();
+    let _ = sync
+        .complete(&FrozenRegistrySyncCompletedPayload.encode())
+        .unwrap();
+    let host = Rc::new(RefCell::new(sync.into_host()));
+    let epoch = runtime.active_epoch().expect("published");
+
+    // Arm the callback to revoke the active lifetime mid-decode.
+    let host_for_cb = Rc::clone(&host);
+    *revoke_cb.borrow_mut() = Some(Box::new(move || {
+        let next_lifetime = ContentLifetime::baseline(2, "horizon-entities-reentrant-2").unwrap();
+        host_for_cb.borrow_mut().rotate_lifetime(next_lifetime);
+    }));
+
+    let mut wire = Vec::new();
+    encode_varint(10, &mut wire);
+    wire.push(0); // index 0
+    encode_varint(88, &mut wire); // server serializer 88
+    wire.push(0x42); // 1 raw byte
+    wire.push(METADATA_TERMINATOR);
+
+    // Re-entrant rotation must NOT panic and must NOT be silently dropped:
+    // the epoch is revoked and the in-flight translation fails closed with Error::State.
+    assert!(matches!(
+        runtime.translate_set_entity_data_inbound(epoch, &lifetime, &wire),
+        Err(Error::State(_))
+    ));
+    assert_eq!(runtime.active_epoch(), None);
 }

@@ -17,8 +17,10 @@
 //! - Implements exact MC 1.21.1 (protocol 767) and NeoForge 21.1.248 wire codecs
 //!   with strict local safety bounds for:
 //!   - `ClientboundAddEntityPacket` (`AddEntityPacket`)
-//!   - `ClientboundSetEntityDataPacket` (`SetEntityDataPacket`) across all core
-//!     MC 1.21.1 `EntityDataSerializers` plus custom modded serializers
+//!   - `ClientboundSetEntityDataPacket` (`SetEntityDataPacket`) across 15 core
+//!     MC 1.21.1 primitive/structural `EntityDataSerializers`, `horizon:entity_type_ref`,
+//!     and custom modded serializers (encoded directly on the buffer without any outer
+//!     length prefix, matching MC 1.21.1 / NeoForge 21.1.248 `SynchedEntityData.DataValue`)
 //!   - NeoForge `neoforge:advanced_add_entity` (`AdvancedAddEntityPacket` /
 //!     `IEntityWithComplexSpawn`)
 //!   - `ServerboundInteractPacket` (`InteractEntityPacket`)
@@ -563,14 +565,24 @@ pub trait CustomEntitySerializerAdapter {
     fn supports_outbound(&self) -> bool {
         true
     }
-    /// Decode wire bytes into host semantic bytes. Receives the active
-    /// published `minecraft:entity_type` table so custom serializers can
-    /// translate nested entity-type IDs fail-closed.
-    fn decode_inbound(&self, wire: &[u8], entity_types: &PublishedRegistryTable)
-        -> Result<Vec<u8>>;
-    /// Encode host semantic bytes into wire bytes. Receives the active
-    /// published `minecraft:entity_type` table so custom serializers can
-    /// translate nested entity-type IDs fail-closed.
+    /// Decode wire bytes directly from the remaining `RegistryFriendlyByteBuf`
+    /// slice (with **no** outer length prefix, matching MC 1.21.1 / NeoForge
+    /// 21.1.248 `SynchedEntityData.DataValue`) into `(semantic_bytes, bytes_consumed)`.
+    ///
+    /// The caller validates `bytes_consumed <= wire_remaining.len()` and
+    /// `bytes_consumed <= MAX_CUSTOM_SERIALIZER_BYTES`, then advances the packet
+    /// cursor by `bytes_consumed`. Receives the active published
+    /// `minecraft:entity_type` table so custom serializers can translate nested
+    /// entity-type IDs fail-closed.
+    fn decode_inbound(
+        &self,
+        wire_remaining: &[u8],
+        entity_types: &PublishedRegistryTable,
+    ) -> Result<(Vec<u8>, usize)>;
+    /// Encode host semantic bytes into raw wire bytes written directly onto
+    /// `RegistryFriendlyByteBuf` (with **no** outer length prefix). Receives
+    /// the active published `minecraft:entity_type` table so custom serializers
+    /// can translate nested entity-type IDs fail-closed.
     fn encode_outbound(
         &self,
         local: &[u8],
@@ -664,7 +676,7 @@ impl EntityTypeRegistration {
 
 enum SerializerAdapterImpl {
     Builtin(BuiltinSerializerKind),
-    Custom(Box<dyn CustomEntitySerializerAdapter>),
+    Custom(Rc<dyn CustomEntitySerializerAdapter>),
 }
 
 struct RegisteredSerializer {
@@ -685,7 +697,7 @@ pub struct EntitySemanticCatalog {
     entity_type_local_ids: BTreeSet<u32>,
     serializers: BTreeMap<Id, RegisteredSerializer>,
     serializer_local_ids: BTreeSet<u32>,
-    payload_adapters: BTreeMap<(Id, Id), Box<dyn EntityPayloadAdapter>>,
+    payload_adapters: BTreeMap<(Id, Id), Rc<dyn EntityPayloadAdapter>>,
 }
 
 impl EntitySemanticCatalog {
@@ -815,7 +827,7 @@ impl EntitySemanticCatalog {
                 local_id,
                 semantic_fingerprint,
                 audit_tag,
-                adapter: SerializerAdapterImpl::Custom(adapter),
+                adapter: SerializerAdapterImpl::Custom(Rc::from(adapter)),
             },
         );
         Ok(self)
@@ -846,7 +858,7 @@ impl EntitySemanticCatalog {
         if self.payload_adapters.contains_key(&key) {
             return Err(Error::Duplicate(format!("{}::{}", key.0, key.1)));
         }
-        self.payload_adapters.insert(key, adapter);
+        self.payload_adapters.insert(key, Rc::from(adapter));
         Ok(self)
     }
 
@@ -873,10 +885,15 @@ impl EntitySemanticCatalog {
             }
         }
         for (entity_type_id, channel_id) in self.payload_adapters.keys() {
-            if !self.entity_types.contains_key(entity_type_id) {
-                return Err(Error::Missing(format!(
+            let reg = self.entity_types.get(entity_type_id).ok_or_else(|| {
+                Error::Missing(format!(
                     "entity payload adapter for {entity_type_id}::{channel_id} references unregistered entity type"
-                )));
+                ))
+            })?;
+            if channel_id == &advanced_channel && !reg.supports_complex_spawn {
+                return Err(Error::Invalid(
+                    "neoforge:advanced_add_entity adapter requires entity type with supports_complex_spawn = true",
+                ));
             }
         }
         Ok(())
@@ -1119,21 +1136,27 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn rollback(&mut self, epoch: u64) {
-        if let Ok(mut state) = self.shared.try_borrow_mut() {
-            state.endpoint_mut(self.slot).rollback(epoch);
-        }
+        let mut state = self
+            .shared
+            .try_borrow_mut()
+            .expect("entity runtime borrow conflict during rollback");
+        state.endpoint_mut(self.slot).rollback(epoch);
     }
 
     fn finalize_commit(&mut self, epoch: u64) {
-        if let Ok(mut state) = self.shared.try_borrow_mut() {
-            state.endpoint_mut(self.slot).finalize_commit(epoch);
-        }
+        let mut state = self
+            .shared
+            .try_borrow_mut()
+            .expect("entity runtime borrow conflict during finalize_commit");
+        state.endpoint_mut(self.slot).finalize_commit(epoch);
     }
 
     fn revoke_epoch(&mut self, epoch: u64) {
-        if let Ok(mut state) = self.shared.try_borrow_mut() {
-            state.endpoint_mut(self.slot).revoke_epoch(epoch);
-        }
+        let mut state = self
+            .shared
+            .try_borrow_mut()
+            .expect("entity runtime borrow conflict during revoke_epoch");
+        state.endpoint_mut(self.slot).revoke_epoch(epoch);
     }
 
     fn active_epoch(&self) -> Option<u64> {
@@ -1347,6 +1370,10 @@ impl<'a> EntityWireReader<'a> {
         Ok(s.to_owned())
     }
 
+    fn remaining(&self) -> &'a [u8] {
+        &self.bytes[self.pos..]
+    }
+
     fn finish(self) -> Result<()> {
         if self.pos != self.bytes.len() {
             Err(Error::Trailing)
@@ -1469,11 +1496,17 @@ pub struct EntityRuntime {
 }
 
 impl EntityRuntime {
+    fn borrow_state(&self) -> Result<std::cell::Ref<'_, EntityRuntimeState>> {
+        self.shared
+            .try_borrow()
+            .map_err(|_| Error::State("entity runtime borrow conflict"))
+    }
+
     /// Returns the active published epoch only if all four entity endpoints
     /// (`EntityType` Inbound/Outbound and `EntityDataSerializer` Inbound/Outbound)
     /// are simultaneously published on the exact same epoch.
     pub fn active_epoch(&self) -> Option<u64> {
-        let state = self.shared.borrow();
+        let state = self.shared.try_borrow().ok()?;
         let e1 = state.entity_type_inbound.active_epoch()?;
         let e2 = state.entity_type_outbound.active_epoch()?;
         let e3 = state.serializer_inbound.active_epoch()?;
@@ -1509,7 +1542,7 @@ impl EntityRuntime {
         lifetime: &ContentLifetime,
         wire: &[u8],
     ) -> Result<AddEntityPacket> {
-        let state = self.shared.borrow();
+        let state = self.borrow_state()?;
         let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
         let mut r = EntityWireReader::new(wire)?;
         let entity_id = r.varint()?;
@@ -1553,7 +1586,7 @@ impl EntityRuntime {
         packet: &AddEntityPacket,
     ) -> Result<Vec<u8>> {
         packet.position.validate()?;
-        let state = self.shared.borrow();
+        let state = self.borrow_state()?;
         let translated =
             state
                 .entity_type_outbound
@@ -1588,9 +1621,11 @@ impl EntityRuntime {
         lifetime: &ContentLifetime,
         wire: &[u8],
     ) -> Result<SetEntityDataPacket> {
-        let state = self.shared.borrow();
-        let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-        let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+        let entity_types = {
+            let state = self.borrow_state()?;
+            let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            Self::require_table(&state.entity_type_inbound, epoch, lifetime)?.clone()
+        };
 
         let mut r = EntityWireReader::new(wire)?;
         let entity_id = r.varint()?;
@@ -1609,32 +1644,61 @@ impl EntityRuntime {
                 return Err(Error::Duplicate(format!("entity metadata index {index}")));
             }
             let server_serializer_id = r.varint()?;
-            let translated = state.serializer_inbound.translate_inbound(
-                epoch,
-                lifetime,
-                server_serializer_id,
-            )?;
-            let registered = state
-                .catalog
-                .serializers
-                .get(&translated.id)
-                .ok_or_else(|| {
-                    Error::Missing(format!("entity serializer adapter {}", translated.id))
-                })?;
 
-            let value = match &registered.adapter {
-                SerializerAdapterImpl::Builtin(kind) => {
-                    decode_builtin_value(*kind, &mut r, entity_types)?
+            enum ResolvedSerializer {
+                Builtin(BuiltinSerializerKind),
+                Custom(Rc<dyn CustomEntitySerializerAdapter>),
+            }
+
+            let (local_serializer_id, serializer_id, resolved) = {
+                let state = self.borrow_state()?;
+                let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+                let translated = state.serializer_inbound.translate_inbound(
+                    epoch,
+                    lifetime,
+                    server_serializer_id,
+                )?;
+                let registered =
+                    state
+                        .catalog
+                        .serializers
+                        .get(&translated.id)
+                        .ok_or_else(|| {
+                            Error::Missing(format!("entity serializer adapter {}", translated.id))
+                        })?;
+                let resolved = match &registered.adapter {
+                    SerializerAdapterImpl::Builtin(kind) => ResolvedSerializer::Builtin(*kind),
+                    SerializerAdapterImpl::Custom(adapter) => {
+                        ResolvedSerializer::Custom(Rc::clone(adapter))
+                    }
+                };
+                (translated.local_id, translated.id.clone(), resolved)
+            };
+
+            let value = match resolved {
+                ResolvedSerializer::Builtin(kind) => {
+                    decode_builtin_value(kind, &mut r, &entity_types)?
                 }
-                SerializerAdapterImpl::Custom(adapter) => {
-                    let raw =
-                        r.bytes_prefixed(MAX_CUSTOM_SERIALIZER_BYTES, "custom entity serializer")?;
-                    let semantic = adapter.decode_inbound(raw, entity_types)?;
+                ResolvedSerializer::Custom(adapter) => {
+                    let remaining = r.remaining();
+                    let window = &remaining[..remaining.len().min(MAX_CUSTOM_SERIALIZER_BYTES)];
+                    let (semantic, consumed) = adapter.decode_inbound(window, &entity_types)?;
+                    if consumed > window.len() {
+                        return Err(Error::Invalid(
+                            "custom entity serializer consumed beyond available wire bytes",
+                        ));
+                    }
                     if semantic.len() > MAX_CUSTOM_SERIALIZER_BYTES {
                         return Err(Error::Limit("custom entity serializer"));
                     }
+                    let _ = r.slice(consumed)?;
+                    // Re-verify active epoch/lifetime in case the external adapter
+                    // triggered a re-entrant disconnect or revocation.
+                    let state = self.borrow_state()?;
+                    let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+                    let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
                     EntityMetadataValue::Custom {
-                        serializer_id: translated.id.clone(),
+                        serializer_id: serializer_id.clone(),
                         data: semantic,
                     }
                 }
@@ -1642,8 +1706,8 @@ impl EntityRuntime {
 
             entries.push(EntityMetadataEntry {
                 index,
-                local_serializer_id: translated.local_id,
-                serializer_id: translated.id.clone(),
+                local_serializer_id,
+                serializer_id,
                 value,
             });
         }
@@ -1662,9 +1726,11 @@ impl EntityRuntime {
         if packet.entries.len() > MAX_METADATA_ENTRIES {
             return Err(Error::Limit("entity metadata entries"));
         }
-        let state = self.shared.borrow();
-        let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-        let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+        let entity_types = {
+            let state = self.borrow_state()?;
+            let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+            Self::require_table(&state.entity_type_outbound, epoch, lifetime)?.clone()
+        };
 
         let mut w = EntityWireWriter::new();
         w.varint(packet.entity_id)?;
@@ -1680,36 +1746,54 @@ impl EntityRuntime {
                     entry.index
                 )));
             }
-            let translated = state.serializer_outbound.translate_outbound(
-                epoch,
-                lifetime,
-                entry.local_serializer_id,
-            )?;
-            if translated.id != entry.serializer_id {
-                return Err(Error::Invalid(
-                    "entity metadata serializer_id mismatches local_serializer_id",
-                ));
+
+            enum ResolvedSerializer {
+                Builtin(BuiltinSerializerKind),
+                Custom(Rc<dyn CustomEntitySerializerAdapter>),
             }
-            let registered = state
-                .catalog
-                .serializers
-                .get(&translated.id)
-                .ok_or_else(|| {
-                    Error::Missing(format!("entity serializer adapter {}", translated.id))
-                })?;
+
+            let (server_serializer_id, serializer_id, resolved) = {
+                let state = self.borrow_state()?;
+                let _ = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
+                let translated = state.serializer_outbound.translate_outbound(
+                    epoch,
+                    lifetime,
+                    entry.local_serializer_id,
+                )?;
+                if translated.id != entry.serializer_id {
+                    return Err(Error::Invalid(
+                        "entity metadata serializer_id mismatches local_serializer_id",
+                    ));
+                }
+                let registered =
+                    state
+                        .catalog
+                        .serializers
+                        .get(&translated.id)
+                        .ok_or_else(|| {
+                            Error::Missing(format!("entity serializer adapter {}", translated.id))
+                        })?;
+                let resolved = match &registered.adapter {
+                    SerializerAdapterImpl::Builtin(kind) => ResolvedSerializer::Builtin(*kind),
+                    SerializerAdapterImpl::Custom(adapter) => {
+                        ResolvedSerializer::Custom(Rc::clone(adapter))
+                    }
+                };
+                (translated.server_id, translated.id.clone(), resolved)
+            };
 
             w.u8(entry.index)?;
-            w.varint(translated.server_id)?;
-            match &registered.adapter {
-                SerializerAdapterImpl::Builtin(kind) => {
-                    encode_builtin_value(*kind, &entry.value, &mut w, entity_types)?;
+            w.varint(server_serializer_id)?;
+            match resolved {
+                ResolvedSerializer::Builtin(kind) => {
+                    encode_builtin_value(kind, &entry.value, &mut w, &entity_types)?;
                 }
-                SerializerAdapterImpl::Custom(adapter) => match &entry.value {
+                ResolvedSerializer::Custom(adapter) => match &entry.value {
                     EntityMetadataValue::Custom {
-                        serializer_id,
+                        serializer_id: value_ser_id,
                         data,
                     } => {
-                        if serializer_id != &translated.id {
+                        if value_ser_id != &serializer_id {
                             return Err(Error::Invalid(
                                 "custom metadata value serializer_id mismatch",
                             ));
@@ -1717,12 +1801,15 @@ impl EntityRuntime {
                         if data.len() > MAX_CUSTOM_SERIALIZER_BYTES {
                             return Err(Error::Limit("custom entity serializer"));
                         }
-                        let wire_bytes = adapter.encode_outbound(data, entity_types)?;
-                        w.bytes_prefixed(
-                            &wire_bytes,
-                            MAX_CUSTOM_SERIALIZER_BYTES,
-                            "custom entity serializer",
-                        )?;
+                        let wire_bytes = adapter.encode_outbound(data, &entity_types)?;
+                        if wire_bytes.len() > MAX_CUSTOM_SERIALIZER_BYTES {
+                            return Err(Error::Limit("custom entity serializer"));
+                        }
+                        // Re-verify active epoch/lifetime after external callback.
+                        let state = self.borrow_state()?;
+                        let _ = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
+                        let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+                        w.raw(&wire_bytes)?;
                     }
                     _ => {
                         return Err(Error::Invalid(
@@ -1746,28 +1833,37 @@ impl EntityRuntime {
         expected_local_type_id: u32,
         wire: &[u8],
     ) -> Result<AdvancedAddEntityPacket> {
-        let state = self.shared.borrow();
-        let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-        let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
-        let translated = entity_types.translate_outbound(expected_local_type_id)?;
-        let reg = state
-            .catalog
-            .entity_types
-            .get(&translated.id)
-            .ok_or_else(|| Error::Missing(format!("entity type {}", translated.id)))?;
-        if !reg.supports_complex_spawn {
-            return Err(Error::Invalid(
-                "entity type does not support neoforge:advanced_add_entity",
-            ));
-        }
-        let channel = Id::parse(ADVANCED_ADD_ENTITY_CHANNEL)?;
-        let adapter = state
-            .catalog
-            .payload_adapters
-            .get(&(translated.id.clone(), channel))
-            .ok_or_else(|| {
-                Error::Missing(format!("complex spawn adapter for {}", translated.id))
-            })?;
+        let (entity_types, serializers, local_type_id, type_id, adapter) = {
+            let state = self.borrow_state()?;
+            let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+            let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            let translated = entity_types.translate_outbound(expected_local_type_id)?;
+            let reg = state
+                .catalog
+                .entity_types
+                .get(&translated.id)
+                .ok_or_else(|| Error::Missing(format!("entity type {}", translated.id)))?;
+            if !reg.supports_complex_spawn {
+                return Err(Error::Invalid(
+                    "entity type does not support neoforge:advanced_add_entity",
+                ));
+            }
+            let channel = Id::parse(ADVANCED_ADD_ENTITY_CHANNEL)?;
+            let adapter = state
+                .catalog
+                .payload_adapters
+                .get(&(translated.id.clone(), channel))
+                .ok_or_else(|| {
+                    Error::Missing(format!("complex spawn adapter for {}", translated.id))
+                })?;
+            (
+                entity_types.clone(),
+                serializers.clone(),
+                translated.local_id,
+                translated.id.clone(),
+                Rc::clone(adapter),
+            )
+        };
 
         let mut r = EntityWireReader::new(wire)?;
         let entity_id = r.varint()?;
@@ -1776,15 +1872,22 @@ impl EntityRuntime {
             "advanced add entity payload",
         )?;
         r.finish()?;
-        let semantic_payload = adapter.decode_inbound(custom_wire, entity_types, serializers)?;
+        let semantic_payload = adapter.decode_inbound(custom_wire, &entity_types, &serializers)?;
         if semantic_payload.len() > MAX_ENTITY_CUSTOM_PAYLOAD_BYTES {
             return Err(Error::Limit("advanced add entity payload"));
         }
 
+        // Re-verify active epoch/lifetime after external callback.
+        {
+            let state = self.borrow_state()?;
+            let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+            let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+        }
+
         Ok(AdvancedAddEntityPacket {
             entity_id,
-            local_type_id: translated.local_id,
-            type_id: translated.id.clone(),
+            local_type_id,
+            type_id,
             semantic_payload,
         })
     }
@@ -1800,39 +1903,55 @@ impl EntityRuntime {
         if packet.semantic_payload.len() > MAX_ENTITY_CUSTOM_PAYLOAD_BYTES {
             return Err(Error::Limit("advanced add entity payload"));
         }
-        let state = self.shared.borrow();
-        let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-        let serializers = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
-        let translated =
-            state
-                .entity_type_outbound
-                .translate_outbound(epoch, lifetime, packet.local_type_id)?;
-        if translated.id != packet.type_id {
-            return Err(Error::Invalid(
-                "advanced add entity type_id mismatches local_type_id",
-            ));
-        }
-        let reg = state
-            .catalog
-            .entity_types
-            .get(&translated.id)
-            .ok_or_else(|| Error::Missing(format!("entity type {}", translated.id)))?;
-        if !reg.supports_complex_spawn {
-            return Err(Error::Invalid(
-                "entity type does not support neoforge:advanced_add_entity",
-            ));
-        }
-        let channel = Id::parse(ADVANCED_ADD_ENTITY_CHANNEL)?;
-        let adapter = state
-            .catalog
-            .payload_adapters
-            .get(&(translated.id.clone(), channel))
-            .ok_or_else(|| {
-                Error::Missing(format!("complex spawn adapter for {}", translated.id))
-            })?;
+        let (entity_types, serializers, adapter) = {
+            let state = self.borrow_state()?;
+            let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
+            let serializers = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+            let translated = state.entity_type_outbound.translate_outbound(
+                epoch,
+                lifetime,
+                packet.local_type_id,
+            )?;
+            if translated.id != packet.type_id {
+                return Err(Error::Invalid(
+                    "advanced add entity type_id mismatches local_type_id",
+                ));
+            }
+            let reg = state
+                .catalog
+                .entity_types
+                .get(&translated.id)
+                .ok_or_else(|| Error::Missing(format!("entity type {}", translated.id)))?;
+            if !reg.supports_complex_spawn {
+                return Err(Error::Invalid(
+                    "entity type does not support neoforge:advanced_add_entity",
+                ));
+            }
+            let channel = Id::parse(ADVANCED_ADD_ENTITY_CHANNEL)?;
+            let adapter = state
+                .catalog
+                .payload_adapters
+                .get(&(translated.id.clone(), channel))
+                .ok_or_else(|| {
+                    Error::Missing(format!("complex spawn adapter for {}", translated.id))
+                })?;
+            (
+                entity_types.clone(),
+                serializers.clone(),
+                Rc::clone(adapter),
+            )
+        };
 
         let wire_payload =
-            adapter.encode_outbound(&packet.semantic_payload, entity_types, serializers)?;
+            adapter.encode_outbound(&packet.semantic_payload, &entity_types, &serializers)?;
+
+        // Re-verify active epoch/lifetime after external callback.
+        {
+            let state = self.borrow_state()?;
+            let _ = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
+            let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+        }
+
         let mut w = EntityWireWriter::new();
         w.varint(packet.entity_id)?;
         w.bytes_prefixed(
@@ -1854,7 +1973,7 @@ impl EntityRuntime {
         lifetime: &ContentLifetime,
         packet: &InteractEntityPacket,
     ) -> Result<Vec<u8>> {
-        let state = self.shared.borrow();
+        let state = self.borrow_state()?;
         let translated =
             state
                 .entity_type_outbound
@@ -1896,7 +2015,7 @@ impl EntityRuntime {
         server_type_id: i32,
         wire: &[u8],
     ) -> Result<InteractEntityPacket> {
-        let state = self.shared.borrow();
+        let state = self.borrow_state()?;
         let translated =
             state
                 .entity_type_inbound
@@ -1931,6 +2050,9 @@ impl EntityRuntime {
 
     /// Decode and semantically translate an inbound (`Server -> Client`)
     /// entity-scoped custom mod payload.
+    ///
+    /// Rejects `neoforge:advanced_add_entity`; callers must use
+    /// [`Self::translate_advanced_add_entity_inbound`] for complex spawn payloads.
     pub fn translate_entity_payload_inbound(
         &self,
         epoch: u64,
@@ -1938,40 +2060,62 @@ impl EntityRuntime {
         channel: &Id,
         wire: &[u8],
     ) -> Result<EntityCustomPayload> {
-        let state = self.shared.borrow();
-        let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-        let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+        if channel.as_str() == ADVANCED_ADD_ENTITY_CHANNEL {
+            return Err(Error::Invalid(
+                "neoforge:advanced_add_entity must use translate_advanced_add_entity_inbound",
+            ));
+        }
 
         let mut r = EntityWireReader::new(wire)?;
         let entity_id = r.varint()?;
         let server_type_id = r.varint()?;
-        let translated =
-            state
-                .entity_type_inbound
-                .translate_inbound(epoch, lifetime, server_type_id)?;
         let raw_payload =
             r.bytes_prefixed(MAX_ENTITY_CUSTOM_PAYLOAD_BYTES, "entity custom payload")?;
         r.finish()?;
 
-        let adapter = state
-            .catalog
-            .payload_adapters
-            .get(&(translated.id.clone(), channel.clone()))
-            .ok_or_else(|| {
-                Error::Missing(format!(
-                    "entity payload adapter for {}::{channel}",
-                    translated.id
-                ))
-            })?;
-        let semantic_payload = adapter.decode_inbound(raw_payload, entity_types, serializers)?;
+        let (entity_types, serializers, local_type_id, type_id, adapter) = {
+            let state = self.borrow_state()?;
+            let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+            let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            let translated =
+                state
+                    .entity_type_inbound
+                    .translate_inbound(epoch, lifetime, server_type_id)?;
+            let adapter = state
+                .catalog
+                .payload_adapters
+                .get(&(translated.id.clone(), channel.clone()))
+                .ok_or_else(|| {
+                    Error::Missing(format!(
+                        "entity payload adapter for {}::{channel}",
+                        translated.id
+                    ))
+                })?;
+            (
+                entity_types.clone(),
+                serializers.clone(),
+                translated.local_id,
+                translated.id.clone(),
+                Rc::clone(adapter),
+            )
+        };
+
+        let semantic_payload = adapter.decode_inbound(raw_payload, &entity_types, &serializers)?;
         if semantic_payload.len() > MAX_ENTITY_CUSTOM_PAYLOAD_BYTES {
             return Err(Error::Limit("entity custom payload"));
         }
 
+        // Re-verify active epoch/lifetime after external callback.
+        {
+            let state = self.borrow_state()?;
+            let _ = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
+            let _ = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+        }
+
         Ok(EntityCustomPayload {
             entity_id,
-            local_type_id: translated.local_id,
-            type_id: translated.id.clone(),
+            local_type_id,
+            type_id,
             channel: channel.clone(),
             semantic_payload,
         })
@@ -1979,44 +2123,68 @@ impl EntityRuntime {
 
     /// Semantically translate and encode an outbound (`Client -> Server`)
     /// entity-scoped custom mod payload.
+    ///
+    /// Rejects `neoforge:advanced_add_entity`; callers must use
+    /// [`Self::translate_advanced_add_entity_outbound`] for complex spawn payloads.
     pub fn translate_entity_payload_outbound(
         &self,
         epoch: u64,
         lifetime: &ContentLifetime,
         payload: &EntityCustomPayload,
     ) -> Result<Vec<u8>> {
+        if payload.channel.as_str() == ADVANCED_ADD_ENTITY_CHANNEL {
+            return Err(Error::Invalid(
+                "neoforge:advanced_add_entity must use translate_advanced_add_entity_outbound",
+            ));
+        }
         if payload.semantic_payload.len() > MAX_ENTITY_CUSTOM_PAYLOAD_BYTES {
             return Err(Error::Limit("entity custom payload"));
         }
-        let state = self.shared.borrow();
-        let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-        let serializers = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
-        let translated = state.entity_type_outbound.translate_outbound(
-            epoch,
-            lifetime,
-            payload.local_type_id,
-        )?;
-        if translated.id != payload.type_id {
-            return Err(Error::Invalid(
-                "entity custom payload type_id mismatches local_type_id",
-            ));
-        }
-        let adapter = state
-            .catalog
-            .payload_adapters
-            .get(&(translated.id.clone(), payload.channel.clone()))
-            .ok_or_else(|| {
-                Error::Missing(format!(
-                    "entity payload adapter for {}::{}",
-                    translated.id, payload.channel
-                ))
-            })?;
+        let (entity_types, serializers, server_type_id, adapter) = {
+            let state = self.borrow_state()?;
+            let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
+            let serializers = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+            let translated = state.entity_type_outbound.translate_outbound(
+                epoch,
+                lifetime,
+                payload.local_type_id,
+            )?;
+            if translated.id != payload.type_id {
+                return Err(Error::Invalid(
+                    "entity custom payload type_id mismatches local_type_id",
+                ));
+            }
+            let adapter = state
+                .catalog
+                .payload_adapters
+                .get(&(translated.id.clone(), payload.channel.clone()))
+                .ok_or_else(|| {
+                    Error::Missing(format!(
+                        "entity payload adapter for {}::{}",
+                        translated.id, payload.channel
+                    ))
+                })?;
+            (
+                entity_types.clone(),
+                serializers.clone(),
+                translated.server_id,
+                Rc::clone(adapter),
+            )
+        };
+
         let wire_payload =
-            adapter.encode_outbound(&payload.semantic_payload, entity_types, serializers)?;
+            adapter.encode_outbound(&payload.semantic_payload, &entity_types, &serializers)?;
+
+        // Re-verify active epoch/lifetime after external callback.
+        {
+            let state = self.borrow_state()?;
+            let _ = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
+            let _ = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+        }
 
         let mut w = EntityWireWriter::new();
         w.varint(payload.entity_id)?;
-        w.varint(translated.server_id)?;
+        w.varint(server_type_id)?;
         w.bytes_prefixed(
             &wire_payload,
             MAX_ENTITY_CUSTOM_PAYLOAD_BYTES,
