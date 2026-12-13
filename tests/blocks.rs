@@ -1,13 +1,14 @@
 use horizon_neoforge_compat::{
     blocks::{
         BlockCatalog, BlockDefinition, BlockEntityDataPacket, BlockEventPacket, BlockFace,
-        BlockPathConsumer, BlockPos, BlockProperty, BlockUpdatePacket, ChunkBlockEntity,
-        ChunkSectionColumn, Hand, LevelChunkSection, PaletteMode, PalettedContainer,
-        PalettedContainerKind, PlayerActionStatus, PlayerBlockActionPacket, SectionBlockUpdate,
-        SectionBlocksUpdatePacket, SectionPos, ServerBlockStateLayout, ServerStateLayout,
-        SharedBlockPathConsumer, UseItemOnPacket, BIOME_VOLUME, BLOCK_POS_XZ_MAX, BLOCK_POS_XZ_MIN,
-        BLOCK_POS_Y_MAX, BLOCK_POS_Y_MIN, SECTION_POS_XZ_MAX, SECTION_POS_XZ_MIN,
-        SECTION_POS_Y_MAX, SECTION_POS_Y_MIN, SECTION_VOLUME,
+        BlockPathConsumer, BlockPos, BlockProperty, BlockStateTable, BlockUpdatePacket,
+        ChunkBlockEntity, ChunkSectionColumn, Hand, LevelChunkSection, PaletteMode,
+        PalettedContainer, PalettedContainerKind, PlayerActionStatus, PlayerBlockActionPacket,
+        SectionBlockUpdate, SectionBlocksUpdatePacket, SectionPos, ServerBlockStateLayout,
+        ServerStateLayout, SharedBlockPathConsumer, UseItemOnPacket, BIOME_VOLUME,
+        BLOCK_DIRECT_MAX_BITS, BLOCK_POS_XZ_MAX, BLOCK_POS_XZ_MIN, BLOCK_POS_Y_MAX,
+        BLOCK_POS_Y_MIN, SECTION_POS_XZ_MAX, SECTION_POS_XZ_MIN, SECTION_POS_Y_MAX,
+        SECTION_POS_Y_MIN, SECTION_VOLUME,
     },
     codec::Id,
     content_transaction::{
@@ -1479,6 +1480,792 @@ fn explicit_server_layout_rejects_mismatched_properties_and_overlapping_server_r
         .unwrap();
     assert!(matches!(
         sync_b.complete(&completed_bytes()),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn direct_biome_palette_computes_exact_bit_width() {
+    let catalog = BlockCatalog::new(vec![
+        BlockDefinition::simple("minecraft:air", 0, 0, true).unwrap(),
+        BlockDefinition::simple("minecraft:stone", 1, 1, false).unwrap(),
+    ])
+    .unwrap();
+
+    let blk_in = path(ContentDomain::Block, PacketDirection::Inbound, "blocks:in");
+    let blk_out = path(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "blocks:out",
+    );
+    let biome_domain = ContentDomain::Custom(id("minecraft:worldgen/biome"));
+    let biome_in = path(biome_domain.clone(), PacketDirection::Inbound, "biome:in");
+    let biome_out = path(biome_domain.clone(), PacketDirection::Outbound, "biome:out");
+
+    // 1) Vanilla-sized 64-biome registry (dense 0..64 -> ceil_log2(64) = 6 bits / 6 longs).
+    let mut biome_specs_dense = Vec::with_capacity(64);
+    let mut biome_server_entries = Vec::with_capacity(64);
+    for i in 0..64u32 {
+        let name = format!("minecraft:biome_{i}");
+        biome_specs_dense.push(
+            ContentEntrySpec::both_ways(&name, 63 - i, 1000 + u64::from(i), "biome").unwrap(),
+        );
+        biome_server_entries.push((i as i32, name));
+    }
+    let biome_server_refs: Vec<(i32, &str)> = biome_server_entries
+        .iter()
+        .map(|(sid, s)| (*sid, s.as_str()))
+        .collect();
+
+    let lifetime = ContentLifetime::baseline(1, "server-biome-dense").unwrap();
+    let inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![
+            SupportedRegistrySpec::new(
+                ContentDomain::Block,
+                true,
+                [blk_in.clone(), blk_out.clone()],
+                catalog
+                    .blocks()
+                    .iter()
+                    .map(|d| d.to_content_entry_spec("blocks").unwrap())
+                    .collect::<Vec<_>>(),
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                biome_domain.clone(),
+                true,
+                [biome_in.clone(), biome_out.clone()],
+                biome_specs_dense,
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let in_c = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_in.clone(),
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let out_c = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_out.clone(),
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let host = ContentTransactionHost::new(
+        inv,
+        vec![
+            Box::new(in_c.clone()),
+            Box::new(out_c.clone()),
+            Box::new(PacketPathEndpoint::new(biome_in.clone())),
+            Box::new(PacketPathEndpoint::new(biome_out.clone())),
+        ],
+    )
+    .unwrap();
+    let mut sync = RegistrySync::new(1, host, SyncLimits::default()).unwrap();
+    sync.start(&start_bytes(&[
+        "minecraft:block",
+        "minecraft:worldgen/biome",
+    ]))
+    .unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "minecraft:block",
+        &[(0, "minecraft:air"), (1, "minecraft:stone")],
+        &[],
+    ))
+    .unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "minecraft:worldgen/biome",
+        &biome_server_refs,
+        &[],
+    ))
+    .unwrap();
+    let _ = sync.complete(&completed_bytes()).unwrap();
+
+    let snap = sync.host().active_snapshot().unwrap();
+    let epoch = snap.epoch();
+    let biome_table = snap.table(&id("minecraft:worldgen/biome")).unwrap();
+
+    // 16 distinct biomes (>8) forces Direct biome container at 6 bits (6 longs).
+    let server_biome_cells: Vec<i32> = (0..BIOME_VOLUME).map(|i| (i % 64) as i32).collect();
+    let server_biomes =
+        PalettedContainer::from_entries(PalettedContainerKind::Biomes, &server_biome_cells, 6)
+            .unwrap();
+    let server_sec = LevelChunkSection {
+        non_empty_block_count: 0,
+        block_states: PalettedContainer::single(PalettedContainerKind::BlockStates, 0).unwrap(),
+        biomes: server_biomes,
+    };
+
+    let wire_in = server_sec.encode().unwrap();
+    let local_sec = in_c
+        .with_consumer(|c| {
+            c.translate_chunk_section_inbound(epoch, &lifetime, &wire_in, Some(biome_table))
+        })
+        .unwrap();
+    match local_sec.biomes.mode() {
+        PaletteMode::Direct {
+            bits_per_entry,
+            data,
+        } => {
+            assert_eq!(
+                *bits_per_entry, 6,
+                "64 biomes must emit 6-bit direct palette"
+            );
+            assert_eq!(data.len(), 7, "64 entries at 6 bits = 10/long -> 7 longs");
+        }
+        other => panic!("expected Direct biome palette, got {other:?}"),
+    }
+    for i in 0..BIOME_VOLUME {
+        assert_eq!(local_sec.biomes.get(i).unwrap(), 63 - (i as i32));
+    }
+
+    let wire_out = out_c
+        .with_consumer(|c| {
+            c.translate_chunk_section_outbound(epoch, &lifetime, &local_sec, Some(biome_table))
+        })
+        .unwrap();
+    let roundtrip = LevelChunkSection::decode(&wire_out).unwrap();
+    assert_eq!(roundtrip, server_sec);
+
+    // 2) Shifted local biome IDs (100..164 -> max 163 -> ceil_log2(164) = 8 bits inbound,
+    //    and 6 bits outbound back to server 0..64).
+    let mut biome_specs_shifted = Vec::with_capacity(64);
+    for i in 0..64u32 {
+        let name = format!("minecraft:biome_{i}");
+        biome_specs_shifted.push(
+            ContentEntrySpec::both_ways(&name, 100 + i, 2000 + u64::from(i), "biome").unwrap(),
+        );
+    }
+    let lifetime2 = ContentLifetime::baseline(2, "server-biome-shift").unwrap();
+    let inv2 = SupportedContentInventory::new(
+        lifetime2.clone(),
+        ContentTransactionLimits::default(),
+        vec![
+            SupportedRegistrySpec::new(
+                ContentDomain::Block,
+                true,
+                [blk_in.clone(), blk_out.clone()],
+                catalog
+                    .blocks()
+                    .iter()
+                    .map(|d| d.to_content_entry_spec("blocks").unwrap())
+                    .collect::<Vec<_>>(),
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                biome_domain,
+                true,
+                [biome_in.clone(), biome_out.clone()],
+                biome_specs_shifted,
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let in_c2 = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_in,
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let out_c2 = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_out,
+            catalog,
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let host2 = ContentTransactionHost::new(
+        inv2,
+        vec![
+            Box::new(in_c2.clone()),
+            Box::new(out_c2.clone()),
+            Box::new(PacketPathEndpoint::new(biome_in)),
+            Box::new(PacketPathEndpoint::new(biome_out)),
+        ],
+    )
+    .unwrap();
+    let mut sync2 = RegistrySync::new(1, host2, SyncLimits::default()).unwrap();
+    sync2
+        .start(&start_bytes(&[
+            "minecraft:block",
+            "minecraft:worldgen/biome",
+        ]))
+        .unwrap();
+    sync2
+        .snapshot(&snapshot_bytes(
+            "minecraft:block",
+            &[(0, "minecraft:air"), (1, "minecraft:stone")],
+            &[],
+        ))
+        .unwrap();
+    sync2
+        .snapshot(&snapshot_bytes(
+            "minecraft:worldgen/biome",
+            &biome_server_refs,
+            &[],
+        ))
+        .unwrap();
+    let _ = sync2.complete(&completed_bytes()).unwrap();
+    let snap2 = sync2.host().active_snapshot().unwrap();
+    let epoch2 = snap2.epoch();
+    let biome_table2 = snap2.table(&id("minecraft:worldgen/biome")).unwrap();
+
+    let local_sec2 = in_c2
+        .with_consumer(|c| {
+            c.translate_chunk_section_inbound(epoch2, &lifetime2, &wire_in, Some(biome_table2))
+        })
+        .unwrap();
+    match local_sec2.biomes.mode() {
+        PaletteMode::Direct { bits_per_entry, .. } => assert_eq!(*bits_per_entry, 8),
+        other => panic!("expected Direct biome palette, got {other:?}"),
+    }
+    let wire_out2 = out_c2
+        .with_consumer(|c| {
+            c.translate_chunk_section_outbound(epoch2, &lifetime2, &local_sec2, Some(biome_table2))
+        })
+        .unwrap();
+    let roundtrip2 = LevelChunkSection::decode(&wire_out2).unwrap();
+    match roundtrip2.biomes.mode() {
+        PaletteMode::Direct { bits_per_entry, .. } => assert_eq!(*bits_per_entry, 6),
+        other => panic!("expected Direct biome palette, got {other:?}"),
+    }
+    assert_eq!(roundtrip2, server_sec);
+}
+
+#[test]
+fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime() {
+    let catalog = BlockCatalog::new(vec![
+        BlockDefinition::simple("minecraft:air", 0, 0, true).unwrap(),
+        BlockDefinition::simple("minecraft:stone", 1, 1, false).unwrap(),
+    ])
+    .unwrap();
+
+    let make_sync = |epoch: u64, lifetime: ContentLifetime| {
+        let blk_in = path(ContentDomain::Block, PacketDirection::Inbound, "blocks:in");
+        let blk_out = path(
+            ContentDomain::Block,
+            PacketDirection::Outbound,
+            "blocks:out",
+        );
+        let be_domain = ContentDomain::Custom(id("minecraft:block_entity_type"));
+        let be_in = path(be_domain.clone(), PacketDirection::Inbound, "be:in");
+        let be_out = path(be_domain.clone(), PacketDirection::Outbound, "be:out");
+        let biome_domain = ContentDomain::Custom(id("minecraft:worldgen/biome"));
+        let biome_in = path(biome_domain.clone(), PacketDirection::Inbound, "biome:in");
+        let biome_out = path(biome_domain.clone(), PacketDirection::Outbound, "biome:out");
+
+        let inv = SupportedContentInventory::new(
+            lifetime,
+            ContentTransactionLimits::default(),
+            vec![
+                SupportedRegistrySpec::new(
+                    ContentDomain::Block,
+                    true,
+                    [blk_in.clone(), blk_out.clone()],
+                    catalog
+                        .blocks()
+                        .iter()
+                        .map(|d| d.to_content_entry_spec("blocks").unwrap())
+                        .collect::<Vec<_>>(),
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+                SupportedRegistrySpec::new(
+                    be_domain,
+                    true,
+                    [be_in.clone(), be_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:chest", 0, 501, "be").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+                SupportedRegistrySpec::new(
+                    biome_domain,
+                    true,
+                    [biome_in.clone(), biome_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:plains", 0, 601, "biome").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let in_c = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                blk_in,
+                catalog.clone(),
+                ServerStateLayout::ContiguousByServerBlockId,
+            )
+            .unwrap(),
+        );
+        let out_c = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                blk_out,
+                catalog.clone(),
+                ServerStateLayout::ContiguousByServerBlockId,
+            )
+            .unwrap(),
+        );
+        let host = ContentTransactionHost::new(
+            inv,
+            vec![
+                Box::new(in_c.clone()),
+                Box::new(out_c.clone()),
+                Box::new(PacketPathEndpoint::new(be_in)),
+                Box::new(PacketPathEndpoint::new(be_out)),
+                Box::new(PacketPathEndpoint::new(biome_in)),
+                Box::new(PacketPathEndpoint::new(biome_out)),
+            ],
+        )
+        .unwrap();
+        let sync = RegistrySync::new(epoch, host, SyncLimits::default()).unwrap();
+        (sync, in_c, out_c)
+    };
+
+    let publish_once = |sync: &mut RegistrySync<ContentTransactionHost>| {
+        sync.start(&start_bytes(&[
+            "minecraft:block",
+            "minecraft:block_entity_type",
+            "minecraft:worldgen/biome",
+        ]))
+        .unwrap();
+        sync.snapshot(&snapshot_bytes(
+            "minecraft:block",
+            &[(0, "minecraft:air"), (1, "minecraft:stone")],
+            &[],
+        ))
+        .unwrap();
+        sync.snapshot(&snapshot_bytes(
+            "minecraft:block_entity_type",
+            &[(0, "minecraft:chest")],
+            &[],
+        ))
+        .unwrap();
+        sync.snapshot(&snapshot_bytes(
+            "minecraft:worldgen/biome",
+            &[(0, "minecraft:plains")],
+            &[],
+        ))
+        .unwrap();
+        let _ = sync.complete(&completed_bytes()).unwrap();
+    };
+
+    let lifetime_a = ContentLifetime::baseline(1, "server-a").unwrap();
+    let (mut sync_a1, _, _) = make_sync(1, lifetime_a.clone());
+    publish_once(&mut sync_a1);
+    let snap_a1 = sync_a1.host().active_snapshot().unwrap().clone();
+    let biome_a1 = snap_a1.table(&id("minecraft:worldgen/biome")).unwrap();
+    let be_a1 = snap_a1.table(&id("minecraft:block_entity_type")).unwrap();
+
+    // Live epoch 2 on the same lifetime so snap_a1 tables are stale-epoch.
+    let (mut sync_a2, in_a, out_a) = make_sync(2, lifetime_a.clone());
+    publish_once(&mut sync_a2);
+    let snap_a2 = sync_a2.host().active_snapshot().unwrap().clone();
+    let epoch_a2 = snap_a2.epoch();
+    assert_eq!(epoch_a2, 2);
+    let biome_a2 = snap_a2.table(&id("minecraft:worldgen/biome")).unwrap();
+    let be_a2 = snap_a2.table(&id("minecraft:block_entity_type")).unwrap();
+
+    // Separate lifetime server-b at epoch 2.
+    let lifetime_b = ContentLifetime::baseline(2, "server-b").unwrap();
+    let (mut sync_b, _, _) = make_sync(2, lifetime_b);
+    publish_once(&mut sync_b);
+    let snap_b2 = sync_b.host().active_snapshot().unwrap().clone();
+    let biome_b2 = snap_b2.table(&id("minecraft:worldgen/biome")).unwrap();
+    let be_b2 = snap_b2.table(&id("minecraft:block_entity_type")).unwrap();
+
+    let sec = LevelChunkSection {
+        non_empty_block_count: 0,
+        block_states: PalettedContainer::single(PalettedContainerKind::BlockStates, 0).unwrap(),
+        biomes: PalettedContainer::single(PalettedContainerKind::Biomes, 0).unwrap(),
+    };
+    let wire_sec = sec.encode().unwrap();
+    let be = ChunkBlockEntity::new(1, 10, 2, 0, vec![0x0a, 0x00]).unwrap();
+    let col = ChunkSectionColumn {
+        chunk_x: 0,
+        chunk_z: 0,
+        sections: vec![sec.clone()],
+        block_entities: vec![be.clone()],
+    };
+    let col_empty_be = ChunkSectionColumn {
+        chunk_x: 0,
+        chunk_z: 0,
+        sections: vec![sec.clone()],
+        block_entities: vec![],
+    };
+
+    // 1) Swapped registry identity fails closed everywhere (even with overlapping ID 0!).
+    assert!(matches!(
+        in_a.with_consumer(|c| c.translate_chunk_section_inbound(
+            epoch_a2,
+            &lifetime_a,
+            &wire_sec,
+            Some(be_a2)
+        )),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        out_a.with_consumer(|c| c.translate_chunk_section_outbound(
+            epoch_a2,
+            &lifetime_a,
+            &sec,
+            Some(be_a2)
+        )),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        in_a.with_consumer(|c| c.translate_chunk_column_inbound(
+            epoch_a2,
+            &lifetime_a,
+            &col,
+            Some(biome_a2),
+            Some(biome_a2)
+        )),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        be.translate_inbound(biome_a2),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        be.translate_outbound(biome_a2),
+        Err(Error::Invalid(_))
+    ));
+    let be_pkt = BlockEntityDataPacket {
+        pos: BlockPos::new(0, 0, 0).unwrap(),
+        block_entity_type: 0,
+        nbt: vec![0x0a, 0x00],
+    };
+    assert!(matches!(
+        be_pkt.translate_inbound(biome_a2),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        be_pkt.translate_outbound(biome_a2),
+        Err(Error::Invalid(_))
+    ));
+
+    // 2) Stale-epoch auxiliary biome or block_entity_type tables fail closed with Error::State.
+    assert!(matches!(
+        in_a.with_consumer(|c| c.translate_chunk_section_inbound(
+            epoch_a2,
+            &lifetime_a,
+            &wire_sec,
+            Some(biome_a1)
+        )),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        out_a.with_consumer(|c| c.translate_chunk_section_outbound(
+            epoch_a2,
+            &lifetime_a,
+            &sec,
+            Some(biome_a1)
+        )),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        in_a.with_consumer(|c| c.translate_chunk_column_inbound(
+            epoch_a2,
+            &lifetime_a,
+            &col,
+            Some(biome_a2),
+            Some(be_a1)
+        )),
+        Err(Error::State(_))
+    ));
+    // Even when the chunk has 0 block entities, a stale block_entity_types table is refused.
+    assert!(matches!(
+        out_a.with_consumer(|c| c.translate_chunk_column_outbound(
+            epoch_a2,
+            &lifetime_a,
+            &col_empty_be,
+            Some(biome_a2),
+            Some(be_a1)
+        )),
+        Err(Error::State(_))
+    ));
+
+    // 3) Wrong-lifetime auxiliary tables (same epoch 2, different lifetime) fail closed with Error::State.
+    assert!(matches!(
+        in_a.with_consumer(|c| c.translate_chunk_section_inbound(
+            epoch_a2,
+            &lifetime_a,
+            &wire_sec,
+            Some(biome_b2)
+        )),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        in_a.with_consumer(|c| c.translate_chunk_column_inbound(
+            epoch_a2,
+            &lifetime_a,
+            &col,
+            Some(biome_a2),
+            Some(be_b2)
+        )),
+        Err(Error::State(_))
+    ));
+
+    // 4) Matching epoch + lifetime + registry succeeds in both directions.
+    assert!(in_a
+        .with_consumer(|c| c.translate_chunk_column_inbound(
+            epoch_a2,
+            &lifetime_a,
+            &col,
+            Some(biome_a2),
+            Some(be_a2)
+        ))
+        .is_ok());
+    assert!(out_a
+        .with_consumer(|c| c.translate_chunk_column_outbound(
+            epoch_a2,
+            &lifetime_a,
+            &col,
+            Some(biome_a2),
+            Some(be_a2)
+        ))
+        .is_ok());
+}
+
+#[test]
+fn state_id_24bit_direct_ceiling_enforced_at_catalog_and_stage_time() {
+    let ceiling: u32 = 1u32 << BLOCK_DIRECT_MAX_BITS;
+
+    // Local state ID at or crossing 1 << 24 is rejected at BlockDefinition construction.
+    assert!(matches!(
+        BlockDefinition::simple("minecraft:stone", 1, ceiling, false),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        BlockDefinition::new(
+            "minecraft:lever",
+            2,
+            ceiling - 1,
+            vec![BlockProperty::new("powered", ["false", "true"]).unwrap()],
+            false,
+            None,
+        ),
+        Err(Error::Limit(_))
+    ));
+    // Highest valid single state ID = (1 << 24) - 1 succeeds.
+    assert!(BlockDefinition::simple("minecraft:bedrock", 3, ceiling - 1, false).is_ok());
+
+    // ServerStateLayout::Explicit placing a server state >= (1 << 24) fails closed at stage time!
+    let catalog = BlockCatalog::new(vec![
+        BlockDefinition::simple("minecraft:air", 0, 0, true).unwrap(),
+        BlockDefinition::simple("minecraft:stone", 1, 1, false).unwrap(),
+    ])
+    .unwrap();
+    let mut bad_layout = BTreeMap::new();
+    bad_layout.insert(
+        id("minecraft:air"),
+        ServerBlockStateLayout {
+            server_state_base: 0,
+            server_properties: None,
+        },
+    );
+    bad_layout.insert(
+        id("minecraft:stone"),
+        ServerBlockStateLayout {
+            server_state_base: ceiling as i32,
+            server_properties: None,
+        },
+    );
+
+    let in_path = path(ContentDomain::Block, PacketDirection::Inbound, "blocks:in");
+    let out_path = path(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "blocks:out",
+    );
+    let lifetime = ContentLifetime::baseline(1, "server-ceiling").unwrap();
+    let inv = SupportedContentInventory::new(
+        lifetime,
+        ContentTransactionLimits::default(),
+        vec![SupportedRegistrySpec::new(
+            ContentDomain::Block,
+            true,
+            [in_path.clone(), out_path.clone()],
+            catalog
+                .blocks()
+                .iter()
+                .map(|d| d.to_content_entry_spec("blocks").unwrap())
+                .collect::<Vec<_>>(),
+            AliasPolicy::RejectAll,
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let host = ContentTransactionHost::new(
+        inv,
+        vec![
+            Box::new(
+                BlockPathConsumer::new(
+                    in_path,
+                    catalog.clone(),
+                    ServerStateLayout::Explicit(bad_layout.clone()),
+                )
+                .unwrap(),
+            ),
+            Box::new(
+                BlockPathConsumer::new(out_path, catalog, ServerStateLayout::Explicit(bad_layout))
+                    .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let mut sync = RegistrySync::new(1, host, SyncLimits::default()).unwrap();
+    sync.start(&start_bytes(&["minecraft:block"])).unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "minecraft:block",
+        &[(0, "minecraft:air"), (1, "minecraft:stone")],
+        &[],
+    ))
+    .unwrap();
+    assert!(matches!(
+        sync.complete(&completed_bytes()),
+        Err(Error::Limit(_))
+    ));
+    assert!(sync.host().active_snapshot().is_none());
+}
+
+#[test]
+fn network_nbt_structural_validation_indirect_block_min_bits_and_section_kind_guards() {
+    // 1) Network NBT structural validation.
+    assert!(ChunkBlockEntity::new(0, 0, 0, 0, vec![0x00]).is_ok());
+    assert!(ChunkBlockEntity::new(0, 0, 0, 0, vec![0x0a, 0x00]).is_ok());
+
+    // Valid nested compound: { "id": "modid:tank", "lvl": 42i, "xs": [1b, 2b] }
+    let mut valid_nbt = vec![0x0a];
+    // TAG_String "id" = "modid:tank"
+    valid_nbt.push(0x08);
+    valid_nbt.extend_from_slice(&2u16.to_be_bytes());
+    valid_nbt.extend_from_slice(b"id");
+    valid_nbt.extend_from_slice(&10u16.to_be_bytes());
+    valid_nbt.extend_from_slice(b"modid:tank");
+    // TAG_Int "lvl" = 42
+    valid_nbt.push(0x03);
+    valid_nbt.extend_from_slice(&3u16.to_be_bytes());
+    valid_nbt.extend_from_slice(b"lvl");
+    valid_nbt.extend_from_slice(&42i32.to_be_bytes());
+    // TAG_List "xs" of 2 TAG_Byte
+    valid_nbt.push(0x09);
+    valid_nbt.extend_from_slice(&2u16.to_be_bytes());
+    valid_nbt.extend_from_slice(b"xs");
+    valid_nbt.push(0x01); // TAG_Byte
+    valid_nbt.extend_from_slice(&2i32.to_be_bytes());
+    valid_nbt.extend_from_slice(&[1, 2]);
+    // TAG_End
+    valid_nbt.push(0x00);
+    assert!(ChunkBlockEntity::new(0, 0, 0, 0, valid_nbt.clone()).is_ok());
+
+    // Truncated 1-byte TAG_Compound (missing TAG_End) -> Truncated.
+    assert!(matches!(
+        ChunkBlockEntity::new(0, 0, 0, 0, vec![0x0a]),
+        Err(Error::Truncated)
+    ));
+    // Trailing garbage after TAG_End -> Trailing.
+    assert!(matches!(
+        ChunkBlockEntity::new(0, 0, 0, 0, vec![0x0a, 0x00, 0x01]),
+        Err(Error::Trailing)
+    ));
+    // Unknown tag ID inside compound -> Invalid.
+    assert!(matches!(
+        ChunkBlockEntity::new(0, 0, 0, 0, vec![0x0a, 0x7f, 0x00]),
+        Err(Error::Invalid(_))
+    ));
+    // Truncated string payload -> Truncated.
+    assert!(matches!(
+        ChunkBlockEntity::new(
+            0,
+            0,
+            0,
+            0,
+            vec![0x0a, 0x08, 0x00, 0x01, b'k', 0x00, 0x05, b'a']
+        ),
+        Err(Error::Truncated)
+    ));
+
+    // 2) BlockStates Indirect rejects 1..=3 bits per entry in decode, encode, and translate.
+    for bpe in 1u8..=3 {
+        let longs_needed = 4096usize.div_ceil(64 / usize::from(bpe));
+        let mut bad_wire = Vec::new();
+        bad_wire.push(bpe);
+        bad_wire.push(1); // palette len = 1
+        bad_wire.push(0); // state 0
+                          // VarInt longs_needed (always < 256: 64, 128, 196)
+        let mut v = longs_needed as u32;
+        loop {
+            let mut byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                byte |= 0x80;
+            }
+            bad_wire.push(byte);
+            if v == 0 {
+                break;
+            }
+        }
+        bad_wire.resize(bad_wire.len() + longs_needed * 8, 0);
+        assert!(matches!(
+            PalettedContainer::decode(&bad_wire, PalettedContainerKind::BlockStates),
+            Err(Error::Invalid(_))
+        ));
+    }
+    // Biomes Indirect at 1, 2, 3 bits still succeeds cleanly.
+    for distinct in [2i32, 4, 8] {
+        let cells: Vec<i32> = (0..BIOME_VOLUME).map(|i| (i as i32) % distinct).collect();
+        let bc = PalettedContainer::from_entries(PalettedContainerKind::Biomes, &cells, 6).unwrap();
+        let wire = bc.encode().unwrap();
+        let dec = PalettedContainer::decode(&wire, PalettedContainerKind::Biomes).unwrap();
+        assert_eq!(dec, bc);
+    }
+
+    // 3) LevelChunkSection::translate_* rejects mismatched PalettedContainerKind.
+    let fx = publish_sample_blocks(
+        &[
+            (0, "minecraft:air"),
+            (1, "minecraft:stone"),
+            (2, "minecraft:oak_stairs"),
+            (3, "modid:brass_valve"),
+        ],
+        ServerStateLayout::ContiguousByServerBlockId,
+    );
+    let snap = fx.sync.host().active_snapshot().unwrap();
+    let table = BlockStateTable::from_published(
+        snap.table(&id("minecraft:block")).unwrap(),
+        &sample_catalog(),
+        &ServerStateLayout::ContiguousByServerBlockId,
+    )
+    .unwrap();
+
+    let swapped_kinds = LevelChunkSection {
+        non_empty_block_count: 0,
+        block_states: PalettedContainer::single(PalettedContainerKind::Biomes, 0).unwrap(),
+        biomes: PalettedContainer::single(PalettedContainerKind::BlockStates, 0).unwrap(),
+    };
+    assert!(matches!(
+        swapped_kinds.translate_inbound(&table, None),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        swapped_kinds.translate_outbound(&table, None),
         Err(Error::Invalid(_))
     ));
 }

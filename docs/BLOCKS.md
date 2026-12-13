@@ -13,7 +13,8 @@ into Step 19's transactional content publication coordinator
 - **Block and property schemas (`BlockProperty`, `BlockDefinition`, `BlockCatalog`)**:
   - Validates property names and distinct ordered values, enforces Cartesian
     state-count ceilings (`MAX_STATES_PER_BLOCK`, `MAX_TOTAL_BLOCK_STATES`),
-    disjoint local state ID ranges, and unique block IDs.
+    disjoint local state ID ranges strictly within the 24-bit direct-palette
+    ceiling (`< 1 << 24`), and unique block IDs.
   - Computes a deterministic non-zero 64-bit `semantic_fingerprint` binding the
     block ID, air semantics, optional block entity type, and exact property
     schema, and converts directly into Step 19 `ContentEntrySpec::both_ways`.
@@ -23,34 +24,45 @@ into Step 19's transactional content publication coordinator
     (`ServerStateLayout::ContiguousByServerBlockId`) and explicit per-block
     server state bases with optional property/value permutations
     (`ServerStateLayout::Explicit`).
-  - Compiles and validates every published block against `BlockCatalog` and its
-    attested `semantic_fingerprint`; fails closed on unknown server/local block
-    or state IDs, gaps, negative IDs, or property/value mismatches (never
-    falling back to air or passing raw IDs through).
+  - Compiles and validates every published block against `BlockCatalog`, its
+    attested `semantic_fingerprint`, and the 24-bit direct-palette state ID
+    ceiling at stage time; fails closed on unknown server/local block or state
+    IDs, gaps, negative IDs, out-of-range IDs, or property/value mismatches
+    (never falling back to air or passing raw IDs through).
 - **Minecraft 1.21.1 `PalettedContainer` (`SingleValued`, `Indirect`, `Direct`)**:
   - Exact non-spanning 64-bit bit-packed storage for both `SECTION_STATES`
     (4096 entries) and `SECTION_BIOMES` (64 entries).
-  - Translates `SingleValued`, `Indirect` (1..=8 bits for blocks, 1..=3 for
-    biomes, validating every packed index against palette length and every
-    palette entry against the table), and `Direct` (>=9 bits for blocks, >=4
-    for biomes, dynamically retargeting bit width between server and local
-    global state ranges) in both directions.
+  - Translates `SingleValued`, `Indirect` (`4..=8` bits for blocks matching
+    MC 1.21.1 `SECTION_STATES`, `1..=3` for biomes, validating every packed
+    index against palette length and every palette entry against the table), and
+    `Direct` (`9..=24` bits for blocks and `4..=16` bits for biomes, deriving
+    biome direct bit width from `ceil_log2(biome_registry.len())` and the
+    translated ID range rather than hardcoding 16 bits, and dynamically
+    retargeting bit width between server and local global ranges) in both
+    directions.
 - **Chunk sections, chunk columns, and block entities (`LevelChunkSection`, `ChunkBlockEntity`, `ChunkSectionColumn`)**:
-  - Atomically translates multi-section chunks, recomputing
-    `non_empty_block_count` from translated `is_air` semantics, optionally
-    translating biomes, and translating `ChunkBlockEntity` type IDs with bounded
-    network NBT root-tag validation. Any single unsupported state, biome, or
-    block entity fails the entire chunk translation closed.
+  - Atomically translates multi-section chunks, validating container kinds
+    (`BlockStates` vs `Biomes`), recomputing `non_empty_block_count` from
+    translated `is_air` semantics, optionally translating biomes, and
+    translating `ChunkBlockEntity` type IDs with bounded MC 1.21.1 network NBT
+    structural validation (root `TAG_End` or unnamed `TAG_Compound`, nesting depth
+    `<= 512`, zero trailing bytes).
+  - Validates auxiliary `biomes` (`minecraft:worldgen/biome`) and
+    `block_entity_types` (`minecraft:block_entity_type`) tables for exact
+    registry identity, epoch, and `ContentLifetime` matching the live
+    `BlockStateTable`. Any single unsupported state, biome, or block entity
+    fails the entire chunk translation closed.
 - **Protocol 767 block packets (both directions)**:
   - `BlockPos` and `SectionPos` exact signed 64-bit packed codecs.
   - `BlockUpdatePacket`, `SectionBlocksUpdatePacket` (`VarLong` entries),
-    `BlockEventPacket` (`minecraft:block` IDs), `BlockEntityDataPacket`,
-    `UseItemOnPacket` (with finite `[0.0, 1.0]` cursor validation), and
-    `PlayerBlockActionPacket`.
+    `BlockEventPacket` (`minecraft:block` IDs), `BlockEntityDataPacket` (with
+    `minecraft:block_entity_type` registry verification and network NBT
+    validation), `UseItemOnPacket` (with finite `[0.0, 1.0]` cursor validation),
+    and `PlayerBlockActionPacket`.
 - **Transactional Step 19 packet-path consumers (`BlockPathConsumer`, `SharedBlockPathConsumer`)**:
-  - Compiles `BlockStateTable` during `stage` so any catalog or fingerprint
-    mismatch aborts the Step 19 transaction and rolls back all consumers before
-    `CompletionAcknowledgment` is emitted.
+  - Compiles `BlockStateTable` during `stage` so any catalog, fingerprint, or
+    state-ID-ceiling mismatch aborts the Step 19 transaction and rolls back all
+    consumers before `CompletionAcknowledgment` is emitted.
   - Enforces `PacketDirection` (`Inbound` vs `Outbound`), exact epoch, and
     exact `ContentLifetime`, and revokes immediately on `rotate_lifetime` or
     epoch teardown.

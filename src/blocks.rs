@@ -438,10 +438,15 @@ impl BlockDefinition {
                 .filter(|&n| n <= MAX_STATES_PER_BLOCK)
                 .ok_or(Error::Limit("block states per block"))?;
         }
-        // Ensure `[local_state_base, local_state_base + state_count)` does not overflow u32.
+        // Ensure `[local_state_base, local_state_base + state_count)` fits within the
+        // 24-bit direct-palette ceiling (`< 1 << BLOCK_DIRECT_MAX_BITS`, also `<= i32::MAX`)
+        // so stage-time validation is fail-closed and never defers overflow to runtime.
         local_state_base
             .checked_add(state_count)
-            .ok_or(Error::Limit("local block state id overflow"))?;
+            .filter(|&end| end <= (1u32 << BLOCK_DIRECT_MAX_BITS))
+            .ok_or(Error::Limit(
+                "local block state id exceeds 24-bit direct palette ceiling",
+            ))?;
         let block_entity_type = match block_entity_type {
             Some(s) => Some(Id::parse(s)?),
             None => None,
@@ -980,7 +985,10 @@ impl BlockStateTable {
                             .map_err(|_| Error::Limit("server block state count"))?;
                         next_contiguous_server_state = base
                             .checked_add(count)
-                            .ok_or(Error::Limit("server block state id overflow"))?;
+                            .filter(|&end| end <= (1i32 << BLOCK_DIRECT_MAX_BITS))
+                            .ok_or(Error::Limit(
+                                "server block state id exceeds 24-bit direct palette ceiling",
+                            ))?;
                         (base, None, None)
                     }
                     ServerStateLayout::Explicit(map) => {
@@ -998,7 +1006,10 @@ impl BlockStateTable {
                         layout
                             .server_state_base
                             .checked_add(count)
-                            .ok_or(Error::Limit("server block state id overflow"))?;
+                            .filter(|&end| end <= (1i32 << BLOCK_DIRECT_MAX_BITS))
+                            .ok_or(Error::Limit(
+                                "server block state id exceeds 24-bit direct palette ceiling",
+                            ))?;
                         let perms = match &layout.server_properties {
                             Some(sp) => {
                                 let (s2l, l2s) = build_property_permutation(def, sp)?;
@@ -1109,18 +1120,55 @@ impl BlockStateTable {
         self.total_states
     }
 
-    /// Recommended direct-palette bit width for server global block-state IDs
-    /// (always at least `BLOCK_INDIRECT_MAX_BITS + 1 = 9`, capped at [`BLOCK_DIRECT_MAX_BITS`]).
+    /// Exact direct-palette bit width for server global block-state IDs
+    /// (`>= BLOCK_INDIRECT_MAX_BITS + 1 = 9`, guaranteed `<= BLOCK_DIRECT_MAX_BITS = 24`
+    /// because `from_published` enforces `< (1 << BLOCK_DIRECT_MAX_BITS)`).
     pub fn server_direct_bits(&self) -> u8 {
         let needed = ceil_log2_u32((self.max_server_state_id as u32).saturating_add(1));
-        needed.clamp(BLOCK_INDIRECT_MAX_BITS + 1, BLOCK_DIRECT_MAX_BITS)
+        needed.max(BLOCK_INDIRECT_MAX_BITS + 1)
     }
 
-    /// Recommended direct-palette bit width for local global block-state IDs
-    /// (always at least `BLOCK_INDIRECT_MAX_BITS + 1 = 9`, capped at [`BLOCK_DIRECT_MAX_BITS`]).
+    /// Exact direct-palette bit width for local global block-state IDs
+    /// (`>= BLOCK_INDIRECT_MAX_BITS + 1 = 9`, guaranteed `<= BLOCK_DIRECT_MAX_BITS = 24`
+    /// because `BlockDefinition::new` enforces `< (1 << BLOCK_DIRECT_MAX_BITS)`).
     pub fn local_direct_bits(&self) -> u8 {
         let needed = ceil_log2_u32(self.max_local_state_id.saturating_add(1));
-        needed.clamp(BLOCK_INDIRECT_MAX_BITS + 1, BLOCK_DIRECT_MAX_BITS)
+        needed.max(BLOCK_INDIRECT_MAX_BITS + 1)
+    }
+
+    fn is_air_server(&self, server_state_id: i32) -> Result<bool> {
+        if server_state_id < 0 {
+            return Err(Error::Invalid("negative server block state id"));
+        }
+        let (&base, &idx) = self
+            .by_server_state_base
+            .range(..=server_state_id)
+            .next_back()
+            .ok_or_else(|| Error::Missing(format!("server block state id {server_state_id}")))?;
+        let e = &self.entries[idx];
+        let server_offset = (server_state_id - base) as u32;
+        if server_offset >= e.def.state_count() {
+            return Err(Error::Missing(format!(
+                "server block state id {server_state_id}"
+            )));
+        }
+        Ok(e.def.is_air())
+    }
+
+    fn is_air_local(&self, local_state_id: u32) -> Result<bool> {
+        let (&base, &idx) = self
+            .by_local_state_base
+            .range(..=local_state_id)
+            .next_back()
+            .ok_or_else(|| Error::Missing(format!("local block state id {local_state_id}")))?;
+        let e = &self.entries[idx];
+        let local_offset = local_state_id - base;
+        if local_offset >= e.def.state_count() {
+            return Err(Error::Missing(format!(
+                "local block state id {local_state_id}"
+            )));
+        }
+        Ok(e.def.is_air())
     }
 
     /// Translate an inbound (server -> local) block ID. Fails closed on unknown IDs.
@@ -1635,6 +1683,9 @@ impl PalettedContainer {
         }
 
         if bpe <= kind.indirect_max_bits() {
+            if bpe < kind.indirect_min_bits() {
+                return Err(Error::Invalid("indirect bits_per_entry below minimum"));
+            }
             let max_palette = 1usize << bpe;
             let palette_len = r.count(max_palette, "indirect palette length")?;
             if palette_len == 0 {
@@ -1721,7 +1772,9 @@ impl PalettedContainer {
                 palette,
                 data,
             } => {
-                if *bits_per_entry == 0 || *bits_per_entry > self.kind.indirect_max_bits() {
+                if *bits_per_entry < self.kind.indirect_min_bits()
+                    || *bits_per_entry > self.kind.indirect_max_bits()
+                {
                     return Err(Error::Invalid("invalid indirect bits_per_entry"));
                 }
                 let max_palette = 1usize << bits_per_entry;
@@ -1862,6 +1915,11 @@ impl PalettedContainer {
                 palette,
                 data,
             } => {
+                if *bits_per_entry < self.kind.indirect_min_bits()
+                    || *bits_per_entry > self.kind.indirect_max_bits()
+                {
+                    return Err(Error::Invalid("invalid indirect bits_per_entry"));
+                }
                 let indices = unpack_non_spanning(data, volume, *bits_per_entry)?;
                 for idx in indices {
                     if (idx as usize) >= palette.len() {
@@ -1983,6 +2041,15 @@ impl LevelChunkSection {
         states: &BlockStateTable,
         biomes: Option<&PublishedRegistryTable>,
     ) -> Result<Self> {
+        if self.block_states.kind() != PalettedContainerKind::BlockStates {
+            return Err(Error::Invalid("chunk section block_states kind mismatch"));
+        }
+        if self.biomes.kind() != PalettedContainerKind::Biomes {
+            return Err(Error::Invalid("chunk section biomes kind mismatch"));
+        }
+        if let Some(bt) = biomes {
+            validate_biome_table(bt, states.epoch(), states.lifetime())?;
+        }
         let mapped_states = self
             .block_states
             .translate(states.local_direct_bits(), |sid| {
@@ -1992,10 +2059,7 @@ impl LevelChunkSection {
             })?;
         let non_empty = count_non_empty_local(&mapped_states, states)?;
         let mapped_biomes = match biomes {
-            Some(bt) => self.biomes.translate(BIOME_DIRECT_MAX_BITS, |sid| {
-                let tr = bt.translate_inbound(sid)?;
-                i32::try_from(tr.local_id).map_err(|_| Error::Limit("local biome id exceeds i32"))
-            })?,
+            Some(bt) => translate_biome_container(&self.biomes, bt, true)?,
             None => self.biomes.clone(),
         };
         Ok(Self {
@@ -2016,6 +2080,15 @@ impl LevelChunkSection {
         states: &BlockStateTable,
         biomes: Option<&PublishedRegistryTable>,
     ) -> Result<Self> {
+        if self.block_states.kind() != PalettedContainerKind::BlockStates {
+            return Err(Error::Invalid("chunk section block_states kind mismatch"));
+        }
+        if self.biomes.kind() != PalettedContainerKind::Biomes {
+            return Err(Error::Invalid("chunk section biomes kind mismatch"));
+        }
+        if let Some(bt) = biomes {
+            validate_biome_table(bt, states.epoch(), states.lifetime())?;
+        }
         let mapped_states = self
             .block_states
             .translate(states.server_direct_bits(), |lid| {
@@ -2026,12 +2099,7 @@ impl LevelChunkSection {
             })?;
         let non_empty = count_non_empty_server(&mapped_states, states)?;
         let mapped_biomes = match biomes {
-            Some(bt) => self.biomes.translate(BIOME_DIRECT_MAX_BITS, |lid| {
-                let lid_u32 =
-                    u32::try_from(lid).map_err(|_| Error::Invalid("negative local biome id"))?;
-                let tr = bt.translate_outbound(lid_u32)?;
-                Ok(tr.server_id)
-            })?,
+            Some(bt) => translate_biome_container(&self.biomes, bt, false)?,
             None => self.biomes.clone(),
         };
         Ok(Self {
@@ -2042,18 +2110,153 @@ impl LevelChunkSection {
     }
 }
 
+fn validate_biome_table(
+    biomes: &PublishedRegistryTable,
+    expected_epoch: u64,
+    expected_lifetime: &ContentLifetime,
+) -> Result<()> {
+    if biomes.registry().as_str() != "minecraft:worldgen/biome" {
+        return Err(Error::Invalid(
+            "biome table registry must be minecraft:worldgen/biome",
+        ));
+    }
+    if !biomes.is_valid_for(expected_epoch, expected_lifetime) {
+        return Err(Error::State("biome table epoch or lifetime mismatch"));
+    }
+    Ok(())
+}
+
+fn validate_block_entity_type_registry(types: &PublishedRegistryTable) -> Result<()> {
+    if types.registry().as_str() != "minecraft:block_entity_type" {
+        return Err(Error::Invalid(
+            "block entity type table registry must be minecraft:block_entity_type",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_block_entity_type_table(
+    types: &PublishedRegistryTable,
+    expected_epoch: u64,
+    expected_lifetime: &ContentLifetime,
+) -> Result<()> {
+    validate_block_entity_type_registry(types)?;
+    if !types.is_valid_for(expected_epoch, expected_lifetime) {
+        return Err(Error::State(
+            "block entity type table epoch or lifetime mismatch",
+        ));
+    }
+    Ok(())
+}
+
+/// Translate a biome [`PalettedContainer`] using MC 1.21.1 `SECTION_BIOMES` direct
+/// bit-width derivation: `Mth.ceillog2(biome_registry.size())` (also covering the
+/// maximum translated ID when sparse/shifted local IDs exceed `len - 1`), clamped
+/// below at `BIOME_INDIRECT_MAX_BITS + 1 = 4` and failing closed above
+/// [`BIOME_DIRECT_MAX_BITS`].
+fn translate_biome_container(
+    container: &PalettedContainer,
+    biomes: &PublishedRegistryTable,
+    inbound: bool,
+) -> Result<PalettedContainer> {
+    if container.kind() != PalettedContainerKind::Biomes {
+        return Err(Error::Invalid("chunk section biomes kind mismatch"));
+    }
+    let map_biome = |raw: i32| -> Result<i32> {
+        if inbound {
+            let tr = biomes.translate_inbound(raw)?;
+            i32::try_from(tr.local_id).map_err(|_| Error::Limit("local biome id exceeds i32"))
+        } else {
+            let lid = u32::try_from(raw).map_err(|_| Error::Invalid("negative local biome id"))?;
+            let tr = biomes.translate_outbound(lid)?;
+            Ok(tr.server_id)
+        }
+    };
+    match container.mode() {
+        PaletteMode::SingleValued(_) | PaletteMode::Indirect { .. } => {
+            container.translate(BIOME_INDIRECT_MAX_BITS + 1, map_biome)
+        }
+        PaletteMode::Direct {
+            bits_per_entry,
+            data,
+        } => {
+            let raw = unpack_non_spanning(data, BIOME_VOLUME, *bits_per_entry)?;
+            let mut mapped = Vec::with_capacity(BIOME_VOLUME);
+            let mut max_id: u32 = 0;
+            for v in raw {
+                let mv = map_biome(v as i32)?;
+                if mv < 0 {
+                    return Err(Error::Invalid("negative translated biome id"));
+                }
+                let mv_u32 = mv as u32;
+                if mv_u32 > max_id {
+                    max_id = mv_u32;
+                }
+                mapped.push(mv_u32);
+            }
+            let by_len = ceil_log2_u32(
+                u32::try_from(biomes.len()).map_err(|_| Error::Limit("biome registry size"))?,
+            );
+            let by_max = ceil_log2_u32(max_id.saturating_add(1));
+            let needed = by_len.max(by_max);
+            if needed > BIOME_DIRECT_MAX_BITS {
+                return Err(Error::Limit("biome id exceeds direct palette bit width"));
+            }
+            let target_bits = needed.max(BIOME_INDIRECT_MAX_BITS + 1);
+            let repacked = pack_non_spanning(&mapped, target_bits)?;
+            Ok(PalettedContainer {
+                kind: PalettedContainerKind::Biomes,
+                mode: PaletteMode::Direct {
+                    bits_per_entry: target_bits,
+                    data: repacked,
+                },
+            })
+        }
+    }
+}
+
 fn count_non_empty_local(container: &PalettedContainer, states: &BlockStateTable) -> Result<i16> {
     match container.mode() {
         PaletteMode::SingleValued(lid) => {
-            let tr = states.translate_state_outbound(*lid as u32)?;
-            Ok(if tr.is_air { 0 } else { SECTION_VOLUME as i16 })
+            let lid_u32 =
+                u32::try_from(*lid).map_err(|_| Error::Invalid("negative local state id"))?;
+            Ok(if states.is_air_local(lid_u32)? {
+                0
+            } else {
+                SECTION_VOLUME as i16
+            })
         }
-        _ => {
-            let all = container.unpack_all()?;
+        PaletteMode::Indirect {
+            bits_per_entry,
+            palette,
+            data,
+        } => {
+            let mut non_empty_by_slot = Vec::with_capacity(palette.len());
+            for &lid in palette {
+                let lid_u32 =
+                    u32::try_from(lid).map_err(|_| Error::Invalid("negative local state id"))?;
+                non_empty_by_slot.push(!states.is_air_local(lid_u32)?);
+            }
+            let indices = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
             let mut count: i16 = 0;
-            for lid in all {
-                let tr = states.translate_state_outbound(lid as u32)?;
-                if !tr.is_air {
+            for idx in indices {
+                let non_empty = *non_empty_by_slot
+                    .get(idx as usize)
+                    .ok_or(Error::Invalid("palette index out of bounds"))?;
+                if non_empty {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+        PaletteMode::Direct {
+            bits_per_entry,
+            data,
+        } => {
+            let raw = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
+            let mut count: i16 = 0;
+            for lid in raw {
+                if !states.is_air_local(lid)? {
                     count += 1;
                 }
             }
@@ -2064,20 +2267,172 @@ fn count_non_empty_local(container: &PalettedContainer, states: &BlockStateTable
 
 fn count_non_empty_server(container: &PalettedContainer, states: &BlockStateTable) -> Result<i16> {
     match container.mode() {
-        PaletteMode::SingleValued(sid) => {
-            let tr = states.translate_state_inbound(*sid)?;
-            Ok(if tr.is_air { 0 } else { SECTION_VOLUME as i16 })
-        }
-        _ => {
-            let all = container.unpack_all()?;
+        PaletteMode::SingleValued(sid) => Ok(if states.is_air_server(*sid)? {
+            0
+        } else {
+            SECTION_VOLUME as i16
+        }),
+        PaletteMode::Indirect {
+            bits_per_entry,
+            palette,
+            data,
+        } => {
+            let mut non_empty_by_slot = Vec::with_capacity(palette.len());
+            for &sid in palette {
+                non_empty_by_slot.push(!states.is_air_server(sid)?);
+            }
+            let indices = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
             let mut count: i16 = 0;
-            for sid in all {
-                let tr = states.translate_state_inbound(sid)?;
-                if !tr.is_air {
+            for idx in indices {
+                let non_empty = *non_empty_by_slot
+                    .get(idx as usize)
+                    .ok_or(Error::Invalid("palette index out of bounds"))?;
+                if non_empty {
                     count += 1;
                 }
             }
             Ok(count)
+        }
+        PaletteMode::Direct {
+            bits_per_entry,
+            data,
+        } => {
+            let raw = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
+            let mut count: i16 = 0;
+            for sid in raw {
+                let sid_i32 =
+                    i32::try_from(sid).map_err(|_| Error::Limit("server block state id"))?;
+                if !states.is_air_server(sid_i32)? {
+                    count += 1;
+                }
+            }
+            Ok(count)
+        }
+    }
+}
+
+const MAX_NBT_DEPTH: usize = 512;
+
+struct NbtCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NbtCursor<'a> {
+    fn read_u8(&mut self) -> Result<u8> {
+        let b = *self.buf.get(self.pos).ok_or(Error::Truncated)?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_u16_be(&mut self) -> Result<u16> {
+        let end = self.pos.checked_add(2).ok_or(Error::Truncated)?;
+        if end > self.buf.len() {
+            return Err(Error::Truncated);
+        }
+        let v = u16::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
+        self.pos = end;
+        Ok(v)
+    }
+
+    fn read_i32_be(&mut self) -> Result<i32> {
+        let end = self.pos.checked_add(4).ok_or(Error::Truncated)?;
+        if end > self.buf.len() {
+            return Err(Error::Truncated);
+        }
+        let v = i32::from_be_bytes([
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+            self.buf[self.pos + 3],
+        ]);
+        self.pos = end;
+        Ok(v)
+    }
+
+    fn skip(&mut self, n: usize) -> Result<()> {
+        let end = self.pos.checked_add(n).ok_or(Error::Truncated)?;
+        if end > self.buf.len() {
+            return Err(Error::Truncated);
+        }
+        self.pos = end;
+        Ok(())
+    }
+
+    fn validate_compound(&mut self, depth: usize) -> Result<()> {
+        if depth > MAX_NBT_DEPTH {
+            return Err(Error::Limit("nbt nesting depth"));
+        }
+        loop {
+            let tag_type = self.read_u8()?;
+            if tag_type == 0x00 {
+                return Ok(());
+            }
+            if !(1..=12).contains(&tag_type) {
+                return Err(Error::Invalid("unknown nbt tag id"));
+            }
+            let name_len = usize::from(self.read_u16_be()?);
+            self.skip(name_len)?;
+            self.validate_payload(tag_type, depth + 1)?;
+        }
+    }
+
+    fn validate_payload(&mut self, tag_type: u8, depth: usize) -> Result<()> {
+        match tag_type {
+            1 => self.skip(1),
+            2 => self.skip(2),
+            3 | 5 => self.skip(4),
+            4 | 6 => self.skip(8),
+            7 => {
+                let len = self.read_i32_be()?;
+                if len < 0 {
+                    return Err(Error::Invalid("negative nbt byte array length"));
+                }
+                self.skip(len as usize)
+            }
+            8 => {
+                let len = usize::from(self.read_u16_be()?);
+                self.skip(len)
+            }
+            9 => {
+                if depth > MAX_NBT_DEPTH {
+                    return Err(Error::Limit("nbt nesting depth"));
+                }
+                let elem_type = self.read_u8()?;
+                let len = self.read_i32_be()?;
+                if len < 0 {
+                    return Err(Error::Invalid("negative nbt list length"));
+                }
+                if len > 0 && elem_type == 0 {
+                    return Err(Error::Invalid("non-empty nbt list with TAG_End elements"));
+                }
+                for _ in 0..(len as usize) {
+                    self.validate_payload(elem_type, depth + 1)?;
+                }
+                Ok(())
+            }
+            10 => self.validate_compound(depth),
+            11 => {
+                let len = self.read_i32_be()?;
+                if len < 0 {
+                    return Err(Error::Invalid("negative nbt int array length"));
+                }
+                let bytes = (len as usize)
+                    .checked_mul(4)
+                    .ok_or(Error::Limit("nbt int array length"))?;
+                self.skip(bytes)
+            }
+            12 => {
+                let len = self.read_i32_be()?;
+                if len < 0 {
+                    return Err(Error::Invalid("negative nbt long array length"));
+                }
+                let bytes = (len as usize)
+                    .checked_mul(8)
+                    .ok_or(Error::Limit("nbt long array length"))?;
+                self.skip(bytes)
+            }
+            _ => Err(Error::Invalid("unknown nbt tag id")),
         }
     }
 }
@@ -2089,11 +2444,21 @@ fn validate_nbt_payload(nbt: &[u8]) -> Result<()> {
     if nbt.len() > MAX_BLOCK_ENTITY_NBT_BYTES {
         return Err(Error::Limit("block entity nbt"));
     }
-    // Network NBT (MC 1.20.2+ / 1.21.1) starts with TAG_End (0x00) or TAG_Compound (0x0A).
+    // Network NBT (MC 1.20.2+ / 1.21.1) starts with TAG_End (0x00) or unnamed TAG_Compound (0x0A).
     match nbt[0] {
         0x00 if nbt.len() == 1 => Ok(()),
         0x00 => Err(Error::Trailing),
-        0x0a => Ok(()),
+        0x0a => {
+            if nbt.len() < 2 {
+                return Err(Error::Truncated);
+            }
+            let mut cursor = NbtCursor { buf: nbt, pos: 1 };
+            cursor.validate_compound(1)?;
+            if cursor.pos != nbt.len() {
+                return Err(Error::Trailing);
+            }
+            Ok(())
+        }
         _ => Err(Error::Invalid(
             "block entity nbt root tag must be End or Compound",
         )),
@@ -2141,6 +2506,7 @@ impl ChunkBlockEntity {
     }
 
     pub fn translate_inbound(&self, types: &PublishedRegistryTable) -> Result<Self> {
+        validate_block_entity_type_registry(types)?;
         validate_nbt_payload(&self.nbt)?;
         let tr = types.translate_inbound(self.block_entity_type)?;
         let local_id = i32::try_from(tr.local_id)
@@ -2154,6 +2520,7 @@ impl ChunkBlockEntity {
     }
 
     pub fn translate_outbound(&self, types: &PublishedRegistryTable) -> Result<Self> {
+        validate_block_entity_type_registry(types)?;
         validate_nbt_payload(&self.nbt)?;
         let lid = u32::try_from(self.block_entity_type)
             .map_err(|_| Error::Invalid("negative local block entity type id"))?;
@@ -2242,6 +2609,12 @@ impl ChunkSectionColumn {
         if self.block_entities.len() > MAX_CHUNK_BLOCK_ENTITIES {
             return Err(Error::Limit("chunk block entities"));
         }
+        if let Some(bt) = biomes {
+            validate_biome_table(bt, states.epoch(), states.lifetime())?;
+        }
+        if let Some(types) = block_entity_types {
+            validate_block_entity_type_table(types, states.epoch(), states.lifetime())?;
+        }
         let mut sections = Vec::with_capacity(self.sections.len());
         for section in &self.sections {
             sections.push(section.translate_inbound(states, biomes)?);
@@ -2277,6 +2650,12 @@ impl ChunkSectionColumn {
         }
         if self.block_entities.len() > MAX_CHUNK_BLOCK_ENTITIES {
             return Err(Error::Limit("chunk block entities"));
+        }
+        if let Some(bt) = biomes {
+            validate_biome_table(bt, states.epoch(), states.lifetime())?;
+        }
+        if let Some(types) = block_entity_types {
+            validate_block_entity_type_table(types, states.epoch(), states.lifetime())?;
         }
         let mut sections = Vec::with_capacity(self.sections.len());
         for section in &self.sections {
@@ -2584,6 +2963,7 @@ impl BlockEntityDataPacket {
     }
 
     pub fn translate_inbound(&self, types: &PublishedRegistryTable) -> Result<Self> {
+        validate_block_entity_type_registry(types)?;
         validate_nbt_payload(&self.nbt)?;
         let tr = types.translate_inbound(self.block_entity_type)?;
         let local_id = i32::try_from(tr.local_id)
@@ -2596,6 +2976,7 @@ impl BlockEntityDataPacket {
     }
 
     pub fn translate_outbound(&self, types: &PublishedRegistryTable) -> Result<Self> {
+        validate_block_entity_type_registry(types)?;
         validate_nbt_payload(&self.nbt)?;
         let lid = u32::try_from(self.block_entity_type)
             .map_err(|_| Error::Invalid("negative local block entity type id"))?;
