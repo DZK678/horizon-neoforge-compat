@@ -61,5 +61,8 @@ semantic validation/publication coordinator that plugs directly into
   20–24).
 - Both production finish refusals (`Loader::finish_configuration`,
   `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
-  latch) and all default opt-outs remain completely unchanged. Offline
-  synthetic tests only; no Minecraft server was started. **CANNOT JOIN.**
+  latch) and all default opt-outs remain completely unchanged. Offline synthetic tests only; no Minecraft server was started. Closed on
+  verified hosted run `49037604786` (commit
+  `ee72094c8da1762b91f079d8128766d7a240c11d`; see
+  `docs/validation-content-transaction-hosted.md`). Tracker moves to
+  **66/100; CANNOT JOIN.**
