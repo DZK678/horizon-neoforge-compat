@@ -88,10 +88,10 @@ pub const MAX_CLICK_CHANGED_SLOTS: usize = 128;
 pub const MAX_LORE_LINES: usize = 256;
 /// Hard ceiling on pages in `minecraft:writable_book_content`.
 pub const MAX_WRITABLE_BOOK_PAGES: usize = 100;
-/// Hard ceiling on characters/bytes in a writable book page.
-pub const MAX_WRITABLE_BOOK_PAGE_BYTES: usize = 1_024;
-/// Hard ceiling on bytes in a written book title.
-pub const MAX_WRITTEN_BOOK_TITLE_BYTES: usize = 32;
+/// Hard ceiling on UTF-16 code units in a writable book page (`Utf8String`, up to 3,072 UTF-8 bytes).
+pub const MAX_WRITABLE_BOOK_PAGE_CHARS: usize = 1_024;
+/// Hard ceiling on UTF-16 code units in a written book title (`Utf8String`, up to 96 UTF-8 bytes).
+pub const MAX_WRITTEN_BOOK_TITLE_CHARS: usize = 32;
 /// Hard ceiling on bytes in a profile username.
 pub const MAX_PROFILE_NAME_BYTES: usize = 16;
 /// Hard ceiling on firework explosions in `minecraft:fireworks`.
@@ -126,6 +126,11 @@ pub struct ItemCodecLimits {
     pub max_total_stacks: usize,
     pub max_container_slots: usize,
     pub max_list_elements: usize,
+    /// Whether the 6 vanilla MC 1.21.1 `persistent`-only components
+    /// ([`PERSISTENT_ONLY_DATA_COMPONENTS`]) are permitted on network wire
+    /// `DataComponentPatch` codecs. Defaults to `false` (fail closed) because
+    /// vanilla MC 1.21.1 does not register `.networkSynchronized(...)` on them.
+    pub allow_persistent_only_wire_components: bool,
 }
 
 impl Default for ItemCodecLimits {
@@ -138,6 +143,7 @@ impl Default for ItemCodecLimits {
             max_total_stacks: MAX_TOTAL_STACKS,
             max_container_slots: MAX_CONTAINER_SLOTS,
             max_list_elements: MAX_LIST_ELEMENTS,
+            allow_persistent_only_wire_components: false,
         }
     }
 }
@@ -1158,6 +1164,34 @@ pub const BUILTIN_DATA_COMPONENTS: &[&str] = &[
     "minecraft:container_loot",
 ];
 
+/// The 6 built-in MC 1.21.1 `DataComponentType` entries that are `persistent`-only
+/// (do not register `.networkSynchronized(...)` in vanilla `DataComponents`).
+///
+/// By default ([`ItemCodecLimits::allow_persistent_only_wire_components`] == `false`),
+/// these are rejected on `DataComponentPatch` wire decode and encode so live play
+/// callers cannot emit components that vanilla MC 1.21.1 / NeoForge 21.1.248
+/// cannot stream-decode.
+pub const PERSISTENT_ONLY_DATA_COMPONENTS: &[&str] = &[
+    "minecraft:intangible_projectile",
+    "minecraft:map_decorations",
+    "minecraft:debug_stick_state",
+    "minecraft:recipes",
+    "minecraft:lock",
+    "minecraft:container_loot",
+];
+
+/// Returns `true` if `id` is one of the 6 vanilla MC 1.21.1 `persistent`-only
+/// data component types.
+pub fn is_persistent_only_data_component(id: &str) -> bool {
+    PERSISTENT_ONLY_DATA_COMPONENTS.contains(&id)
+}
+
+/// Returns `true` if `id` is one of the 51 built-in MC 1.21.1 `networkSynchronized`
+/// data component types.
+pub fn is_network_synchronized_builtin_component(id: &str) -> bool {
+    BUILTIN_DATA_COMPONENTS.contains(&id) && !is_persistent_only_data_component(id)
+}
+
 /// One added entry in a [`DataComponentPatch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataComponentEntry {
@@ -1363,6 +1397,19 @@ impl<'a> ComponentWireReader<'a> {
         Ok(s.to_owned())
     }
 
+    /// Reads a Minecraft `Utf8String` bounded by `max_utf16_units` UTF-16 code
+    /// units (allowing up to `max_utf16_units * 3` UTF-8 bytes on the wire).
+    pub fn read_mc_string(&mut self, max_utf16_units: usize) -> Result<String> {
+        let max_utf8_bytes = max_utf16_units
+            .checked_mul(3)
+            .ok_or(Error::Limit("item wire string"))?;
+        let s = self.read_string(max_utf8_bytes)?;
+        if s.encode_utf16().count() > max_utf16_units {
+            return Err(Error::Limit("item wire string"));
+        }
+        Ok(s)
+    }
+
     pub fn read_id(&mut self) -> Result<Id> {
         Id::parse(&self.read_string(MAX_ID)?)
     }
@@ -1468,6 +1515,19 @@ impl ComponentWireWriter {
             return Err(Error::Limit("item wire string"));
         }
         self.write_count(s.len(), max_bytes)?;
+        self.write_slice(s.as_bytes())
+    }
+
+    /// Writes a Minecraft `Utf8String` bounded by `max_utf16_units` UTF-16 code
+    /// units (allowing up to `max_utf16_units * 3` UTF-8 bytes on the wire).
+    pub fn write_mc_string(&mut self, s: &str, max_utf16_units: usize) -> Result<()> {
+        let max_utf8_bytes = max_utf16_units
+            .checked_mul(3)
+            .ok_or(Error::Limit("item wire string"))?;
+        if s.encode_utf16().count() > max_utf16_units || s.len() > max_utf8_bytes {
+            return Err(Error::Limit("item wire string"));
+        }
+        self.write_count(s.len(), max_utf8_bytes)?;
         self.write_slice(s.as_bytes())
     }
 
@@ -2137,6 +2197,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             if !seen.insert(component_type.id.clone()) {
                 return Err(Error::Duplicate(component_type.id.to_string()));
             }
+            self.ensure_wire_component_allowed(&component_type.id)?;
             let value =
                 self.decode_component_value(&component_type.id, r, depth, budget, nbt_budget)?;
             added.push(DataComponentEntry {
@@ -2156,6 +2217,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             if !self.is_supported_component_id(&component_type.id) {
                 return Err(Error::Invalid("unsupported data component type"));
             }
+            self.ensure_wire_component_allowed(&component_type.id)?;
             removed.push(component_type);
         }
 
@@ -2190,6 +2252,7 @@ impl<'a> ItemSemanticTranslator<'a> {
                     "data component value does not match component type id",
                 ));
             }
+            self.ensure_wire_component_allowed(&entry.component_type.id)?;
             let server_type_id =
                 self.translate_outbound(REGISTRY_DATA_COMPONENT_TYPE, &entry.component_type)?;
             w.write_varint(server_type_id)?;
@@ -2210,6 +2273,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             if !self.is_supported_component_id(&removed.id) {
                 return Err(Error::Invalid("unsupported data component type"));
             }
+            self.ensure_wire_component_allowed(&removed.id)?;
             let server_type_id = self.translate_outbound(REGISTRY_DATA_COMPONENT_TYPE, removed)?;
             w.write_varint(server_type_id)?;
         }
@@ -2219,6 +2283,17 @@ impl<'a> ItemSemanticTranslator<'a> {
 
     fn is_supported_component_id(&self, id: &Id) -> bool {
         BUILTIN_DATA_COMPONENTS.contains(&id.as_str()) || self.custom_codecs.get(id).is_some()
+    }
+
+    fn ensure_wire_component_allowed(&self, id: &Id) -> Result<()> {
+        if is_persistent_only_data_component(id.as_str())
+            && !self.limits.allow_persistent_only_wire_components
+        {
+            return Err(Error::Invalid(
+                "persistent-only data component is not network-synchronized",
+            ));
+        }
+        Ok(())
     }
 
     fn decode_component_value(
@@ -3342,11 +3417,11 @@ impl<'a> ItemSemanticTranslator<'a> {
     fn decode_filterable_text(
         &self,
         r: &mut ComponentWireReader<'_>,
-        max_bytes: usize,
+        max_utf16_units: usize,
     ) -> Result<FilterableText> {
-        let raw = r.read_string(max_bytes)?;
+        let raw = r.read_mc_string(max_utf16_units)?;
         let filtered = if r.read_bool()? {
-            Some(r.read_string(max_bytes)?)
+            Some(r.read_mc_string(max_utf16_units)?)
         } else {
             None
         };
@@ -3357,13 +3432,13 @@ impl<'a> ItemSemanticTranslator<'a> {
         &self,
         text: &FilterableText,
         w: &mut ComponentWireWriter,
-        max_bytes: usize,
+        max_utf16_units: usize,
     ) -> Result<()> {
-        w.write_string(&text.raw, max_bytes)?;
+        w.write_mc_string(&text.raw, max_utf16_units)?;
         match &text.filtered {
             Some(f) => {
                 w.write_bool(true)?;
-                w.write_string(f, max_bytes)
+                w.write_mc_string(f, max_utf16_units)
             }
             None => w.write_bool(false),
         }
@@ -3377,7 +3452,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         let count = r.read_count(max_pages)?;
         let mut pages = Vec::with_capacity(count);
         for _ in 0..count {
-            pages.push(self.decode_filterable_text(r, MAX_WRITABLE_BOOK_PAGE_BYTES)?);
+            pages.push(self.decode_filterable_text(r, MAX_WRITABLE_BOOK_PAGE_CHARS)?);
         }
         Ok(WritableBookContent { pages })
     }
@@ -3390,7 +3465,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         let max_pages = MAX_WRITABLE_BOOK_PAGES.min(self.limits.max_list_elements);
         w.write_count(book.pages.len(), max_pages)?;
         for page in &book.pages {
-            self.encode_filterable_text(page, w, MAX_WRITABLE_BOOK_PAGE_BYTES)?;
+            self.encode_filterable_text(page, w, MAX_WRITABLE_BOOK_PAGE_CHARS)?;
         }
         Ok(())
     }
@@ -3400,7 +3475,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         nbt_budget: &mut NbtBudget,
     ) -> Result<WrittenBookContent> {
-        let title = self.decode_filterable_text(r, MAX_WRITTEN_BOOK_TITLE_BYTES)?;
+        let title = self.decode_filterable_text(r, MAX_WRITTEN_BOOK_TITLE_CHARS)?;
         let author = r.read_string(MAX_COMPONENT_STRING_BYTES)?;
         let generation = r.read_varint()?;
         if !(0..=3).contains(&generation) {
@@ -3439,7 +3514,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         if !(0..=3).contains(&book.generation) {
             return Err(Error::Invalid("written book generation out of range"));
         }
-        self.encode_filterable_text(&book.title, w, MAX_WRITTEN_BOOK_TITLE_BYTES)?;
+        self.encode_filterable_text(&book.title, w, MAX_WRITTEN_BOOK_TITLE_CHARS)?;
         w.write_string(&book.author, MAX_COMPONENT_STRING_BYTES)?;
         w.write_varint(book.generation)?;
         w.write_count(book.pages.len(), self.limits.max_list_elements)?;
@@ -3468,10 +3543,14 @@ impl<'a> ItemSemanticTranslator<'a> {
             let ingredient = self.translate_inbound(REGISTRY_ITEM, r.read_varint()?)?;
             let item_model_index_bits = r.read_f32_finite()?;
             let override_count = r.read_count(self.limits.max_list_elements)?;
+            let mut seen_armor_mats = BTreeSet::new();
             let mut override_armor_materials = Vec::with_capacity(override_count);
             for _ in 0..override_count {
                 let armor_mat =
                     self.translate_inbound(REGISTRY_ARMOR_MATERIAL, r.read_varint()?)?;
+                if !seen_armor_mats.insert(armor_mat.id.clone()) {
+                    return Err(Error::Duplicate(armor_mat.id.to_string()));
+                }
                 let override_asset = r.read_string(MAX_COMPONENT_STRING_BYTES)?;
                 override_armor_materials.push((armor_mat, override_asset));
             }
@@ -3521,7 +3600,11 @@ impl<'a> ItemSemanticTranslator<'a> {
                 m.override_armor_materials.len(),
                 self.limits.max_list_elements,
             )?;
+            let mut seen_armor_mats = BTreeSet::new();
             for (armor_mat, override_asset) in &m.override_armor_materials {
+                if !seen_armor_mats.insert(armor_mat.id.clone()) {
+                    return Err(Error::Duplicate(armor_mat.id.to_string()));
+                }
                 let am_id = self.translate_outbound(REGISTRY_ARMOR_MATERIAL, armor_mat)?;
                 w.write_varint(am_id)?;
                 w.write_string(override_asset, MAX_COMPONENT_STRING_BYTES)?;
@@ -4160,7 +4243,7 @@ fn decode_nbt_payload(
         7 => {
             let len = decode_nbt_len(r)?;
             budget.nodes(len)?;
-            let mut values = Vec::with_capacity(len);
+            let mut values = Vec::with_capacity(len.min(r.remaining()));
             for _ in 0..len {
                 values.push(r.read_i8()?);
             }
@@ -4176,7 +4259,7 @@ fn decode_nbt_payload(
             if element_type == 0 && len > 0 {
                 return Err(Error::Invalid("non-empty TAG_End NBT list"));
             }
-            let mut values = Vec::with_capacity(len);
+            let mut values = Vec::with_capacity(len.min(r.remaining()).min(64));
             for _ in 0..len {
                 values.push(decode_nbt_payload(r, element_type, depth + 1, budget)?);
             }
@@ -4207,7 +4290,7 @@ fn decode_nbt_payload(
         11 => {
             let len = decode_nbt_len(r)?;
             budget.nodes(len)?;
-            let mut values = Vec::with_capacity(len);
+            let mut values = Vec::with_capacity(len.min(r.remaining() / 4));
             for _ in 0..len {
                 values.push(r.read_i32()?);
             }
@@ -4216,7 +4299,7 @@ fn decode_nbt_payload(
         12 => {
             let len = decode_nbt_len(r)?;
             budget.nodes(len)?;
-            let mut values = Vec::with_capacity(len);
+            let mut values = Vec::with_capacity(len.min(r.remaining() / 8));
             for _ in 0..len {
                 values.push(r.read_i64()?);
             }

@@ -31,13 +31,19 @@ into `ContentTransactionHost` (`src/content_transaction.rs`):
 - **MC 1.21.1 wire codecs (`ItemStack.OPTIONAL_STREAM_CODEC`, `ItemStack.STREAM_CODEC`, `DataComponentPatch.STREAM_CODEC`)**:
   - Covers all **57** built-in MC 1.21.1 `BuiltInRegistries.DATA_COMPONENT_TYPE`
     components (`BUILTIN_DATA_COMPONENTS`): 51 `networkSynchronized` stream
-    codecs plus the 6 `persistent`-only NBT-backed codecs
-    (`minecraft:intangible_projectile` as an empty NBT compound `0x0a 0x00`,
+    codecs (`is_network_synchronized_builtin_component`) plus the 6
+    `persistent`-only NBT-backed codecs (`PERSISTENT_ONLY_DATA_COMPONENTS`:
+    `minecraft:intangible_projectile` as an empty NBT compound `0x0a 0x00`,
     `minecraft:map_decorations`, `minecraft:debug_stick_state`,
-    `minecraft:recipes`, `minecraft:lock`, and `minecraft:container_loot`; note
-    that vanilla MC 1.21.1 does not register `.networkSynchronized(...)` on
-    these 6 types, so live peer wiring must gate or filter them on outbound
-    `DataComponentPatch` streams).
+    `minecraft:recipes`, `minecraft:lock`, and `minecraft:container_loot`).
+    Because vanilla MC 1.21.1 does not register `.networkSynchronized(...)` on
+    those 6 types, they are **rejected by default** on `DataComponentPatch`
+    wire decode and encode (`ItemCodecLimits::allow_persistent_only_wire_components = false`)
+    and require explicit opt-in.
+  - Book text fields (`minecraft:writable_book_content` pages at 1,024 and
+    `minecraft:written_book_content` titles at 32) enforce MC's UTF-16 code-unit
+    limit (`read_mc_string` / `write_mc_string`, allowing up to `N * 3` UTF-8
+    wire bytes) rather than raw UTF-8 byte length.
   - Empty stacks (`count == 0`) are accepted only in optional positions and
     rejected in non-empty positions (`bundle_contents`, `charged_projectiles`,
     `food.using_converts_to`, `decode_inbound_non_empty_item_stack`);

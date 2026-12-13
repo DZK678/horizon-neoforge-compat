@@ -6,6 +6,7 @@ use horizon_neoforge_compat::{
         PublishedRegistryTable, SupportedContentInventory, SupportedRegistrySpec,
     },
     items::{
+        is_network_synchronized_builtin_component, is_persistent_only_data_component,
         AdventureModePredicate, ArmorTrim, AttributeModifierEntry, AttributeOperation,
         BannerPatternLayer, BeeOccupant, BlockPredicate, ComponentWireReader, ComponentWireWriter,
         ContainerClick, ContainerClickType, ContainerSetContent, CustomComponentCodec,
@@ -20,10 +21,11 @@ use horizon_neoforge_compat::{
         MobEffectInstance, NonEmptyItemStack, PossibleEffect, PotionContents, ProfileProperty,
         ResolvableProfile, SetCreativeModeSlot, StatePropertyMatcher, SuspiciousStewEffect,
         ToolProperties, ToolRule, WritableBookContent, WrittenBookContent, BUILTIN_DATA_COMPONENTS,
-        REGISTRY_ARMOR_MATERIAL, REGISTRY_ATTRIBUTE, REGISTRY_BANNER_PATTERN, REGISTRY_BLOCK,
-        REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_INSTRUMENT, REGISTRY_ITEM,
-        REGISTRY_JUKEBOX_SONG, REGISTRY_MOB_EFFECT, REGISTRY_POTION, REGISTRY_SOUND_EVENT,
-        REGISTRY_TRIM_MATERIAL, REGISTRY_TRIM_PATTERN,
+        PERSISTENT_ONLY_DATA_COMPONENTS, REGISTRY_ARMOR_MATERIAL, REGISTRY_ATTRIBUTE,
+        REGISTRY_BANNER_PATTERN, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE,
+        REGISTRY_ENCHANTMENT, REGISTRY_INSTRUMENT, REGISTRY_ITEM, REGISTRY_JUKEBOX_SONG,
+        REGISTRY_MOB_EFFECT, REGISTRY_POTION, REGISTRY_SOUND_EVENT, REGISTRY_TRIM_MATERIAL,
+        REGISTRY_TRIM_PATTERN,
     },
     registry::Snapshot,
     registry_sync::RegistrySyncHost,
@@ -488,9 +490,9 @@ fn deep_nested_container_bundle_crossbow_food_and_cross_registry_round_trip() {
             added: vec![DataComponentEntry {
                 component_type: fx.local_ref(
                     REGISTRY_DATA_COMPONENT_TYPE,
-                    "minecraft:intangible_projectile",
+                    "minecraft:enchantment_glint_override",
                 ),
-                value: DataComponentValue::IntangibleProjectile,
+                value: DataComponentValue::EnchantmentGlintOverride(true),
             }],
             removed: vec![],
         },
@@ -1714,8 +1716,66 @@ fn total_stack_budget_prevents_wide_container_amplification() {
 #[test]
 fn all_57_mc_1_21_1_builtin_components_round_trip_including_newly_added_and_intangible_nbt() {
     assert_eq!(BUILTIN_DATA_COMPONENTS.len(), 57);
+    assert_eq!(PERSISTENT_ONLY_DATA_COMPONENTS.len(), 6);
+    assert_eq!(
+        BUILTIN_DATA_COMPONENTS
+            .iter()
+            .filter(|id| is_network_synchronized_builtin_component(id))
+            .count(),
+        51
+    );
+    for id in PERSISTENT_ONLY_DATA_COMPONENTS {
+        assert!(is_persistent_only_data_component(id));
+        assert!(!is_network_synchronized_builtin_component(id));
+    }
+
     let fx = PublishedFixture::build(true, &[]);
-    let tr = fx.translator(CustomComponentRegistry::new());
+    let default_tr = fx.translator(CustomComponentRegistry::new());
+
+    // Default limits fail closed on all 6 persistent-only components (added & removed)
+    for id in PERSISTENT_ONLY_DATA_COMPONENTS {
+        let removed_stack = ItemStack::NonEmpty(NonEmptyItemStack {
+            count: 1,
+            item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+            patch: DataComponentPatch {
+                added: vec![],
+                removed: vec![fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, id)],
+            },
+        });
+        assert!(matches!(
+            default_tr.encode_outbound_item_stack(&removed_stack),
+            Err(Error::Invalid(
+                "persistent-only data component is not network-synchronized"
+            ))
+        ));
+        let mut raw_removed = RawWire::default();
+        raw_removed
+            .varint(1)
+            .varint(fx.server_id(REGISTRY_ITEM, "minecraft:stone"))
+            .varint(0)
+            .varint(1)
+            .varint(fx.server_id(REGISTRY_DATA_COMPONENT_TYPE, id));
+        assert!(matches!(
+            default_tr.decode_inbound_item_stack(&raw_removed.into_vec()),
+            Err(Error::Invalid(
+                "persistent-only data component is not network-synchronized"
+            ))
+        ));
+    }
+
+    // Opt-in translator permits persistent-only wire codecs explicitly
+    let opt_in_limits = ItemCodecLimits {
+        allow_persistent_only_wire_components: true,
+        ..ItemCodecLimits::default()
+    };
+    let tr = ItemSemanticTranslator::from_endpoints(
+        1,
+        fx.lifetime.clone(),
+        opt_in_limits,
+        fx.handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .expect("opt-in translator");
 
     // Verify minecraft:intangible_projectile encodes as empty NBT compound (0x0a 0x00)
     let mut raw_intangible = RawWire::default();
@@ -2382,4 +2442,217 @@ fn non_empty_air_rejected_and_container_set_content_uses_u8_id() {
         .decode_inbound_container_set_content(&raw_content.into_vec())
         .expect("decode ContainerSetContent with container_id 200");
     assert_eq!(content_pkt.container_id, 200_u8);
+}
+
+#[test]
+fn utf16_book_limits_trim_duplicate_armor_overrides_and_truncated_nbt_arrays() {
+    let fx = PublishedFixture::build(true, &[]);
+    let tr = fx.translator(CustomComponentRegistry::new());
+
+    // 1. Written book title: 32 Cyrillic chars (64 UTF-8 bytes) and 32 CJK chars (96 UTF-8 bytes) are valid in MC 1.21.1.
+    let cjk_title = "本".repeat(32);
+    assert_eq!(cjk_title.len(), 96);
+    assert_eq!(cjk_title.encode_utf16().count(), 32);
+    let cyrillic_filtered = "К".repeat(32);
+    assert_eq!(cyrillic_filtered.len(), 64);
+    let valid_written = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(
+                    REGISTRY_DATA_COMPONENT_TYPE,
+                    "minecraft:written_book_content",
+                ),
+                value: DataComponentValue::WrittenBookContent(WrittenBookContent {
+                    title: FilterableText {
+                        raw: cjk_title,
+                        filtered: Some(cyrillic_filtered),
+                    },
+                    author: "Автор".into(),
+                    generation: 0,
+                    pages: vec![],
+                    resolved: true,
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+    let written_wire = tr
+        .encode_outbound_item_stack(&valid_written)
+        .expect("32 CJK UTF-16 code units title should encode");
+    assert_eq!(
+        tr.decode_inbound_item_stack(&written_wire).unwrap(),
+        valid_written
+    );
+
+    // 17 emoji = 34 UTF-16 code units (> 32), even though 68 UTF-8 bytes <= 96: must fail closed.
+    let too_many_utf16_emoji = "😀".repeat(17);
+    assert_eq!(too_many_utf16_emoji.encode_utf16().count(), 34);
+    let bad_written = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(
+                    REGISTRY_DATA_COMPONENT_TYPE,
+                    "minecraft:written_book_content",
+                ),
+                value: DataComponentValue::WrittenBookContent(WrittenBookContent {
+                    title: FilterableText {
+                        raw: too_many_utf16_emoji,
+                        filtered: None,
+                    },
+                    author: "author".into(),
+                    generation: 0,
+                    pages: vec![],
+                    resolved: false,
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+    assert!(matches!(
+        tr.encode_outbound_item_stack(&bad_written),
+        Err(Error::Limit("item wire string"))
+    ));
+
+    // Writable book page: 1,024 Cyrillic chars (2,048 UTF-8 bytes) passes; 1,025 fails closed.
+    let valid_page = "Б".repeat(1_024);
+    assert_eq!(valid_page.len(), 2_048);
+    let valid_writable = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(
+                    REGISTRY_DATA_COMPONENT_TYPE,
+                    "minecraft:writable_book_content",
+                ),
+                value: DataComponentValue::WritableBookContent(WritableBookContent {
+                    pages: vec![FilterableText {
+                        raw: valid_page,
+                        filtered: None,
+                    }],
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+    let writable_wire = tr
+        .encode_outbound_item_stack(&valid_writable)
+        .expect("1024 Cyrillic UTF-16 code units page should encode");
+    assert_eq!(
+        tr.decode_inbound_item_stack(&writable_wire).unwrap(),
+        valid_writable
+    );
+
+    let oversized_page = "Б".repeat(1_025);
+    let bad_writable = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(
+                    REGISTRY_DATA_COMPONENT_TYPE,
+                    "minecraft:writable_book_content",
+                ),
+                value: DataComponentValue::WritableBookContent(WritableBookContent {
+                    pages: vec![FilterableText {
+                        raw: oversized_page,
+                        filtered: None,
+                    }],
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+    assert!(matches!(
+        tr.encode_outbound_item_stack(&bad_writable),
+        Err(Error::Limit("item wire string"))
+    ));
+
+    // 2. Duplicate override_armor_materials keys in minecraft:trim must fail closed on encode and decode.
+    let iron = fx.local_ref(REGISTRY_ARMOR_MATERIAL, "minecraft:diamond");
+    let dup_trim = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:trim"),
+                value: DataComponentValue::Trim(ArmorTrim {
+                    material: HolderOrInline::Inline(InlineTrimMaterial {
+                        asset_name: "gold".into(),
+                        ingredient: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+                        item_model_index_bits: 0.6_f32.to_bits(),
+                        override_armor_materials: vec![
+                            (iron.clone(), "gold_darker".into()),
+                            (iron, "gold_alt".into()),
+                        ],
+                        description: ItemNbt::String(ItemNbtString::from_utf8("Gold").unwrap()),
+                    }),
+                    pattern: HolderOrInline::Reference(
+                        fx.local_ref(REGISTRY_TRIM_PATTERN, "minecraft:spire"),
+                    ),
+                    show_in_tooltip: true,
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+    assert!(matches!(
+        tr.encode_outbound_item_stack(&dup_trim),
+        Err(Error::Duplicate(_))
+    ));
+
+    let mut raw_dup_trim = RawWire::default();
+    raw_dup_trim
+        .varint(1)
+        .varint(fx.server_id(REGISTRY_ITEM, "minecraft:stone"))
+        .varint(1)
+        .varint(0)
+        .varint(fx.server_id(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:trim"))
+        .varint(0) // inline material
+        .string("gold")
+        .varint(fx.server_id(REGISTRY_ITEM, "minecraft:stone"))
+        .f32(0.6)
+        .varint(2)
+        .varint(fx.server_id(REGISTRY_ARMOR_MATERIAL, "minecraft:diamond"))
+        .string("gold_darker")
+        .varint(fx.server_id(REGISTRY_ARMOR_MATERIAL, "minecraft:diamond"))
+        .string("gold_alt")
+        .u8(8)
+        .nbt_string_raw("Gold")
+        .varint(fx.server_id(REGISTRY_TRIM_PATTERN, "minecraft:spire") + 1)
+        .bool(true);
+    assert!(matches!(
+        tr.decode_inbound_item_stack(&raw_dup_trim.into_vec()),
+        Err(Error::Duplicate(_))
+    ));
+
+    // 3. Truncated NBT ByteArray / List / IntArray / LongArray claiming 4,096 elements fail cleanly with Truncated.
+    for (tag_type, extra_byte) in [
+        (7_u8, None),
+        (9_u8, Some(1_u8)),
+        (11_u8, None),
+        (12_u8, None),
+    ] {
+        let mut raw = RawWire::default();
+        raw.varint(1)
+            .varint(fx.server_id(REGISTRY_ITEM, "minecraft:stone"))
+            .varint(1)
+            .varint(0)
+            .varint(fx.server_id(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:custom_data"))
+            .u8(10) // root compound
+            .u8(tag_type)
+            .nbt_string_raw("arr");
+        if let Some(elem_type) = extra_byte {
+            raw.u8(elem_type);
+        }
+        raw.i32(4_000); // claims 4,000 elements with 0 remaining bytes
+        assert!(matches!(
+            tr.decode_inbound_item_stack(&raw.into_vec()),
+            Err(Error::Truncated)
+        ));
+    }
 }
