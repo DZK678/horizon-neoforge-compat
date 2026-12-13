@@ -1136,41 +1136,6 @@ impl BlockStateTable {
         needed.max(BLOCK_INDIRECT_MAX_BITS + 1)
     }
 
-    fn is_air_server(&self, server_state_id: i32) -> Result<bool> {
-        if server_state_id < 0 {
-            return Err(Error::Invalid("negative server block state id"));
-        }
-        let (&base, &idx) = self
-            .by_server_state_base
-            .range(..=server_state_id)
-            .next_back()
-            .ok_or_else(|| Error::Missing(format!("server block state id {server_state_id}")))?;
-        let e = &self.entries[idx];
-        let server_offset = (server_state_id - base) as u32;
-        if server_offset >= e.def.state_count() {
-            return Err(Error::Missing(format!(
-                "server block state id {server_state_id}"
-            )));
-        }
-        Ok(e.def.is_air())
-    }
-
-    fn is_air_local(&self, local_state_id: u32) -> Result<bool> {
-        let (&base, &idx) = self
-            .by_local_state_base
-            .range(..=local_state_id)
-            .next_back()
-            .ok_or_else(|| Error::Missing(format!("local block state id {local_state_id}")))?;
-        let e = &self.entries[idx];
-        let local_offset = local_state_id - base;
-        if local_offset >= e.def.state_count() {
-            return Err(Error::Missing(format!(
-                "local block state id {local_state_id}"
-            )));
-        }
-        Ok(e.def.is_air())
-    }
-
     /// Translate an inbound (server -> local) block ID. Fails closed on unknown IDs.
     pub fn translate_block_inbound(&self, server_block_id: i32) -> Result<TranslatedBlock> {
         let &idx = self
@@ -1284,6 +1249,11 @@ impl BlockStateTable {
             .ok_or_else(|| Error::Missing(format!("local block state id {local_state_id}")))?;
         let e = &self.entries[idx];
         let offset = local_state_id - base;
+        if offset >= e.def.state_count() {
+            return Err(Error::Missing(format!(
+                "local block state id {local_state_id}"
+            )));
+        }
         let pairs = e
             .def
             .decode_state_offset(offset)?
@@ -2033,13 +2003,13 @@ impl LevelChunkSection {
     /// Translate this chunk section inbound (server -> local).
     ///
     /// Translates all block states through `states` and recomputes
-    /// `non_empty_block_count` from the translated states' `is_air` metadata
-    /// (failing closed if any state is unknown or unsupported). If `biomes` is
-    /// `Some`, also translates every biome entry through `biomes`.
+    /// `non_empty_block_count` from the translated states' `is_air` metadata in
+    /// a single pass (failing closed if any state is unknown or unsupported).
+    /// Biomes are translated or explicitly passed through according to `biomes`.
     pub fn translate_inbound(
         &self,
         states: &BlockStateTable,
-        biomes: Option<&PublishedRegistryTable>,
+        biomes: BiomeTranslation<'_>,
     ) -> Result<Self> {
         if self.block_states.kind() != PalettedContainerKind::BlockStates {
             return Err(Error::Invalid("chunk section block_states kind mismatch"));
@@ -2047,20 +2017,14 @@ impl LevelChunkSection {
         if self.biomes.kind() != PalettedContainerKind::Biomes {
             return Err(Error::Invalid("chunk section biomes kind mismatch"));
         }
-        if let Some(bt) = biomes {
+        if let BiomeTranslation::Table(bt) = biomes {
             validate_biome_table(bt, states.epoch(), states.lifetime())?;
         }
-        let mapped_states = self
-            .block_states
-            .translate(states.local_direct_bits(), |sid| {
-                let tr = states.translate_state_inbound(sid)?;
-                i32::try_from(tr.local_state_id)
-                    .map_err(|_| Error::Limit("local block state id exceeds i32"))
-            })?;
-        let non_empty = count_non_empty_local(&mapped_states, states)?;
+        let (mapped_states, non_empty) =
+            translate_block_states_and_count(&self.block_states, states, true)?;
         let mapped_biomes = match biomes {
-            Some(bt) => translate_biome_container(&self.biomes, bt, true)?,
-            None => self.biomes.clone(),
+            BiomeTranslation::Table(bt) => translate_biome_container(&self.biomes, bt, true)?,
+            BiomeTranslation::Passthrough => self.biomes.clone(),
         };
         Ok(Self {
             non_empty_block_count: non_empty,
@@ -2072,13 +2036,14 @@ impl LevelChunkSection {
     /// Translate this chunk section outbound (local -> server).
     ///
     /// Translates all block states through `states` and recomputes
-    /// `non_empty_block_count` from the translated states' `is_air` metadata
-    /// (failing closed if any local state is unknown or unsupported). If
-    /// `biomes` is `Some`, also translates every biome entry through `biomes`.
+    /// `non_empty_block_count` from the translated states' `is_air` metadata in
+    /// a single pass (failing closed if any local state is unknown or
+    /// unsupported). Biomes are translated or explicitly passed through
+    /// according to `biomes`.
     pub fn translate_outbound(
         &self,
         states: &BlockStateTable,
-        biomes: Option<&PublishedRegistryTable>,
+        biomes: BiomeTranslation<'_>,
     ) -> Result<Self> {
         if self.block_states.kind() != PalettedContainerKind::BlockStates {
             return Err(Error::Invalid("chunk section block_states kind mismatch"));
@@ -2086,21 +2051,14 @@ impl LevelChunkSection {
         if self.biomes.kind() != PalettedContainerKind::Biomes {
             return Err(Error::Invalid("chunk section biomes kind mismatch"));
         }
-        if let Some(bt) = biomes {
+        if let BiomeTranslation::Table(bt) = biomes {
             validate_biome_table(bt, states.epoch(), states.lifetime())?;
         }
-        let mapped_states = self
-            .block_states
-            .translate(states.server_direct_bits(), |lid| {
-                let lid_u32 =
-                    u32::try_from(lid).map_err(|_| Error::Invalid("negative local state id"))?;
-                let tr = states.translate_state_outbound(lid_u32)?;
-                Ok(tr.server_state_id)
-            })?;
-        let non_empty = count_non_empty_server(&mapped_states, states)?;
+        let (mapped_states, non_empty) =
+            translate_block_states_and_count(&self.block_states, states, false)?;
         let mapped_biomes = match biomes {
-            Some(bt) => translate_biome_container(&self.biomes, bt, false)?,
-            None => self.biomes.clone(),
+            BiomeTranslation::Table(bt) => translate_biome_container(&self.biomes, bt, false)?,
+            BiomeTranslation::Passthrough => self.biomes.clone(),
         };
         Ok(Self {
             non_empty_block_count: non_empty,
@@ -2108,6 +2066,22 @@ impl LevelChunkSection {
             biomes: mapped_biomes,
         })
     }
+}
+
+/// Explicit biome translation policy for chunk sections and columns.
+///
+/// Forces callers to either pass a live `minecraft:worldgen/biome`
+/// [`PublishedRegistryTable`] or explicitly opt into
+/// [`BiomeTranslation::Passthrough`] instead of silently passing raw biome IDs
+/// through when an `Option` is `None`.
+#[derive(Debug, Clone, Copy)]
+pub enum BiomeTranslation<'a> {
+    /// Translate every biome entry through the live published
+    /// `minecraft:worldgen/biome` table (validated for registry identity,
+    /// epoch, and `ContentLifetime`).
+    Table(&'a PublishedRegistryTable),
+    /// Explicitly leave biome container entries untranslated.
+    Passthrough,
 }
 
 fn validate_biome_table(
@@ -2149,11 +2123,129 @@ fn validate_block_entity_type_table(
     Ok(())
 }
 
-/// Translate a biome [`PalettedContainer`] using MC 1.21.1 `SECTION_BIOMES` direct
-/// bit-width derivation: `Mth.ceillog2(biome_registry.size())` (also covering the
-/// maximum translated ID when sparse/shifted local IDs exceed `len - 1`), clamped
-/// below at `BIOME_INDIRECT_MAX_BITS + 1 = 4` and failing closed above
-/// [`BIOME_DIRECT_MAX_BITS`].
+/// Translate a block-state [`PalettedContainer`] and compute its
+/// `non_empty_block_count` in a single pass without unpacking twice or
+/// repeating `BTreeMap` lookups.
+fn translate_block_states_and_count(
+    container: &PalettedContainer,
+    states: &BlockStateTable,
+    inbound: bool,
+) -> Result<(PalettedContainer, i16)> {
+    let map_state = |raw: i32| -> Result<(i32, bool)> {
+        if inbound {
+            let tr = states.translate_state_inbound(raw)?;
+            let mapped = i32::try_from(tr.local_state_id)
+                .map_err(|_| Error::Limit("local block state id exceeds i32"))?;
+            Ok((mapped, tr.is_air))
+        } else {
+            let lid = u32::try_from(raw).map_err(|_| Error::Invalid("negative local state id"))?;
+            let tr = states.translate_state_outbound(lid)?;
+            Ok((tr.server_state_id, tr.is_air))
+        }
+    };
+    match container.mode() {
+        PaletteMode::SingleValued(v) => {
+            let (mapped, is_air) = map_state(*v)?;
+            let non_empty = if is_air { 0 } else { SECTION_VOLUME as i16 };
+            Ok((
+                PalettedContainer::single(PalettedContainerKind::BlockStates, mapped)?,
+                non_empty,
+            ))
+        }
+        PaletteMode::Indirect {
+            bits_per_entry,
+            palette,
+            data,
+        } => {
+            if *bits_per_entry < BLOCK_INDIRECT_MIN_BITS
+                || *bits_per_entry > BLOCK_INDIRECT_MAX_BITS
+            {
+                return Err(Error::Invalid("invalid indirect bits_per_entry"));
+            }
+            let indices = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
+            let mut mapped_palette = Vec::with_capacity(palette.len());
+            let mut non_empty_by_slot = Vec::with_capacity(palette.len());
+            for &v in palette {
+                let (mv, is_air) = map_state(v)?;
+                if mv < 0 {
+                    return Err(Error::Invalid("negative translated palette entry"));
+                }
+                mapped_palette.push(mv);
+                non_empty_by_slot.push(!is_air);
+            }
+            let mut non_empty: i16 = 0;
+            for idx in indices {
+                let is_non_empty = *non_empty_by_slot
+                    .get(idx as usize)
+                    .ok_or(Error::Invalid("palette index out of bounds"))?;
+                if is_non_empty {
+                    non_empty += 1;
+                }
+            }
+            Ok((
+                PalettedContainer {
+                    kind: PalettedContainerKind::BlockStates,
+                    mode: PaletteMode::Indirect {
+                        bits_per_entry: *bits_per_entry,
+                        palette: mapped_palette,
+                        data: data.clone(),
+                    },
+                },
+                non_empty,
+            ))
+        }
+        PaletteMode::Direct {
+            bits_per_entry,
+            data,
+        } => {
+            let target_direct_bits = if inbound {
+                states.local_direct_bits()
+            } else {
+                states.server_direct_bits()
+            };
+            if target_direct_bits <= BLOCK_INDIRECT_MAX_BITS
+                || target_direct_bits > BLOCK_DIRECT_MAX_BITS
+            {
+                return Err(Error::Invalid("invalid target direct bits_per_entry"));
+            }
+            let raw = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
+            let mut mapped = Vec::with_capacity(SECTION_VOLUME);
+            let mut non_empty: i16 = 0;
+            for v in raw {
+                let (mv, is_air) = map_state(v as i32)?;
+                if mv < 0 {
+                    return Err(Error::Invalid("negative translated direct entry"));
+                }
+                mapped.push(mv as u32);
+                if !is_air {
+                    non_empty += 1;
+                }
+            }
+            let repacked = pack_non_spanning(&mapped, target_direct_bits)?;
+            Ok((
+                PalettedContainer {
+                    kind: PalettedContainerKind::BlockStates,
+                    mode: PaletteMode::Direct {
+                        bits_per_entry: target_direct_bits,
+                        data: repacked,
+                    },
+                },
+                non_empty,
+            ))
+        }
+    }
+}
+
+/// Translate a biome [`PalettedContainer`] respecting MC 1.21.1 `SECTION_BIOMES`
+/// direct bit-width rules:
+/// - Outbound (`!inbound`): vanilla MC 1.21.1 ignores any wire `bpe > 3` and
+///   always reads `Mth.ceillog2(biome_registry.size())` bits. When
+///   `biomes.len() <= 8` (`by_len <= 3`), a `Direct` container is repacked into
+///   `SingleValued` or `Indirect` (`1..=3` bits) so the wire layout is valid;
+///   when `biomes.len() > 8`, any server biome ID requiring more than `by_len`
+///   bits fails closed rather than emitting a mismatched direct bit width.
+/// - Inbound (`inbound`): local direct bit width covers both `biomes.len()` and
+///   shifted/sparse local biome IDs, clamped to `4..=16`.
 fn translate_biome_container(
     container: &PalettedContainer,
     biomes: &PublishedRegistryTable,
@@ -2181,7 +2273,8 @@ fn translate_biome_container(
             data,
         } => {
             let raw = unpack_non_spanning(data, BIOME_VOLUME, *bits_per_entry)?;
-            let mut mapped = Vec::with_capacity(BIOME_VOLUME);
+            let mut mapped_u32 = Vec::with_capacity(BIOME_VOLUME);
+            let mut mapped_i32 = Vec::with_capacity(BIOME_VOLUME);
             let mut max_id: u32 = 0;
             for v in raw {
                 let mv = map_biome(v as i32)?;
@@ -2192,121 +2285,52 @@ fn translate_biome_container(
                 if mv_u32 > max_id {
                     max_id = mv_u32;
                 }
-                mapped.push(mv_u32);
+                mapped_u32.push(mv_u32);
+                mapped_i32.push(mv);
             }
             let by_len = ceil_log2_u32(
                 u32::try_from(biomes.len()).map_err(|_| Error::Limit("biome registry size"))?,
             );
             let by_max = ceil_log2_u32(max_id.saturating_add(1));
-            let needed = by_len.max(by_max);
-            if needed > BIOME_DIRECT_MAX_BITS {
-                return Err(Error::Limit("biome id exceeds direct palette bit width"));
-            }
-            let target_bits = needed.max(BIOME_INDIRECT_MAX_BITS + 1);
-            let repacked = pack_non_spanning(&mapped, target_bits)?;
-            Ok(PalettedContainer {
-                kind: PalettedContainerKind::Biomes,
-                mode: PaletteMode::Direct {
-                    bits_per_entry: target_bits,
-                    data: repacked,
-                },
-            })
-        }
-    }
-}
-
-fn count_non_empty_local(container: &PalettedContainer, states: &BlockStateTable) -> Result<i16> {
-    match container.mode() {
-        PaletteMode::SingleValued(lid) => {
-            let lid_u32 =
-                u32::try_from(*lid).map_err(|_| Error::Invalid("negative local state id"))?;
-            Ok(if states.is_air_local(lid_u32)? {
-                0
+            if !inbound {
+                if biomes.len() <= (1usize << BIOME_INDIRECT_MAX_BITS) {
+                    return PalettedContainer::from_entries(
+                        PalettedContainerKind::Biomes,
+                        &mapped_i32,
+                        BIOME_INDIRECT_MAX_BITS + 1,
+                    );
+                }
+                if by_len > BIOME_DIRECT_MAX_BITS {
+                    return Err(Error::Limit("biome id exceeds direct palette bit width"));
+                }
+                if by_max > by_len {
+                    return Err(Error::Invalid(
+                        "server biome id exceeds MC 1.21.1 direct biome bit width for registry size",
+                    ));
+                }
+                let repacked = pack_non_spanning(&mapped_u32, by_len)?;
+                Ok(PalettedContainer {
+                    kind: PalettedContainerKind::Biomes,
+                    mode: PaletteMode::Direct {
+                        bits_per_entry: by_len,
+                        data: repacked,
+                    },
+                })
             } else {
-                SECTION_VOLUME as i16
-            })
-        }
-        PaletteMode::Indirect {
-            bits_per_entry,
-            palette,
-            data,
-        } => {
-            let mut non_empty_by_slot = Vec::with_capacity(palette.len());
-            for &lid in palette {
-                let lid_u32 =
-                    u32::try_from(lid).map_err(|_| Error::Invalid("negative local state id"))?;
-                non_empty_by_slot.push(!states.is_air_local(lid_u32)?);
-            }
-            let indices = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
-            let mut count: i16 = 0;
-            for idx in indices {
-                let non_empty = *non_empty_by_slot
-                    .get(idx as usize)
-                    .ok_or(Error::Invalid("palette index out of bounds"))?;
-                if non_empty {
-                    count += 1;
+                let needed = by_len.max(by_max);
+                if needed > BIOME_DIRECT_MAX_BITS {
+                    return Err(Error::Limit("biome id exceeds direct palette bit width"));
                 }
+                let target_bits = needed.max(BIOME_INDIRECT_MAX_BITS + 1);
+                let repacked = pack_non_spanning(&mapped_u32, target_bits)?;
+                Ok(PalettedContainer {
+                    kind: PalettedContainerKind::Biomes,
+                    mode: PaletteMode::Direct {
+                        bits_per_entry: target_bits,
+                        data: repacked,
+                    },
+                })
             }
-            Ok(count)
-        }
-        PaletteMode::Direct {
-            bits_per_entry,
-            data,
-        } => {
-            let raw = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
-            let mut count: i16 = 0;
-            for lid in raw {
-                if !states.is_air_local(lid)? {
-                    count += 1;
-                }
-            }
-            Ok(count)
-        }
-    }
-}
-
-fn count_non_empty_server(container: &PalettedContainer, states: &BlockStateTable) -> Result<i16> {
-    match container.mode() {
-        PaletteMode::SingleValued(sid) => Ok(if states.is_air_server(*sid)? {
-            0
-        } else {
-            SECTION_VOLUME as i16
-        }),
-        PaletteMode::Indirect {
-            bits_per_entry,
-            palette,
-            data,
-        } => {
-            let mut non_empty_by_slot = Vec::with_capacity(palette.len());
-            for &sid in palette {
-                non_empty_by_slot.push(!states.is_air_server(sid)?);
-            }
-            let indices = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
-            let mut count: i16 = 0;
-            for idx in indices {
-                let non_empty = *non_empty_by_slot
-                    .get(idx as usize)
-                    .ok_or(Error::Invalid("palette index out of bounds"))?;
-                if non_empty {
-                    count += 1;
-                }
-            }
-            Ok(count)
-        }
-        PaletteMode::Direct {
-            bits_per_entry,
-            data,
-        } => {
-            let raw = unpack_non_spanning(data, SECTION_VOLUME, *bits_per_entry)?;
-            let mut count: i16 = 0;
-            for sid in raw {
-                let sid_i32 =
-                    i32::try_from(sid).map_err(|_| Error::Limit("server block state id"))?;
-                if !states.is_air_server(sid_i32)? {
-                    count += 1;
-                }
-            }
-            Ok(count)
         }
     }
 }
@@ -2399,6 +2423,9 @@ impl<'a> NbtCursor<'a> {
                     return Err(Error::Limit("nbt nesting depth"));
                 }
                 let elem_type = self.read_u8()?;
+                if elem_type > 12 {
+                    return Err(Error::Invalid("unknown nbt list element tag id"));
+                }
                 let len = self.read_i32_be()?;
                 if len < 0 {
                     return Err(Error::Invalid("negative nbt list length"));
@@ -2600,7 +2627,7 @@ impl ChunkSectionColumn {
     pub fn translate_inbound(
         &self,
         states: &BlockStateTable,
-        biomes: Option<&PublishedRegistryTable>,
+        biomes: BiomeTranslation<'_>,
         block_entity_types: Option<&PublishedRegistryTable>,
     ) -> Result<Self> {
         if self.sections.is_empty() || self.sections.len() > MAX_CHUNK_SECTIONS {
@@ -2609,7 +2636,7 @@ impl ChunkSectionColumn {
         if self.block_entities.len() > MAX_CHUNK_BLOCK_ENTITIES {
             return Err(Error::Limit("chunk block entities"));
         }
-        if let Some(bt) = biomes {
+        if let BiomeTranslation::Table(bt) = biomes {
             validate_biome_table(bt, states.epoch(), states.lifetime())?;
         }
         if let Some(types) = block_entity_types {
@@ -2642,7 +2669,7 @@ impl ChunkSectionColumn {
     pub fn translate_outbound(
         &self,
         states: &BlockStateTable,
-        biomes: Option<&PublishedRegistryTable>,
+        biomes: BiomeTranslation<'_>,
         block_entity_types: Option<&PublishedRegistryTable>,
     ) -> Result<Self> {
         if self.sections.is_empty() || self.sections.len() > MAX_CHUNK_SECTIONS {
@@ -2651,7 +2678,7 @@ impl ChunkSectionColumn {
         if self.block_entities.len() > MAX_CHUNK_BLOCK_ENTITIES {
             return Err(Error::Limit("chunk block entities"));
         }
-        if let Some(bt) = biomes {
+        if let BiomeTranslation::Table(bt) = biomes {
             validate_biome_table(bt, states.epoch(), states.lifetime())?;
         }
         if let Some(types) = block_entity_types {
@@ -2711,6 +2738,7 @@ impl BlockUpdatePacket {
     }
 
     pub fn translate_inbound(&self, states: &BlockStateTable) -> Result<Self> {
+        self.pos.validate()?;
         let tr = states.translate_state_inbound(self.state_id)?;
         let local_id = i32::try_from(tr.local_state_id)
             .map_err(|_| Error::Limit("local block state id exceeds i32"))?;
@@ -2721,6 +2749,7 @@ impl BlockUpdatePacket {
     }
 
     pub fn translate_outbound(&self, states: &BlockStateTable) -> Result<Self> {
+        self.pos.validate()?;
         let lid =
             u32::try_from(self.state_id).map_err(|_| Error::Invalid("negative local state id"))?;
         let tr = states.translate_state_outbound(lid)?;
@@ -2819,8 +2848,17 @@ impl SectionBlocksUpdatePacket {
     }
 
     pub fn translate_inbound(&self, states: &BlockStateTable) -> Result<Self> {
+        self.section_pos.encode_packed()?;
+        if self.updates.len() > MAX_SECTION_BLOCK_UPDATES {
+            return Err(Error::Limit("section block updates"));
+        }
         let mut updates = Vec::with_capacity(self.updates.len());
         for u in &self.updates {
+            if u.local_x > 15 || u.local_y > 15 || u.local_z > 15 {
+                return Err(Error::Invalid(
+                    "section block local coordinate out of 0..16",
+                ));
+            }
             let tr = states.translate_state_inbound(u.state_id)?;
             let local_id = i32::try_from(tr.local_state_id)
                 .map_err(|_| Error::Limit("local block state id exceeds i32"))?;
@@ -2838,8 +2876,17 @@ impl SectionBlocksUpdatePacket {
     }
 
     pub fn translate_outbound(&self, states: &BlockStateTable) -> Result<Self> {
+        self.section_pos.encode_packed()?;
+        if self.updates.len() > MAX_SECTION_BLOCK_UPDATES {
+            return Err(Error::Limit("section block updates"));
+        }
         let mut updates = Vec::with_capacity(self.updates.len());
         for u in &self.updates {
+            if u.local_x > 15 || u.local_y > 15 || u.local_z > 15 {
+                return Err(Error::Invalid(
+                    "section block local coordinate out of 0..16",
+                ));
+            }
             let lid =
                 u32::try_from(u.state_id).map_err(|_| Error::Invalid("negative local state id"))?;
             let tr = states.translate_state_outbound(lid)?;
@@ -2899,6 +2946,7 @@ impl BlockEventPacket {
     }
 
     pub fn translate_inbound(&self, states: &BlockStateTable) -> Result<Self> {
+        self.pos.validate()?;
         let tr = states.translate_block_inbound(self.block_id)?;
         let local_id = i32::try_from(tr.local_block_id)
             .map_err(|_| Error::Limit("local block id exceeds i32"))?;
@@ -2911,6 +2959,7 @@ impl BlockEventPacket {
     }
 
     pub fn translate_outbound(&self, states: &BlockStateTable) -> Result<Self> {
+        self.pos.validate()?;
         let lid =
             u32::try_from(self.block_id).map_err(|_| Error::Invalid("negative local block id"))?;
         let tr = states.translate_block_outbound(lid)?;
@@ -2963,6 +3012,7 @@ impl BlockEntityDataPacket {
     }
 
     pub fn translate_inbound(&self, types: &PublishedRegistryTable) -> Result<Self> {
+        self.pos.validate()?;
         validate_block_entity_type_registry(types)?;
         validate_nbt_payload(&self.nbt)?;
         let tr = types.translate_inbound(self.block_entity_type)?;
@@ -2976,6 +3026,7 @@ impl BlockEntityDataPacket {
     }
 
     pub fn translate_outbound(&self, types: &PublishedRegistryTable) -> Result<Self> {
+        self.pos.validate()?;
         validate_block_entity_type_registry(types)?;
         validate_nbt_payload(&self.nbt)?;
         let lid = u32::try_from(self.block_entity_type)
@@ -3247,12 +3298,38 @@ impl BlockPathConsumer {
         local_packet.translate_outbound(table)?.encode()
     }
 
+    pub fn translate_block_entity_data_inbound(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+        wire_bytes: &[u8],
+        block_entity_types: &PublishedRegistryTable,
+    ) -> Result<BlockEntityDataPacket> {
+        let table = self.require_table(PacketDirection::Inbound, epoch, lifetime)?;
+        validate_block_entity_type_table(block_entity_types, table.epoch(), table.lifetime())?;
+        BlockEntityDataPacket::decode(wire_bytes)?.translate_inbound(block_entity_types)
+    }
+
+    pub fn translate_block_entity_data_outbound(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+        local_packet: &BlockEntityDataPacket,
+        block_entity_types: &PublishedRegistryTable,
+    ) -> Result<Vec<u8>> {
+        let table = self.require_table(PacketDirection::Outbound, epoch, lifetime)?;
+        validate_block_entity_type_table(block_entity_types, table.epoch(), table.lifetime())?;
+        local_packet
+            .translate_outbound(block_entity_types)?
+            .encode()
+    }
+
     pub fn translate_chunk_section_inbound(
         &self,
         epoch: u64,
         lifetime: &ContentLifetime,
         wire_bytes: &[u8],
-        biomes: Option<&PublishedRegistryTable>,
+        biomes: BiomeTranslation<'_>,
     ) -> Result<LevelChunkSection> {
         let table = self.require_table(PacketDirection::Inbound, epoch, lifetime)?;
         LevelChunkSection::decode(wire_bytes)?.translate_inbound(table, biomes)
@@ -3263,7 +3340,7 @@ impl BlockPathConsumer {
         epoch: u64,
         lifetime: &ContentLifetime,
         local_section: &LevelChunkSection,
-        biomes: Option<&PublishedRegistryTable>,
+        biomes: BiomeTranslation<'_>,
     ) -> Result<Vec<u8>> {
         let table = self.require_table(PacketDirection::Outbound, epoch, lifetime)?;
         local_section.translate_outbound(table, biomes)?.encode()
@@ -3274,7 +3351,7 @@ impl BlockPathConsumer {
         epoch: u64,
         lifetime: &ContentLifetime,
         column: &ChunkSectionColumn,
-        biomes: Option<&PublishedRegistryTable>,
+        biomes: BiomeTranslation<'_>,
         block_entity_types: Option<&PublishedRegistryTable>,
     ) -> Result<ChunkSectionColumn> {
         let table = self.require_table(PacketDirection::Inbound, epoch, lifetime)?;
@@ -3286,7 +3363,7 @@ impl BlockPathConsumer {
         epoch: u64,
         lifetime: &ContentLifetime,
         local_column: &ChunkSectionColumn,
-        biomes: Option<&PublishedRegistryTable>,
+        biomes: BiomeTranslation<'_>,
         block_entity_types: Option<&PublishedRegistryTable>,
     ) -> Result<ChunkSectionColumn> {
         let table = self.require_table(PacketDirection::Outbound, epoch, lifetime)?;

@@ -1,14 +1,14 @@
 use horizon_neoforge_compat::{
     blocks::{
-        BlockCatalog, BlockDefinition, BlockEntityDataPacket, BlockEventPacket, BlockFace,
-        BlockPathConsumer, BlockPos, BlockProperty, BlockStateTable, BlockUpdatePacket,
+        BiomeTranslation, BlockCatalog, BlockDefinition, BlockEntityDataPacket, BlockEventPacket,
+        BlockFace, BlockPathConsumer, BlockPos, BlockProperty, BlockStateTable, BlockUpdatePacket,
         ChunkBlockEntity, ChunkSectionColumn, Hand, LevelChunkSection, PaletteMode,
         PalettedContainer, PalettedContainerKind, PlayerActionStatus, PlayerBlockActionPacket,
         SectionBlockUpdate, SectionBlocksUpdatePacket, SectionPos, ServerBlockStateLayout,
         ServerStateLayout, SharedBlockPathConsumer, UseItemOnPacket, BIOME_VOLUME,
         BLOCK_DIRECT_MAX_BITS, BLOCK_POS_XZ_MAX, BLOCK_POS_XZ_MIN, BLOCK_POS_Y_MAX,
-        BLOCK_POS_Y_MIN, SECTION_POS_XZ_MAX, SECTION_POS_XZ_MIN, SECTION_POS_Y_MAX,
-        SECTION_POS_Y_MIN, SECTION_VOLUME,
+        BLOCK_POS_Y_MIN, MAX_SECTION_BLOCK_UPDATES, SECTION_POS_XZ_MAX, SECTION_POS_XZ_MIN,
+        SECTION_POS_Y_MAX, SECTION_POS_Y_MIN, SECTION_VOLUME,
     },
     codec::Id,
     content_transaction::{
@@ -634,7 +634,14 @@ fn direct_palette_retargets_bit_width_between_server_and_local_state_ranges() {
 
     // Inbound translates 9-bit server Direct -> 13-bit local Direct.
     let local_section = inbound
-        .with_consumer(|c| c.translate_chunk_section_inbound(epoch, &lifetime, &server_wire, None))
+        .with_consumer(|c| {
+            c.translate_chunk_section_inbound(
+                epoch,
+                &lifetime,
+                &server_wire,
+                BiomeTranslation::Passthrough,
+            )
+        })
         .unwrap();
     match local_section.block_states.mode() {
         PaletteMode::Direct { bits_per_entry, .. } => assert_eq!(*bits_per_entry, 13),
@@ -650,7 +657,12 @@ fn direct_palette_retargets_bit_width_between_server_and_local_state_ranges() {
     // Outbound translates 13-bit local Direct -> 9-bit server Direct and round-trips every cell!
     let roundtrip_wire = outbound
         .with_consumer(|c| {
-            c.translate_chunk_section_outbound(epoch, &lifetime, &local_section, None)
+            c.translate_chunk_section_outbound(
+                epoch,
+                &lifetime,
+                &local_section,
+                BiomeTranslation::Passthrough,
+            )
         })
         .unwrap();
     let roundtrip_section = LevelChunkSection::decode(&roundtrip_wire).unwrap();
@@ -683,7 +695,7 @@ fn direct_palette_retargets_bit_width_between_server_and_local_state_ranges() {
             epoch,
             &lifetime,
             &bad_wire,
-            None
+            BiomeTranslation::Passthrough,
         )),
         Err(Error::Missing(_))
     ));
@@ -860,7 +872,7 @@ fn chunk_column_biomes_and_block_entities_translate_both_ways_and_fail_closed() 
                 epoch,
                 &lifetime,
                 &decoded_col,
-                Some(biome_table),
+                BiomeTranslation::Table(biome_table),
                 Some(be_table),
             )
         })
@@ -882,7 +894,7 @@ fn chunk_column_biomes_and_block_entities_translate_both_ways_and_fail_closed() 
                 epoch,
                 &lifetime,
                 &local_col,
-                Some(biome_table),
+                BiomeTranslation::Table(biome_table),
                 Some(be_table),
             )
         })
@@ -896,7 +908,7 @@ fn chunk_column_biomes_and_block_entities_translate_both_ways_and_fail_closed() 
                 epoch,
                 &lifetime,
                 &decoded_col,
-                Some(biome_table),
+                BiomeTranslation::Table(biome_table),
                 None,
             )
         }),
@@ -1316,7 +1328,12 @@ fn unreferenced_unsupported_palette_entry_and_partial_chunk_failure_fail_closed(
 
     assert!(matches!(
         f.inbound
-            .with_consumer(|c| c.translate_chunk_section_inbound(epoch, &f.lifetime, &wire, None)),
+            .with_consumer(|c| c.translate_chunk_section_inbound(
+                epoch,
+                &f.lifetime,
+                &wire,
+                BiomeTranslation::Passthrough
+            )),
         Err(Error::Missing(_))
     ));
 
@@ -1343,8 +1360,8 @@ fn unreferenced_unsupported_palette_entry_and_partial_chunk_failure_fail_closed(
                 epoch,
                 &f.lifetime,
                 &col,
+                BiomeTranslation::Passthrough,
                 None,
-                None
             )),
         Err(Error::Missing(_))
     ));
@@ -1609,7 +1626,12 @@ fn direct_biome_palette_computes_exact_bit_width() {
     let wire_in = server_sec.encode().unwrap();
     let local_sec = in_c
         .with_consumer(|c| {
-            c.translate_chunk_section_inbound(epoch, &lifetime, &wire_in, Some(biome_table))
+            c.translate_chunk_section_inbound(
+                epoch,
+                &lifetime,
+                &wire_in,
+                BiomeTranslation::Table(biome_table),
+            )
         })
         .unwrap();
     match local_sec.biomes.mode() {
@@ -1631,7 +1653,12 @@ fn direct_biome_palette_computes_exact_bit_width() {
 
     let wire_out = out_c
         .with_consumer(|c| {
-            c.translate_chunk_section_outbound(epoch, &lifetime, &local_sec, Some(biome_table))
+            c.translate_chunk_section_outbound(
+                epoch,
+                &lifetime,
+                &local_sec,
+                BiomeTranslation::Table(biome_table),
+            )
         })
         .unwrap();
     let roundtrip = LevelChunkSection::decode(&wire_out).unwrap();
@@ -1728,7 +1755,12 @@ fn direct_biome_palette_computes_exact_bit_width() {
 
     let local_sec2 = in_c2
         .with_consumer(|c| {
-            c.translate_chunk_section_inbound(epoch2, &lifetime2, &wire_in, Some(biome_table2))
+            c.translate_chunk_section_inbound(
+                epoch2,
+                &lifetime2,
+                &wire_in,
+                BiomeTranslation::Table(biome_table2),
+            )
         })
         .unwrap();
     match local_sec2.biomes.mode() {
@@ -1737,7 +1769,12 @@ fn direct_biome_palette_computes_exact_bit_width() {
     }
     let wire_out2 = out_c2
         .with_consumer(|c| {
-            c.translate_chunk_section_outbound(epoch2, &lifetime2, &local_sec2, Some(biome_table2))
+            c.translate_chunk_section_outbound(
+                epoch2,
+                &lifetime2,
+                &local_sec2,
+                BiomeTranslation::Table(biome_table2),
+            )
         })
         .unwrap();
     let roundtrip2 = LevelChunkSection::decode(&wire_out2).unwrap();
@@ -1915,7 +1952,7 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &wire_sec,
-            Some(be_a2)
+            BiomeTranslation::Table(be_a2),
         )),
         Err(Error::Invalid(_))
     ));
@@ -1924,7 +1961,7 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &sec,
-            Some(be_a2)
+            BiomeTranslation::Table(be_a2),
         )),
         Err(Error::Invalid(_))
     ));
@@ -1933,8 +1970,8 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &col,
+            BiomeTranslation::Table(biome_a2),
             Some(biome_a2),
-            Some(biome_a2)
         )),
         Err(Error::Invalid(_))
     ));
@@ -1966,7 +2003,7 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &wire_sec,
-            Some(biome_a1)
+            BiomeTranslation::Table(biome_a1),
         )),
         Err(Error::State(_))
     ));
@@ -1975,7 +2012,7 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &sec,
-            Some(biome_a1)
+            BiomeTranslation::Table(biome_a1),
         )),
         Err(Error::State(_))
     ));
@@ -1984,8 +2021,8 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &col,
-            Some(biome_a2),
-            Some(be_a1)
+            BiomeTranslation::Table(biome_a2),
+            Some(be_a1),
         )),
         Err(Error::State(_))
     ));
@@ -1995,8 +2032,8 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &col_empty_be,
-            Some(biome_a2),
-            Some(be_a1)
+            BiomeTranslation::Table(biome_a2),
+            Some(be_a1),
         )),
         Err(Error::State(_))
     ));
@@ -2007,7 +2044,7 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &wire_sec,
-            Some(biome_b2)
+            BiomeTranslation::Table(biome_b2),
         )),
         Err(Error::State(_))
     ));
@@ -2016,8 +2053,8 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &col,
-            Some(biome_a2),
-            Some(be_b2)
+            BiomeTranslation::Table(biome_a2),
+            Some(be_b2),
         )),
         Err(Error::State(_))
     ));
@@ -2028,8 +2065,8 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &col,
-            Some(biome_a2),
-            Some(be_a2)
+            BiomeTranslation::Table(biome_a2),
+            Some(be_a2),
         ))
         .is_ok());
     assert!(out_a
@@ -2037,8 +2074,8 @@ fn auxiliary_biome_and_block_entity_tables_enforce_registry_epoch_and_lifetime()
             epoch_a2,
             &lifetime_a,
             &col,
-            Some(biome_a2),
-            Some(be_a2)
+            BiomeTranslation::Table(biome_a2),
+            Some(be_a2),
         ))
         .is_ok());
 }
@@ -2261,11 +2298,779 @@ fn network_nbt_structural_validation_indirect_block_min_bits_and_section_kind_gu
         biomes: PalettedContainer::single(PalettedContainerKind::BlockStates, 0).unwrap(),
     };
     assert!(matches!(
-        swapped_kinds.translate_inbound(&table, None),
+        swapped_kinds.translate_inbound(&table, BiomeTranslation::Passthrough),
         Err(Error::Invalid(_))
     ));
     assert!(matches!(
-        swapped_kinds.translate_outbound(&table, None),
+        swapped_kinds.translate_outbound(&table, BiomeTranslation::Passthrough),
         Err(Error::Invalid(_))
+    ));
+}
+
+// ============================================================================
+// 19. Empty TAG_List rejects invalid element tag IDs
+// ============================================================================
+
+#[test]
+fn nbt_empty_list_rejects_invalid_element_tag_id() {
+    // Compound { "x": TAG_List(elem_type=0xff, len=0) }
+    let bad_empty_list = vec![
+        0x0a, // TAG_Compound
+        0x09, // TAG_List
+        0x00, 0x01, b'x', // name "x"
+        0xff, // invalid element tag ID
+        0x00, 0x00, 0x00, 0x00, // len = 0
+        0x00, // TAG_End
+    ];
+    assert!(matches!(
+        ChunkBlockEntity::new(0, 0, 0, 0, bad_empty_list),
+        Err(Error::Invalid(_))
+    ));
+
+    // Compound { "x": TAG_List(elem_type=13, len=0) }
+    let bad_tag_13 = vec![
+        0x0a, 0x09, 0x00, 0x01, b'x', 13, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    assert!(matches!(
+        ChunkBlockEntity::new(0, 0, 0, 0, bad_tag_13),
+        Err(Error::Invalid(_))
+    ));
+
+    // Empty TAG_List with TAG_End (0) or TAG_String (8) is valid.
+    for valid_elem in [0u8, 8u8] {
+        let valid_empty_list = vec![
+            0x0a, 0x09, 0x00, 0x01, b'x', valid_elem, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        assert!(ChunkBlockEntity::new(0, 0, 0, 0, valid_empty_list).is_ok());
+    }
+}
+
+// ============================================================================
+// 20. Outbound Direct biome palette: <= 8 biomes repacks; sparse > 8 fails closed
+// ============================================================================
+
+#[test]
+fn outbound_direct_biome_palette_handles_small_registry_repack_and_sparse_id_fail_closed() {
+    let catalog = sample_catalog();
+    let biome_domain = ContentDomain::Custom(id("minecraft:worldgen/biome"));
+
+    // Case A: 6 biomes (<= 8) -> outbound Direct repacks to Indirect (<= 3 bits).
+    let lt = ContentLifetime::baseline(1, "small-biomes").unwrap();
+    let in_path = path(ContentDomain::Block, PacketDirection::Inbound, "play/in");
+    let out_path = path(ContentDomain::Block, PacketDirection::Outbound, "play/out");
+    let b_in = path(biome_domain.clone(), PacketDirection::Inbound, "biome/in");
+    let b_out = path(biome_domain.clone(), PacketDirection::Outbound, "biome/out");
+
+    let mut biome_entries = Vec::new();
+    let mut server_biomes = Vec::new();
+    for i in 0..6u32 {
+        let name = format!("minecraft:small_biome_{i}");
+        biome_entries.push(
+            ContentEntrySpec::both_ways(&name, 100 + i, 500 + u64::from(i), "biome").unwrap(),
+        );
+        server_biomes.push((i as i32, name));
+    }
+    let inv = SupportedContentInventory::new(
+        lt.clone(),
+        ContentTransactionLimits::default(),
+        vec![
+            SupportedRegistrySpec::new(
+                ContentDomain::Block,
+                true,
+                [in_path.clone(), out_path.clone()],
+                catalog
+                    .blocks()
+                    .iter()
+                    .map(|d| d.to_content_entry_spec("blocks").unwrap())
+                    .collect::<Vec<_>>(),
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                biome_domain.clone(),
+                true,
+                [b_in.clone(), b_out.clone()],
+                biome_entries,
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let in_c = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            in_path,
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let out_c = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            out_path,
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let host = ContentTransactionHost::new(
+        inv,
+        vec![
+            Box::new(in_c.clone()),
+            Box::new(out_c.clone()),
+            Box::new(PacketPathEndpoint::new(b_in)),
+            Box::new(PacketPathEndpoint::new(b_out)),
+        ],
+    )
+    .unwrap();
+    let mut sync = RegistrySync::new(1, host, SyncLimits::default()).unwrap();
+    sync.start(&start_bytes(&[
+        "minecraft:block",
+        "minecraft:worldgen/biome",
+    ]))
+    .unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "minecraft:block",
+        &[
+            (0, "minecraft:air"),
+            (1, "minecraft:stone"),
+            (2, "minecraft:oak_stairs"),
+            (3, "modid:brass_valve"),
+        ],
+        &[],
+    ))
+    .unwrap();
+    let server_biome_refs: Vec<(i32, &str)> = server_biomes
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    sync.snapshot(&snapshot_bytes(
+        "minecraft:worldgen/biome",
+        &server_biome_refs,
+        &[],
+    ))
+    .unwrap();
+    let _ = sync.complete(&completed_bytes()).unwrap();
+    let epoch = sync.host().active_snapshot().unwrap().epoch();
+    let biome_table = sync
+        .host()
+        .active_snapshot()
+        .unwrap()
+        .table(&id("minecraft:worldgen/biome"))
+        .unwrap();
+
+    // Construct a local section with a Direct 7-bit biome container holding local IDs 100..106.
+    let local_biome_cells: Vec<i32> = (0..BIOME_VOLUME).map(|i| 100 + (i as i32 % 6)).collect();
+    let direct_local_biomes = {
+        let mut data = vec![0u64; BIOME_VOLUME.div_ceil(64 / 7)];
+        let vpl = 64 / 7;
+        for (i, &val) in local_biome_cells.iter().enumerate() {
+            data[i / vpl] |= (val as u64) << ((i % vpl) * 7);
+        }
+        let mut wire = vec![7u8, data.len() as u8];
+        for word in data {
+            wire.extend_from_slice(&word.to_be_bytes());
+        }
+        PalettedContainer::decode(&wire, PalettedContainerKind::Biomes).unwrap()
+    };
+    let local_sec = LevelChunkSection {
+        non_empty_block_count: 0,
+        block_states: PalettedContainer::single(PalettedContainerKind::BlockStates, 100).unwrap(),
+        biomes: direct_local_biomes,
+    };
+    let wire_out = out_c
+        .with_consumer(|c| {
+            c.translate_chunk_section_outbound(
+                epoch,
+                &lt,
+                &local_sec,
+                BiomeTranslation::Table(biome_table),
+            )
+        })
+        .unwrap();
+    let dec_out = LevelChunkSection::decode(&wire_out).unwrap();
+    match dec_out.biomes.mode() {
+        PaletteMode::Indirect { bits_per_entry, .. } => {
+            assert!((1..=3).contains(bits_per_entry));
+        }
+        other => panic!("expected Indirect repacking for <= 8 biomes, got {other:?}"),
+    }
+    let expected_server_biomes: Vec<i32> = (0..BIOME_VOLUME).map(|i| (i as i32) % 6).collect();
+    assert_eq!(dec_out.biomes.unpack_all().unwrap(), expected_server_biomes);
+    // Round-trip back inbound.
+    let back_local = in_c
+        .with_consumer(|c| {
+            c.translate_chunk_section_inbound(
+                epoch,
+                &lt,
+                &wire_out,
+                BiomeTranslation::Table(biome_table),
+            )
+        })
+        .unwrap();
+    assert_eq!(back_local.biomes.unpack_all().unwrap(), local_biome_cells);
+
+    // Case B: 12 biomes (> 8, ceillog2(12) = 4) with sparse server ID 20 (needs 5 bits > 4)
+    // must fail closed on outbound Direct biome translation.
+    let lt2 = ContentLifetime::baseline(2, "sparse-biomes").unwrap();
+    let in_path2 = path(ContentDomain::Block, PacketDirection::Inbound, "play/in2");
+    let b_in2 = path(biome_domain.clone(), PacketDirection::Inbound, "biome/in2");
+    let out_path2 = path(ContentDomain::Block, PacketDirection::Outbound, "play/out2");
+    let b_out2 = path(
+        biome_domain.clone(),
+        PacketDirection::Outbound,
+        "biome/out2",
+    );
+    let mut sparse_entries = Vec::new();
+    let mut sparse_server_biomes = Vec::new();
+    for i in 0..12u32 {
+        let name = format!("minecraft:sparse_biome_{i}");
+        sparse_entries.push(
+            ContentEntrySpec::both_ways(&name, 200 + i, 600 + u64::from(i), "biome").unwrap(),
+        );
+        let sid = if i == 11 { 20 } else { i as i32 };
+        sparse_server_biomes.push((sid, name));
+    }
+    let inv2 = SupportedContentInventory::new(
+        lt2.clone(),
+        ContentTransactionLimits::default(),
+        vec![
+            SupportedRegistrySpec::new(
+                ContentDomain::Block,
+                true,
+                [in_path2.clone(), out_path2.clone()],
+                catalog
+                    .blocks()
+                    .iter()
+                    .map(|d| d.to_content_entry_spec("blocks").unwrap())
+                    .collect::<Vec<_>>(),
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                biome_domain,
+                true,
+                [b_in2.clone(), b_out2.clone()],
+                sparse_entries,
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let out_c2 = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            out_path2,
+            catalog,
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap(),
+    );
+    let host2 = ContentTransactionHost::new(
+        inv2,
+        vec![
+            Box::new(PacketPathEndpoint::new(in_path2)),
+            Box::new(out_c2.clone()),
+            Box::new(PacketPathEndpoint::new(b_in2)),
+            Box::new(PacketPathEndpoint::new(b_out2)),
+        ],
+    )
+    .unwrap();
+    let mut sync2 = RegistrySync::new(2, host2, SyncLimits::default()).unwrap();
+    sync2
+        .start(&start_bytes(&[
+            "minecraft:block",
+            "minecraft:worldgen/biome",
+        ]))
+        .unwrap();
+    sync2
+        .snapshot(&snapshot_bytes(
+            "minecraft:block",
+            &[
+                (0, "minecraft:air"),
+                (1, "minecraft:stone"),
+                (2, "minecraft:oak_stairs"),
+                (3, "modid:brass_valve"),
+            ],
+            &[],
+        ))
+        .unwrap();
+    let sparse_refs: Vec<(i32, &str)> = sparse_server_biomes
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect();
+    sync2
+        .snapshot(&snapshot_bytes(
+            "minecraft:worldgen/biome",
+            &sparse_refs,
+            &[],
+        ))
+        .unwrap();
+    let _ = sync2.complete(&completed_bytes()).unwrap();
+    let snap2 = sync2.host().active_snapshot().unwrap();
+    let sparse_biome_table = snap2.table(&id("minecraft:worldgen/biome")).unwrap();
+
+    let local_sparse_cells: Vec<i32> = (0..BIOME_VOLUME).map(|i| 200 + (i as i32 % 12)).collect();
+    let direct_sparse = {
+        let mut data = vec![0u64; BIOME_VOLUME.div_ceil(64 / 8)];
+        let vpl = 64 / 8;
+        for (i, &val) in local_sparse_cells.iter().enumerate() {
+            data[i / vpl] |= (val as u64) << ((i % vpl) * 8);
+        }
+        let mut wire = vec![8u8, data.len() as u8];
+        for word in data {
+            wire.extend_from_slice(&word.to_be_bytes());
+        }
+        PalettedContainer::decode(&wire, PalettedContainerKind::Biomes).unwrap()
+    };
+    let local_sec2 = LevelChunkSection {
+        non_empty_block_count: 0,
+        block_states: PalettedContainer::single(PalettedContainerKind::BlockStates, 100).unwrap(),
+        biomes: direct_sparse,
+    };
+    assert!(matches!(
+        out_c2.with_consumer(|c| {
+            c.translate_chunk_section_outbound(
+                snap2.epoch(),
+                &lt2,
+                &local_sec2,
+                BiomeTranslation::Table(sparse_biome_table),
+            )
+        }),
+        Err(Error::Invalid(_))
+    ));
+}
+
+// ============================================================================
+// 21. BlockPathConsumer::translate_block_entity_data_{inbound,outbound}
+// ============================================================================
+
+#[test]
+fn block_path_consumer_block_entity_data_enforces_direction_epoch_lifetime_and_registry() {
+    let catalog = sample_catalog();
+    let make_sync = |epoch: u64, lifetime: ContentLifetime| {
+        let blk_in = path(ContentDomain::Block, PacketDirection::Inbound, "blocks:in");
+        let blk_out = path(
+            ContentDomain::Block,
+            PacketDirection::Outbound,
+            "blocks:out",
+        );
+        let be_domain = ContentDomain::Custom(id("minecraft:block_entity_type"));
+        let be_in = path(be_domain.clone(), PacketDirection::Inbound, "be:in");
+        let be_out = path(be_domain.clone(), PacketDirection::Outbound, "be:out");
+        let biome_domain = ContentDomain::Custom(id("minecraft:worldgen/biome"));
+        let biome_in = path(biome_domain.clone(), PacketDirection::Inbound, "biome:in");
+        let biome_out = path(biome_domain.clone(), PacketDirection::Outbound, "biome:out");
+
+        let inv = SupportedContentInventory::new(
+            lifetime,
+            ContentTransactionLimits::default(),
+            vec![
+                SupportedRegistrySpec::new(
+                    ContentDomain::Block,
+                    true,
+                    [blk_in.clone(), blk_out.clone()],
+                    catalog
+                        .blocks()
+                        .iter()
+                        .map(|d| d.to_content_entry_spec("blocks").unwrap())
+                        .collect::<Vec<_>>(),
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+                SupportedRegistrySpec::new(
+                    be_domain,
+                    true,
+                    [be_in.clone(), be_out.clone()],
+                    vec![
+                        ContentEntrySpec::both_ways("modid:brass_valve_be", 77, 902, "be").unwrap(),
+                    ],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+                SupportedRegistrySpec::new(
+                    biome_domain,
+                    true,
+                    [biome_in.clone(), biome_out.clone()],
+                    vec![
+                        ContentEntrySpec::both_ways("minecraft:plains", 10, 901, "biome").unwrap(),
+                    ],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let in_c = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                blk_in,
+                catalog.clone(),
+                ServerStateLayout::ContiguousByServerBlockId,
+            )
+            .unwrap(),
+        );
+        let out_c = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                blk_out,
+                catalog.clone(),
+                ServerStateLayout::ContiguousByServerBlockId,
+            )
+            .unwrap(),
+        );
+        let host = ContentTransactionHost::new(
+            inv,
+            vec![
+                Box::new(in_c.clone()),
+                Box::new(out_c.clone()),
+                Box::new(PacketPathEndpoint::new(be_in)),
+                Box::new(PacketPathEndpoint::new(be_out)),
+                Box::new(PacketPathEndpoint::new(biome_in)),
+                Box::new(PacketPathEndpoint::new(biome_out)),
+            ],
+        )
+        .unwrap();
+        let sync = RegistrySync::new(epoch, host, SyncLimits::default()).unwrap();
+        (sync, in_c, out_c)
+    };
+
+    let publish_once = |sync: &mut RegistrySync<ContentTransactionHost>| {
+        sync.start(&start_bytes(&[
+            "minecraft:block",
+            "minecraft:block_entity_type",
+            "minecraft:worldgen/biome",
+        ]))
+        .unwrap();
+        sync.snapshot(&snapshot_bytes(
+            "minecraft:block",
+            &[
+                (0, "minecraft:air"),
+                (1, "minecraft:stone"),
+                (2, "minecraft:oak_stairs"),
+                (3, "modid:brass_valve"),
+            ],
+            &[],
+        ))
+        .unwrap();
+        sync.snapshot(&snapshot_bytes(
+            "minecraft:block_entity_type",
+            &[(5, "modid:brass_valve_be")],
+            &[],
+        ))
+        .unwrap();
+        sync.snapshot(&snapshot_bytes(
+            "minecraft:worldgen/biome",
+            &[(0, "minecraft:plains")],
+            &[],
+        ))
+        .unwrap();
+        let _ = sync.complete(&completed_bytes()).unwrap();
+    };
+
+    let lt_a = ContentLifetime::baseline(1, "be-a").unwrap();
+    let (mut sync_a, in_a, out_a) = make_sync(1, lt_a.clone());
+    publish_once(&mut sync_a);
+    let stale_be = sync_a
+        .host()
+        .active_snapshot()
+        .unwrap()
+        .table(&id("minecraft:block_entity_type"))
+        .unwrap()
+        .clone();
+
+    // Advance to epoch 2 on the same lifetime A.
+    let (mut sync_a2, in_a2, out_a2) = make_sync(2, lt_a.clone());
+    publish_once(&mut sync_a2);
+    let snap2 = sync_a2.host().active_snapshot().unwrap();
+    let ep2 = snap2.epoch();
+    let live_be = snap2.table(&id("minecraft:block_entity_type")).unwrap();
+    let wrong_reg = snap2.table(&id("minecraft:worldgen/biome")).unwrap();
+
+    // Separate lifetime B at the same epoch 2.
+    let lt_b = ContentLifetime::baseline(2, "be-b").unwrap();
+    let (mut sync_b, _, _) = make_sync(2, lt_b);
+    publish_once(&mut sync_b);
+    let wrong_lt_be = sync_b
+        .host()
+        .active_snapshot()
+        .unwrap()
+        .table(&id("minecraft:block_entity_type"))
+        .unwrap()
+        .clone();
+
+    let server_pkt = BlockEntityDataPacket {
+        pos: BlockPos::new(10, 64, -5).unwrap(),
+        block_entity_type: 5,
+        nbt: vec![0x0a, 0x00],
+    };
+    let server_wire = server_pkt.encode().unwrap();
+
+    // Valid inbound & outbound round-trip.
+    let local_pkt = in_a2
+        .with_consumer(|c| c.translate_block_entity_data_inbound(ep2, &lt_a, &server_wire, live_be))
+        .unwrap();
+    assert_eq!(local_pkt.block_entity_type, 77);
+    let out_wire = out_a2
+        .with_consumer(|c| c.translate_block_entity_data_outbound(ep2, &lt_a, &local_pkt, live_be))
+        .unwrap();
+    assert_eq!(out_wire, server_wire);
+
+    // Direction mismatch fails closed.
+    assert!(matches!(
+        out_a2.with_consumer(|c| {
+            c.translate_block_entity_data_inbound(ep2, &lt_a, &server_wire, live_be)
+        }),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        in_a2.with_consumer(|c| {
+            c.translate_block_entity_data_outbound(ep2, &lt_a, &local_pkt, live_be)
+        }),
+        Err(Error::State(_))
+    ));
+
+    // Stale epoch table fails closed.
+    assert!(matches!(
+        in_a2.with_consumer(|c| {
+            c.translate_block_entity_data_inbound(ep2, &lt_a, &server_wire, &stale_be)
+        }),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        out_a2.with_consumer(|c| {
+            c.translate_block_entity_data_outbound(ep2, &lt_a, &local_pkt, &stale_be)
+        }),
+        Err(Error::State(_))
+    ));
+    // Also verify epoch 1 consumers reject epoch 2 table.
+    assert!(matches!(
+        in_a.with_consumer(|c| c.translate_block_entity_data_inbound(
+            1,
+            &lt_a,
+            &server_wire,
+            live_be
+        )),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        out_a.with_consumer(
+            |c| c.translate_block_entity_data_outbound(1, &lt_a, &local_pkt, live_be)
+        ),
+        Err(Error::State(_))
+    ));
+
+    // Wrong lifetime table fails closed.
+    assert!(matches!(
+        in_a2.with_consumer(|c| {
+            c.translate_block_entity_data_inbound(ep2, &lt_a, &server_wire, &wrong_lt_be)
+        }),
+        Err(Error::State(_))
+    ));
+
+    // Wrong registry table fails closed.
+    assert!(matches!(
+        in_a2.with_consumer(|c| {
+            c.translate_block_entity_data_inbound(ep2, &lt_a, &server_wire, wrong_reg)
+        }),
+        Err(Error::Invalid(_))
+    ));
+}
+
+// ============================================================================
+// 22. describe_local_state gap returns Missing + direct packet translate bounds
+// ============================================================================
+
+#[test]
+fn describe_local_state_gap_returns_missing_and_direct_packet_translate_checks_bounds() {
+    let fx = publish_sample_blocks(
+        &[
+            (0, "minecraft:air"),
+            (1, "minecraft:stone"),
+            (2, "minecraft:oak_stairs"),
+            (3, "modid:brass_valve"),
+        ],
+        ServerStateLayout::ContiguousByServerBlockId,
+    );
+    let snap = fx.sync.host().active_snapshot().unwrap();
+    let table = BlockStateTable::from_published(
+        snap.table(&id("minecraft:block")).unwrap(),
+        &sample_catalog(),
+        &ServerStateLayout::ContiguousByServerBlockId,
+    )
+    .unwrap();
+
+    // Local state 150 falls in the gap between air (100..101) and stone (200..201).
+    assert!(matches!(
+        table.translate_state_outbound(150),
+        Err(Error::Missing(_))
+    ));
+    assert!(matches!(
+        table.describe_local_state(150),
+        Err(Error::Missing(_))
+    ));
+
+    let bad_pos = BlockPos {
+        x: BLOCK_POS_XZ_MAX + 1,
+        y: 0,
+        z: 0,
+    };
+    let bad_update_in = BlockUpdatePacket {
+        pos: bad_pos,
+        state_id: 0,
+    };
+    let bad_update_out = BlockUpdatePacket {
+        pos: bad_pos,
+        state_id: 100,
+    };
+    assert!(matches!(
+        bad_update_in.translate_inbound(&table),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        bad_update_out.translate_outbound(&table),
+        Err(Error::Limit(_))
+    ));
+
+    let bad_event_in = BlockEventPacket {
+        pos: bad_pos,
+        action_id: 1,
+        action_param: 0,
+        block_id: 1,
+    };
+    let bad_event_out = BlockEventPacket {
+        pos: bad_pos,
+        action_id: 1,
+        action_param: 0,
+        block_id: 20,
+    };
+    assert!(matches!(
+        bad_event_in.translate_inbound(&table),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        bad_event_out.translate_outbound(&table),
+        Err(Error::Limit(_))
+    ));
+
+    let bad_sec_pos = SectionPos {
+        x: SECTION_POS_XZ_MAX + 1,
+        y: 0,
+        z: 0,
+    };
+    let bad_sec_pos_pkt = SectionBlocksUpdatePacket {
+        section_pos: bad_sec_pos,
+        updates: vec![SectionBlockUpdate {
+            local_x: 0,
+            local_y: 0,
+            local_z: 0,
+            state_id: 0,
+        }],
+    };
+    assert!(matches!(
+        bad_sec_pos_pkt.translate_inbound(&table),
+        Err(Error::Limit(_))
+    ));
+
+    let bad_local_xyz = SectionBlocksUpdatePacket {
+        section_pos: SectionPos::new(0, 0, 0).unwrap(),
+        updates: vec![SectionBlockUpdate {
+            local_x: 16,
+            local_y: 0,
+            local_z: 0,
+            state_id: 0,
+        }],
+    };
+    assert!(matches!(
+        bad_local_xyz.translate_inbound(&table),
+        Err(Error::Invalid(_))
+    ));
+    let bad_local_xyz_out = SectionBlocksUpdatePacket {
+        section_pos: SectionPos::new(0, 0, 0).unwrap(),
+        updates: vec![SectionBlockUpdate {
+            local_x: 0,
+            local_y: 16,
+            local_z: 0,
+            state_id: 100,
+        }],
+    };
+    assert!(matches!(
+        bad_local_xyz_out.translate_outbound(&table),
+        Err(Error::Invalid(_))
+    ));
+
+    let too_many_updates = SectionBlocksUpdatePacket {
+        section_pos: SectionPos::new(0, 0, 0).unwrap(),
+        updates: vec![
+            SectionBlockUpdate {
+                local_x: 0,
+                local_y: 0,
+                local_z: 0,
+                state_id: 0,
+            };
+            MAX_SECTION_BLOCK_UPDATES + 1
+        ],
+    };
+    assert!(matches!(
+        too_many_updates.translate_inbound(&table),
+        Err(Error::Limit(_))
+    ));
+
+    // BlockEntityDataPacket direct translate rejects out-of-range BlockPos.
+    let be_domain = ContentDomain::Custom(id("minecraft:block_entity_type"));
+    let be_in = path(be_domain.clone(), PacketDirection::Inbound, "be:in");
+    let be_out = path(be_domain.clone(), PacketDirection::Outbound, "be:out");
+    let inv = SupportedContentInventory::new(
+        ContentLifetime::baseline(1, "be-bounds").unwrap(),
+        ContentTransactionLimits::default(),
+        vec![SupportedRegistrySpec::new(
+            be_domain,
+            true,
+            [be_in.clone(), be_out.clone()],
+            vec![ContentEntrySpec::both_ways("minecraft:chest", 5, 101, "be").unwrap()],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let host = ContentTransactionHost::new(
+        inv,
+        vec![
+            Box::new(PacketPathEndpoint::new(be_in)),
+            Box::new(PacketPathEndpoint::new(be_out)),
+        ],
+    )
+    .unwrap();
+    let mut sync = RegistrySync::new(1, host, SyncLimits::default()).unwrap();
+    sync.start(&start_bytes(&["minecraft:block_entity_type"]))
+        .unwrap();
+    sync.snapshot(&snapshot_bytes(
+        "minecraft:block_entity_type",
+        &[(0, "minecraft:chest")],
+        &[],
+    ))
+    .unwrap();
+    let _ = sync.complete(&completed_bytes()).unwrap();
+    let be_table = sync
+        .host()
+        .active_snapshot()
+        .unwrap()
+        .table(&id("minecraft:block_entity_type"))
+        .unwrap();
+    let bad_be_pkt = BlockEntityDataPacket {
+        pos: bad_pos,
+        block_entity_type: 0,
+        nbt: vec![0x0a, 0x00],
+    };
+    assert!(matches!(
+        bad_be_pkt.translate_inbound(be_table),
+        Err(Error::Limit(_))
+    ));
+    let bad_be_pkt_out = BlockEntityDataPacket {
+        pos: bad_pos,
+        block_entity_type: 5,
+        nbt: vec![0x0a, 0x00],
+    };
+    assert!(matches!(
+        bad_be_pkt_out.translate_outbound(be_table),
+        Err(Error::Limit(_))
     ));
 }

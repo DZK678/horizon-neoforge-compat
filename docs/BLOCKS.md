@@ -35,18 +35,20 @@ into Step 19's transactional content publication coordinator
   - Translates `SingleValued`, `Indirect` (`4..=8` bits for blocks matching
     MC 1.21.1 `SECTION_STATES`, `1..=3` for biomes, validating every packed
     index against palette length and every palette entry against the table), and
-    `Direct` (`9..=24` bits for blocks and `4..=16` bits for biomes, deriving
-    biome direct bit width from `ceil_log2(biome_registry.len())` and the
-    translated ID range rather than hardcoding 16 bits, and dynamically
-    retargeting bit width between server and local global ranges) in both
-    directions.
-- **Chunk sections, chunk columns, and block entities (`LevelChunkSection`, `ChunkBlockEntity`, `ChunkSectionColumn`)**:
-  - Atomically translates multi-section chunks, validating container kinds
-    (`BlockStates` vs `Biomes`), recomputing `non_empty_block_count` from
-    translated `is_air` semantics, optionally translating biomes, and
-    translating `ChunkBlockEntity` type IDs with bounded MC 1.21.1 network NBT
-    structural validation (root `TAG_End` or unnamed `TAG_Compound`, nesting depth
-    `<= 512`, zero trailing bytes).
+    `Direct` (`9..=24` bits for blocks and `4..=16` bits for biomes) in both
+    directions. Outbound direct biome containers match MC 1.21.1
+    `SECTION_BIOMES` (`Mth.ceillog2(biome_registry.size())`), repacking into
+    `SingleValued`/`Indirect` when `biome_registry.len() <= 8` and failing
+    closed if a sparse server biome ID exceeds `ceil_log2(biome_registry.len())`.
+- **Chunk sections, chunk columns, and block entities (`LevelChunkSection`, `BiomeTranslation`, `ChunkBlockEntity`, `ChunkSectionColumn`)**:
+  - Atomically translates multi-section chunks in a single pass, validating
+    container kinds (`BlockStates` vs `Biomes`), recomputing
+    `non_empty_block_count` from translated `is_air` semantics, requiring an
+    explicit `BiomeTranslation::Table(&PublishedRegistryTable)` or
+    `BiomeTranslation::Passthrough` choice, and translating `ChunkBlockEntity`
+    type IDs with bounded MC 1.21.1 network NBT structural validation (root
+    `TAG_End` or unnamed `TAG_Compound`, valid `TAG_List` element tag IDs even
+    for empty lists, nesting depth `<= 512`, zero trailing bytes).
   - Validates auxiliary `biomes` (`minecraft:worldgen/biome`) and
     `block_entity_types` (`minecraft:block_entity_type`) tables for exact
     registry identity, epoch, and `ContentLifetime` matching the live
@@ -64,8 +66,9 @@ into Step 19's transactional content publication coordinator
     state-ID-ceiling mismatch aborts the Step 19 transaction and rolls back all
     consumers before `CompletionAcknowledgment` is emitted.
   - Enforces `PacketDirection` (`Inbound` vs `Outbound`), exact epoch, and
-    exact `ContentLifetime`, and revokes immediately on `rotate_lifetime` or
-    epoch teardown.
+    exact `ContentLifetime` across every block, chunk, and
+    `BlockEntityDataPacket` wrapper, and revokes immediately on
+    `rotate_lifetime` or epoch teardown.
 
 ## Scope and limits
 
