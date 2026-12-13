@@ -895,6 +895,7 @@ fn build_property_permutation(
 /// fails closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockStateTable {
+    publication_id: u64,
     epoch: u64,
     lifetime: ContentLifetime,
     entries: Vec<CompiledBlockEntry>,
@@ -1087,6 +1088,7 @@ impl BlockStateTable {
         }
 
         Ok(Self {
+            publication_id: published.publication_id(),
             epoch: published.epoch(),
             lifetime: published.lifetime().clone(),
             entries,
@@ -1098,6 +1100,10 @@ impl BlockStateTable {
             max_local_state_id,
             total_states,
         })
+    }
+
+    pub(crate) fn publication_id(&self) -> u64 {
+        self.publication_id
     }
 
     pub fn epoch(&self) -> u64 {

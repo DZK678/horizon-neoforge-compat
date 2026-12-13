@@ -271,6 +271,26 @@ impl ItemEndpointHandle {
             .cloned()
     }
 
+    pub(crate) fn active_publication_id(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+    ) -> Result<u64> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        let active = guard.active_table().ok_or(Error::State(
+            "item translator endpoint is not active or has been revoked",
+        ))?;
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "item translator endpoint epoch/lifetime mismatch",
+            ));
+        }
+        Ok(active.publication_id())
+    }
+
     pub fn active_epoch(&self) -> Option<u64> {
         self.inner
             .lock()
@@ -1883,6 +1903,38 @@ impl<'a> ItemSemanticTranslator<'a> {
         self.limits
     }
 
+    /// Verify that this item translator is currently backed by a single active
+    /// content publication matching `(self.epoch, &self.lifetime)` and return
+    /// its opaque `publication_id`.
+    pub(crate) fn live_publication_id(&self) -> Result<u64> {
+        match &self.backing {
+            TranslationBacking::Snapshot(snapshot) => {
+                if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
+                    return Err(Error::State(
+                        "item translator snapshot epoch/lifetime mismatch",
+                    ));
+                }
+                Ok(snapshot.publication_id())
+            }
+            TranslationBacking::Endpoints { inbound, outbound } => {
+                let mut common_pub: Option<u64> = None;
+                for handle in inbound.values().chain(outbound.values()) {
+                    let pub_id = handle.active_publication_id(self.epoch, &self.lifetime)?;
+                    if let Some(prev) = common_pub {
+                        if prev != pub_id {
+                            return Err(Error::State(
+                                "item translator endpoints do not belong to the same publication",
+                            ));
+                        }
+                    } else {
+                        common_pub = Some(pub_id);
+                    }
+                }
+                common_pub.ok_or(Error::State("item translator has no endpoints"))
+            }
+        }
+    }
+
     pub fn custom_codecs(&self) -> &CustomComponentRegistry {
         &self.custom_codecs
     }
@@ -2289,7 +2341,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         BUILTIN_DATA_COMPONENTS.contains(&id.as_str()) || self.custom_codecs.get(id).is_some()
     }
 
-    fn ensure_wire_component_allowed(&self, id: &Id) -> Result<()> {
+    pub(crate) fn ensure_wire_component_allowed(&self, id: &Id) -> Result<()> {
         if is_persistent_only_data_component(id.as_str())
             && !self.limits.allow_persistent_only_wire_components
         {
@@ -4120,6 +4172,14 @@ impl StackBudget {
         Self {
             max_depth: limits.max_nesting_depth,
             max_stacks: limits.max_total_stacks,
+            stacks_seen: 0,
+        }
+    }
+
+    pub(crate) fn with_max_stacks(max_depth: usize, max_stacks: usize) -> Self {
+        Self {
+            max_depth,
+            max_stacks,
             stacks_seen: 0,
         }
     }

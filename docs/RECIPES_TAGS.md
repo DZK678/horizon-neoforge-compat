@@ -24,9 +24,9 @@ tags, menus, and remaining content-bearing play packets on top of
     `minecraft:command_argument_type`, `minecraft:level_event`,
     `minecraft:villager_profession`, `minecraft:villager_type`,
     `fabric:play_networking`, `voicechat:udp`). Rejected and deferred built-in
-    entries cannot be bypassed via `certify_custom_id`.
-- **Transactional Step 19 integration (`RecipesTagsEndpointHandle`, `RecipesTagsTranslator`)**:
-  - `RecipesTagsEndpointHandle` wraps `PacketPathEndpoint` behind a thread-safe
+    entries cannot be bypassed via `certify_custom(SurfaceRequirement)`, and custom certifications are strictly scoped to their `(id, phase, direction, category)` tuple.
+- **Transactional Step 19 integration (`RecipesTagsEndpointHandle`, `RecipesTagsEndpointReader`, `RecipesTagsTranslator`)**:
+  - `RecipesTagsEndpointHandle` is a single-owner (non-`Clone`) `ContentPacketPathConsumer` wrapping `PacketPathEndpoint`, exposing cloneable read-only `RecipesTagsEndpointReader` handles via `.reader()` (with `ContentTransactionHost::into_consumers` transferring single-owner control cleanly across configuration re-entry). `RecipesTagsTranslator` verifies a single common active `publication_id` across its endpoints/snapshot, `ItemSemanticTranslator`, and optional `BlockStateTable` before every live translation (including zero-tag registry entries). Internally it guards `PacketPathEndpoint` behind a thread-safe
     `ContentPacketPathConsumer` handle participating in
     `ContentTransactionHost` two-phase commit (`stage` -> `activate`),
     panic-safe rollback, lifetime rotation, and `clear_epoch` revocation.
@@ -64,12 +64,12 @@ tags, menus, and remaining content-bearing play packets on top of
     serializers; unregistered serializers fail closed).
   - `PlaceGhostRecipePacket`, `PlaceRecipePacket`,
     `RecipeBookSeenRecipePacket`, and `RecipeBookUpdatePacket` (`Init`/`Add`/`Remove`)
-    verify every recipe ID against the active `RecipeIndex`.
+    verify every recipe ID against a publication-bound `RecipeIndex` minted by `RecipesTagsTranslator::build_recipe_index` (automatically invalidated on rebind, epoch revocation, or newer recipe-set decode). `UpdateRecipesPacket` uses its own bounded `RecipesTagsLimits::max_recipe_packet_stacks` budget (default `16_384`, ceiling `32_768`, packet cap `1 MiB`) separate from per-item-packet `ItemCodecLimits::max_total_stacks`.
 - **Menus & merchant offers**:
   - `OpenScreenPacket` (`minecraft:open_screen`) translates `minecraft:menu`
     bidirectionally and validates the MC 1.21.1 network NBT text component
     title.
-  - `ExtendedOpenScreenPacket` (`neoforge:open_screen` / `IMenuTypeExtension`)
+  - `ExtendedOpenScreenPacket` (`neoforge:advanced_open_screen` / `IMenuTypeExtension`, framing adapter bytes with the NeoForge 21.1.248 VarInt byte-array length prefix)
     translates extra menu data via an explicitly registered `Send + Sync`
     `CustomMenuDataAdapter` (unregistered menu types fail closed).
   - `ContainerButtonClickPacket`, `ContainerSetDataPacket`,

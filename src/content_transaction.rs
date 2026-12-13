@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PUBLICATION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum byte length of a host content profile identifier.
 pub const MAX_PROFILE_ID_BYTES: usize = 128;
@@ -694,6 +695,7 @@ pub struct TranslatedEntry {
 /// paths. Unknown server or local IDs always fail closed (no vanilla fallback).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedRegistryTable {
+    publication_id: u64,
     epoch: u64,
     lifetime: ContentLifetime,
     domain: ContentDomain,
@@ -781,11 +783,16 @@ impl PublishedRegistryTable {
     pub fn is_valid_for(&self, epoch: u64, lifetime: &ContentLifetime) -> bool {
         self.epoch == epoch && &self.lifetime == lifetime
     }
+
+    pub(crate) fn publication_id(&self) -> u64 {
+        self.publication_id
+    }
 }
 
 /// Complete atomically published multi-registry content view for one epoch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedContentSnapshot {
+    publication_id: u64,
     epoch: u64,
     lifetime: ContentLifetime,
     tables: BTreeMap<Id, PublishedRegistryTable>,
@@ -793,6 +800,10 @@ pub struct PublishedContentSnapshot {
 }
 
 impl PublishedContentSnapshot {
+    pub(crate) fn publication_id(&self) -> u64 {
+        self.publication_id
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -1037,6 +1048,7 @@ pub enum ContentTransactionState {
 #[must_use = "commit through ContentTransactionHost::commit_atomically or drop cleanly"]
 pub struct PreparedContentBatch {
     host_id: u64,
+    publication_id: u64,
     epoch: u64,
     lifetime: ContentLifetime,
     tables: BTreeMap<Id, PublishedRegistryTable>,
@@ -1275,6 +1287,14 @@ impl ContentTransactionHost {
         }
     }
 
+    /// Close this host (revoking any active epoch across all bound consumers)
+    /// and transfer single-owner control of the bound consumers to the caller
+    /// for reuse in a subsequent configuration transaction.
+    pub fn into_consumers(mut self) -> Vec<Box<dyn ContentPacketPathConsumer>> {
+        self.close();
+        std::mem::take(&mut self.consumers).into_values().collect()
+    }
+
     /// Revoke a specific epoch at most once across consumers bound for that epoch.
     ///
     /// - Epochs that were never staged or activated (for example, pre-commit
@@ -1380,6 +1400,7 @@ impl RegistrySyncHost for ContentTransactionHost {
         // 2. Collect synced canonical entry sets per registry for cross-registry
         //    dependency closure validation.
         let mut synced_entries: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        let publication_id = NEXT_PUBLICATION_ID.fetch_add(1, Ordering::Relaxed);
         let mut tables = BTreeMap::new();
         let mut bindings = Vec::new();
         let mut total_entries: usize = 0;
@@ -1488,6 +1509,7 @@ impl RegistrySyncHost for ContentTransactionHost {
             tables.insert(
                 reg_key.clone(),
                 PublishedRegistryTable {
+                    publication_id,
                     epoch,
                     lifetime: inventory.lifetime().clone(),
                     domain: spec.domain.clone(),
@@ -1527,6 +1549,7 @@ impl RegistrySyncHost for ContentTransactionHost {
         bindings.sort();
         Ok(PreparedContentBatch {
             host_id: self.host_id,
+            publication_id,
             epoch,
             lifetime: inventory.lifetime().clone(),
             tables,
@@ -1565,6 +1588,7 @@ impl RegistrySyncHost for ContentTransactionHost {
 
         let PreparedContentBatch {
             host_id: _,
+            publication_id,
             epoch: batch_epoch,
             lifetime,
             tables,
@@ -1618,6 +1642,7 @@ impl RegistrySyncHost for ContentTransactionHost {
             bindings.into_iter().map(|(path, _)| path).collect();
         let finalize_paths = bound_paths.clone();
         guard.host.active_snapshot = Some(PublishedContentSnapshot {
+            publication_id,
             epoch: batch_epoch,
             lifetime,
             tables,

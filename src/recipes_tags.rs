@@ -13,12 +13,14 @@
 //!   Configuration and Play phases, ensuring every relevant ID/semantic path is either
 //!   implemented across Steps 20–23 or explicitly rejected fail-closed before finish.
 //! - **Transactional Step 19 packet-path integration**:
-//!   [`RecipesTagsEndpointHandle`] wraps [`PacketPathEndpoint`] as a thread-safe
+//!   [`RecipesTagsEndpointHandle`] wraps [`PacketPathEndpoint`] as a single-owner
 //!   [`ContentPacketPathConsumer`] participating in [`crate::content_transaction::ContentTransactionHost`]
 //!   two-phase commit (`stage` -> `activate`), panic-safe rollback, lifetime rotation,
-//!   and epoch revocation. [`RecipesTagsTranslator`] binds symmetrically to live
-//!   endpoints or an immutable [`PublishedContentSnapshot`] alongside Step 20's
-//!   [`ItemSemanticTranslator`] (and optionally Step 21's [`BlockStateTable`]).
+//!   and epoch revocation, exposing read-only [`RecipesTagsEndpointReader`] handles
+//!   via [`RecipesTagsEndpointHandle::reader`]. [`RecipesTagsTranslator`] binds
+//!   symmetrically to live endpoint readers or an immutable [`PublishedContentSnapshot`]
+//!   alongside Step 20's [`ItemSemanticTranslator`] (and optionally Step 21's
+//!   [`BlockStateTable`]), enforcing a single common content publication identity.
 //! - **Tags (`ClientboundUpdateTagsPacket` / `TagNetworkSerialization`)**:
 //!   Bidirectional wire codecs for both `Phase::Configuration` and `Phase::Play`
 //!   translating every numeric entry ID through the active published registry table
@@ -26,14 +28,15 @@
 //!   unknown entries with zero passthrough), plus [`TagIndex`] for membership lookups.
 //! - **Recipes (`ClientboundUpdateRecipesPacket`, recipe book & ghost/place packets)**:
 //!   All 23 built-in MC 1.21.1 `RecipeSerializer` types, vanilla and NeoForge 21.1.248
-//!   custom [`Ingredient`] wire codecs (`CustomIngredientCodec` / `CustomIngredientRegistry`),
-//!   explicitly registered modded recipe serializers (`CustomRecipeSerializerCodec` /
-//!   `CustomRecipeRegistry`), [`RecipeIndex`], and verified bidirectional codecs for
-//!   `PlaceGhostRecipePacket`, `PlaceRecipePacket`, `RecipeBookSeenRecipePacket`, and
+//!   custom [`Ingredient`] wire codecs ([`CustomIngredientCodec`] in [`RecipesTagsCustomCodecs`]),
+//!   explicitly registered modded recipe serializers ([`CustomRecipeSerializerCodec`] in
+//!   [`RecipesTagsCustomCodecs`]), publication-bound [`RecipeIndex`], and verified bidirectional
+//!   codecs for `PlaceGhostRecipePacket`, `PlaceRecipePacket`, `RecipeBookSeenRecipePacket`, and
 //!   `RecipeBookUpdatePacket`.
 //! - **Menus & merchant offers**:
-//!   `OpenScreenPacket`, NeoForge extended `ExtendedOpenScreenPacket` (`IMenuTypeExtension`
-//!   via `CustomMenuDataAdapter` / `CustomMenuRegistry`), `ContainerButtonClickPacket`,
+//!   `OpenScreenPacket`, NeoForge extended `ExtendedOpenScreenPacket` (`neoforge:advanced_open_screen`
+//!   / `IMenuTypeExtension` via [`CustomMenuDataAdapter`] in [`RecipesTagsCustomCodecs`]),
+//!   `ContainerButtonClickPacket`,
 //!   `ContainerSetDataPacket`, `ContainerClosePacket`, and `MerchantOffersPacket`
 //!   (including exact MC 1.21.1 `ItemCost` with `DataComponentExactPredicate`).
 //! - **Remaining content-bearing play paths**:
@@ -56,16 +59,20 @@ use crate::{
         PacketPathEndpoint, PublishedContentSnapshot, PublishedRegistryTable,
     },
     items::{
-        decode_nbt_value, encode_nbt_value, is_persistent_only_data_component, AttributeOperation,
-        ComponentWireReader, ComponentWireWriter, DataComponentEntry, HolderOrInline,
-        InlineSoundEvent, ItemNbt, ItemRegistryLookup, ItemSemanticTranslator, LocalRegistryRef,
-        NbtBudget, NonEmptyItemStack, StackBudget, REGISTRY_ATTRIBUTE, REGISTRY_BLOCK,
-        REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ITEM, REGISTRY_MOB_EFFECT, REGISTRY_SOUND_EVENT,
+        decode_nbt_value, encode_nbt_value, AttributeOperation, ComponentWireReader,
+        ComponentWireWriter, DataComponentEntry, HolderOrInline, InlineSoundEvent, ItemNbt,
+        ItemRegistryLookup, ItemSemanticTranslator, LocalRegistryRef, NbtBudget, NonEmptyItemStack,
+        StackBudget, REGISTRY_ATTRIBUTE, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE,
+        REGISTRY_ITEM, REGISTRY_MOB_EFFECT, REGISTRY_SOUND_EVENT,
     },
     Error, Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static NEXT_TRANSLATOR_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_RECIPE_SET_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical registry ID for recipe types (`BuiltInRegistries.RECIPE_TYPE`).
 pub const REGISTRY_RECIPE_TYPE: &str = "minecraft:recipe_type";
@@ -87,7 +94,7 @@ pub const REGISTRY_CUSTOM_STAT: &str = "minecraft:custom_stat";
 pub const REGISTRY_INGREDIENT_SERIALIZER: &str = "neoforge:ingredient_serializer";
 
 /// NeoForge 21.1.248 extended open-screen payload channel (`IMenuTypeExtension`).
-pub const NEOFORGE_OPEN_SCREEN_CHANNEL: &str = "neoforge:open_screen";
+pub const NEOFORGE_OPEN_SCREEN_CHANNEL: &str = "neoforge:advanced_open_screen";
 
 /// Canonical packet path ID for inbound recipe-type translation.
 pub const RECIPE_TYPE_INBOUND_PATH_ID: &str = "horizon:recipe_type_inbound";
@@ -102,8 +109,15 @@ pub const MENU_TYPE_INBOUND_PATH_ID: &str = "horizon:menu_type_inbound";
 /// Canonical packet path ID for outbound menu-type translation.
 pub const MENU_TYPE_OUTBOUND_PATH_ID: &str = "horizon:menu_type_outbound";
 
-/// Hard ceiling on a single recipe/tag/menu/content packet wire buffer (256 KiB).
-pub const MAX_RECIPES_TAGS_PACKET_BYTES: usize = 262_144;
+/// Hard ceiling on a single recipe/tag/menu/content packet wire buffer (1 MiB,
+/// sufficient for full MC 1.21.1 stock `ClientboundUpdateRecipesPacket` payloads).
+pub const MAX_RECIPES_TAGS_PACKET_BYTES: usize = 1_048_576;
+/// Hard ceiling on total item stacks decoded/encoded within a single
+/// `ClientboundUpdateRecipesPacket` (separate from per-item-packet `ItemCodecLimits`).
+pub const MAX_RECIPE_PACKET_STACKS: usize = 32_768;
+/// Default bounded item-stack budget for a single `ClientboundUpdateRecipesPacket`,
+/// sized comfortably above stock MC 1.21.1 (~1,249 recipes with result + ingredient stacks).
+pub const DEFAULT_RECIPE_PACKET_STACKS: usize = 16_384;
 /// Hard ceiling on registries carried in one `UpdateTagsPacket`.
 pub const MAX_TAG_REGISTRIES: usize = 128;
 /// Hard ceiling on tags within one registry in `UpdateTagsPacket`.
@@ -223,6 +237,7 @@ pub struct RecipesTagsLimits {
     pub max_entries_per_tag: usize,
     pub max_total_tag_entries: usize,
     pub max_recipes: usize,
+    pub max_recipe_packet_stacks: usize,
     pub max_crafting_grid_dim: usize,
     pub max_shapeless_ingredients: usize,
     pub max_ingredient_items: usize,
@@ -248,6 +263,7 @@ impl Default for RecipesTagsLimits {
             max_entries_per_tag: MAX_ENTRIES_PER_TAG,
             max_total_tag_entries: MAX_TOTAL_TAG_ENTRIES,
             max_recipes: MAX_RECIPES,
+            max_recipe_packet_stacks: DEFAULT_RECIPE_PACKET_STACKS,
             max_crafting_grid_dim: MAX_CRAFTING_GRID_DIM,
             max_shapeless_ingredients: MAX_SHAPELESS_INGREDIENTS,
             max_ingredient_items: MAX_INGREDIENT_ITEMS,
@@ -296,6 +312,11 @@ impl RecipesTagsLimits {
                 "max_total_tag_entries",
             ),
             (self.max_recipes, MAX_RECIPES, "max_recipes"),
+            (
+                self.max_recipe_packet_stacks,
+                MAX_RECIPE_PACKET_STACKS,
+                "max_recipe_packet_stacks",
+            ),
             (
                 self.max_crafting_grid_dim,
                 MAX_CRAFTING_GRID_DIM,
@@ -768,7 +789,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         rationale: "Bidirectional OpenScreenPacket translating minecraft:menu and validating NBT title",
     },
     ContentSurfaceEntry {
-        id: "neoforge:open_screen",
+        id: "neoforge:advanced_open_screen",
         phase: Phase::Play,
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::CustomPayload,
@@ -941,7 +962,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
 
 /// A required content-bearing surface item asserted by a server or host profile
 /// prior to configuration finish.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SurfaceRequirement {
     pub id: Id,
     pub phase: Phase,
@@ -971,7 +992,7 @@ impl SurfaceRequirement {
 /// packet, registry, serializer, or custom payload can slip past configuration finish.
 #[derive(Debug, Default, Clone)]
 pub struct ContentSurfaceGate {
-    certified_custom_ids: BTreeSet<Id>,
+    certified_custom: BTreeSet<SurfaceRequirement>,
 }
 
 impl ContentSurfaceGate {
@@ -979,24 +1000,26 @@ impl ContentSurfaceGate {
         Self::default()
     }
 
-    /// Certify an explicitly host-implemented custom serializer/menu/particle/registry ID
-    /// (must not shadow any `ExplicitlyRejectedBeforeFinish` or `DeferredToStep24` built-in).
-    pub fn certify_custom_id(&mut self, id: Id) -> Result<()> {
-        for entry in CONTENT_SURFACE_AUDIT {
-            if entry.id == id.as_str()
-                && matches!(
-                    entry.disposition,
-                    ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish
-                        | ContentSurfaceDisposition::DeferredToStep24
-                )
-            {
+    /// Certify an explicitly host-implemented custom surface requirement scoped to its
+    /// exact `(id, phase, direction, category)` tuple.
+    ///
+    /// Rejects any attempt to shadow an `ExplicitlyRejectedBeforeFinish` or
+    /// `DeferredToStep24` built-in entry. Certifying a custom ID for one phase/direction/
+    /// category (e.g., Play `RecipeSerializer`) never waives another surface (e.g.,
+    /// Configuration `CustomPayload`) with the same ID.
+    pub fn certify_custom(&mut self, req: SurfaceRequirement) -> Result<()> {
+        if let Some(entry) = Self::lookup(req.id.as_str(), req.phase, req.direction, req.category) {
+            if !entry.disposition.is_implemented() {
                 return Err(Error::Invalid(
                     "cannot certify an explicitly rejected or deferred built-in surface entry",
                 ));
             }
         }
-        if !self.certified_custom_ids.insert(id.clone()) {
-            return Err(Error::Duplicate(format!("certified custom id {id}")));
+        if !self.certified_custom.insert(req.clone()) {
+            return Err(Error::Duplicate(format!(
+                "certified custom surface {} ({:?}/{:?}/{:?})",
+                req.id, req.phase, req.direction, req.category
+            )));
         }
         Ok(())
     }
@@ -1066,10 +1089,10 @@ impl ContentSurfaceGate {
                         entry.id, entry.phase, entry.direction, entry.disposition
                     )));
                 }
-            } else if !self.certified_custom_ids.contains(&req.id) {
+            } else if !self.certified_custom.contains(req) {
                 return Err(Error::UnsupportedTask(format!(
-                    "unaudited content surface {} ({:?}/{:?})",
-                    req.id, req.phase, req.direction
+                    "unaudited content surface {} ({:?}/{:?}/{:?})",
+                    req.id, req.phase, req.direction, req.category
                 )));
             }
         }
@@ -1087,8 +1110,23 @@ impl ContentSurfaceGate {
 /// `minecraft:sound_event`, `minecraft:mob_effect`, `minecraft:attribute`,
 /// `minecraft:particle_type`, `minecraft:stat_type`, `minecraft:custom_stat`,
 /// `neoforge:ingredient_serializer`, etc.).
-#[derive(Debug, Clone)]
+/// Single-owner transactional [`ContentPacketPathConsumer`] handle wrapping
+/// [`PacketPathEndpoint`].
+///
+/// Intentionally does not implement `Clone` so an endpoint can be registered with
+/// at most one [`crate::content_transaction::ContentTransactionHost`]. Call
+/// [`RecipesTagsEndpointHandle::reader`] to obtain cloneable read-only
+/// [`RecipesTagsEndpointReader`] handles for [`RecipesTagsTranslator::from_endpoints`].
+#[derive(Debug)]
 pub struct RecipesTagsEndpointHandle {
+    path: PacketPath,
+    inner: Arc<Mutex<PacketPathEndpoint>>,
+}
+
+/// Cloneable read-only view over a [`RecipesTagsEndpointHandle`] with no
+/// transactional lifecycle mutation methods (`stage`/`activate`/`rollback`/`revoke`).
+#[derive(Debug, Clone)]
+pub struct RecipesTagsEndpointReader {
     path: PacketPath,
     inner: Arc<Mutex<PacketPathEndpoint>>,
 }
@@ -1099,6 +1137,14 @@ impl RecipesTagsEndpointHandle {
         Self {
             path,
             inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    /// Create a cloneable read-only [`RecipesTagsEndpointReader`] bound to this endpoint.
+    pub fn reader(&self) -> RecipesTagsEndpointReader {
+        RecipesTagsEndpointReader {
+            path: self.path.clone(),
+            inner: Arc::clone(&self.inner),
         }
     }
 
@@ -1118,6 +1164,66 @@ impl RecipesTagsEndpointHandle {
             .lock()
             .map(|guard| guard.has_staged())
             .unwrap_or(false)
+    }
+
+    pub fn translate_inbound(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        server_id: i32,
+    ) -> Result<LocalRegistryRef> {
+        self.reader()
+            .translate_inbound(expected_epoch, expected_lifetime, server_id)
+    }
+
+    pub fn translate_outbound(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        local: &LocalRegistryRef,
+    ) -> Result<i32> {
+        self.reader()
+            .translate_outbound(expected_epoch, expected_lifetime, local)
+    }
+}
+
+impl RecipesTagsEndpointReader {
+    pub fn path(&self) -> &PacketPath {
+        &self.path
+    }
+
+    pub fn active_epoch(&self) -> Option<u64> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|guard| guard.active_epoch())
+    }
+
+    pub fn has_staged(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|guard| guard.has_staged())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn active_publication_id(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+    ) -> Result<u64> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
+        let active = guard.active_table().ok_or(Error::State(
+            "recipes/tags endpoint is not active or has been revoked",
+        ))?;
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "recipes/tags endpoint epoch/lifetime mismatch",
+            ));
+        }
+        Ok(active.publication_id())
     }
 
     pub fn translate_inbound(
@@ -1545,24 +1651,30 @@ pub struct UpdateRecipesPacket {
     pub recipes: Vec<RecipeHolder>,
 }
 
-/// Indexed active recipe set built from a validated [`UpdateRecipesPacket`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Indexed active recipe set bound to a specific [`RecipesTagsTranslator`]
+/// instance, content publication (`epoch`, [`ContentLifetime`], `publication_id`),
+/// and recipe-set generation.
+///
+/// Construct via [`RecipesTagsTranslator::build_recipe_index`]. Any rebind,
+/// revocation, or newer recipe-set publication invalidates previously issued
+/// indexes so stale recipe IDs fail closed on follow-up recipe packets.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecipeIndex {
+    translator_id: u64,
+    publication_id: u64,
+    epoch: u64,
+    lifetime: ContentLifetime,
+    generation: u64,
     recipes: BTreeMap<Id, LocalRegistryRef>,
 }
 
 impl RecipeIndex {
-    pub fn from_packet(pkt: &UpdateRecipesPacket) -> Result<Self> {
-        let mut recipes = BTreeMap::new();
-        for holder in &pkt.recipes {
-            if recipes
-                .insert(holder.id.clone(), holder.serializer.clone())
-                .is_some()
-            {
-                return Err(Error::Duplicate(format!("recipe {}", holder.id)));
-            }
-        }
-        Ok(Self { recipes })
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn lifetime(&self) -> &ContentLifetime {
+        &self.lifetime
     }
 
     pub fn contains(&self, id: &Id) -> bool {
@@ -1649,7 +1761,7 @@ pub struct OpenScreenPacket {
     pub title: ItemNbt,
 }
 
-/// Host-translated opaque extra data for NeoForge `IMenuTypeExtension` (`neoforge:open_screen`).
+/// Host-translated opaque extra data for NeoForge `IMenuTypeExtension` (`neoforge:advanced_open_screen`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomMenuDataValue {
     bytes: Vec<u8>,
@@ -1668,7 +1780,7 @@ impl CustomMenuDataValue {
     }
 }
 
-/// NeoForge 21.1.248 extended open-screen packet (`neoforge:open_screen` / `IMenuTypeExtension`).
+/// NeoForge 21.1.248 extended open-screen packet (`neoforge:advanced_open_screen` / `IMenuTypeExtension`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtendedOpenScreenPacket {
     pub container_id: i32,
@@ -1681,7 +1793,7 @@ pub struct ExtendedOpenScreenPacket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerButtonClickPacket {
     pub container_id: i8,
-    pub button_id: i8,
+    pub button_id: i32,
 }
 
 /// Clientbound `minecraft:container_set_data`.
@@ -2141,16 +2253,27 @@ impl RecipesTagsCustomCodecs {
 
 enum TranslatorBacking<'a> {
     Endpoints {
-        inbound: BTreeMap<Id, RecipesTagsEndpointHandle>,
-        outbound: BTreeMap<Id, RecipesTagsEndpointHandle>,
+        inbound: BTreeMap<Id, RecipesTagsEndpointReader>,
+        outbound: BTreeMap<Id, RecipesTagsEndpointReader>,
     },
     Snapshot(&'a PublishedContentSnapshot),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParticleDispatch {
+    BlockState,
+    ItemStack,
+    Dust,
+    Custom,
+    Simple,
+    Unsupported,
 }
 
 /// Bidirectional semantic translator for Step 23 (`recipes-tags`) wired into
 /// Step 19's [`crate::content_transaction::ContentTransactionHost`], Step 20's
 /// [`ItemSemanticTranslator`], and optionally Step 21's [`BlockStateTable`].
 pub struct RecipesTagsTranslator<'a> {
+    translator_id: u64,
     epoch: u64,
     lifetime: ContentLifetime,
     limits: RecipesTagsLimits,
@@ -2158,10 +2281,11 @@ pub struct RecipesTagsTranslator<'a> {
     block_states: Option<&'a BlockStateTable>,
     backing: TranslatorBacking<'a>,
     custom_codecs: RecipesTagsCustomCodecs,
+    active_recipe_generation: Mutex<Option<u64>>,
 }
 
 impl<'a> RecipesTagsTranslator<'a> {
-    /// Construct a translator backed by live [`RecipesTagsEndpointHandle`]s.
+    /// Construct a translator backed by live read-only [`RecipesTagsEndpointReader`]s.
     ///
     /// Requires symmetric `Inbound` and `Outbound` endpoints covering at least
     /// `minecraft:recipe_type`, `minecraft:recipe_serializer`, and `minecraft:menu`
@@ -2176,7 +2300,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         limits: RecipesTagsLimits,
         item_translator: &'a ItemSemanticTranslator<'a>,
         block_states: Option<&'a BlockStateTable>,
-        endpoints: Vec<RecipesTagsEndpointHandle>,
+        endpoints: Vec<RecipesTagsEndpointReader>,
         custom_codecs: RecipesTagsCustomCodecs,
     ) -> Result<Self> {
         if epoch == 0 {
@@ -2237,7 +2361,8 @@ impl<'a> RecipesTagsTranslator<'a> {
             ));
         }
 
-        Ok(Self {
+        let translator = Self {
+            translator_id: NEXT_TRANSLATOR_ID.fetch_add(1, Ordering::Relaxed),
             epoch,
             lifetime,
             limits,
@@ -2245,7 +2370,12 @@ impl<'a> RecipesTagsTranslator<'a> {
             block_states,
             backing: TranslatorBacking::Endpoints { inbound, outbound },
             custom_codecs,
-        })
+            active_recipe_generation: Mutex::new(None),
+        };
+        if translator.all_endpoints_active() {
+            translator.verify_active_publication()?;
+        }
+        Ok(translator)
     }
 
     /// Construct a translator backed by an immutable [`PublishedContentSnapshot`].
@@ -2290,7 +2420,8 @@ impl<'a> RecipesTagsTranslator<'a> {
             snapshot.table(&reg)?;
         }
 
-        Ok(Self {
+        let translator = Self {
+            translator_id: NEXT_TRANSLATOR_ID.fetch_add(1, Ordering::Relaxed),
             epoch,
             lifetime,
             limits,
@@ -2298,7 +2429,10 @@ impl<'a> RecipesTagsTranslator<'a> {
             block_states,
             backing: TranslatorBacking::Snapshot(snapshot),
             custom_codecs,
-        })
+            active_recipe_generation: Mutex::new(None),
+        };
+        translator.verify_active_publication()?;
+        Ok(translator)
     }
 
     pub fn epoch(&self) -> u64 {
@@ -2340,18 +2474,26 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
         }
         match &self.backing {
-            TranslatorBacking::Endpoints { inbound, outbound } => Ok(RecipesTagsTranslator {
-                epoch,
-                lifetime,
-                limits: self.limits,
-                item_translator,
-                block_states,
-                backing: TranslatorBacking::Endpoints {
-                    inbound: inbound.clone(),
-                    outbound: outbound.clone(),
-                },
-                custom_codecs: self.custom_codecs.clone(),
-            }),
+            TranslatorBacking::Endpoints { inbound, outbound } => {
+                let translator = RecipesTagsTranslator {
+                    translator_id: NEXT_TRANSLATOR_ID.fetch_add(1, Ordering::Relaxed),
+                    epoch,
+                    lifetime,
+                    limits: self.limits,
+                    item_translator,
+                    block_states,
+                    backing: TranslatorBacking::Endpoints {
+                        inbound: inbound.clone(),
+                        outbound: outbound.clone(),
+                    },
+                    custom_codecs: self.custom_codecs.clone(),
+                    active_recipe_generation: Mutex::new(None),
+                };
+                if translator.all_endpoints_active() {
+                    translator.verify_active_publication()?;
+                }
+                Ok(translator)
+            }
             TranslatorBacking::Snapshot(_) => Err(Error::State(
                 "cannot rebind_epoch on snapshot-backed translator; use rebind_snapshot",
             )),
@@ -2378,14 +2520,43 @@ impl<'a> RecipesTagsTranslator<'a> {
         )
     }
 
-    fn ensure_registry_bound(&self, registry: &str) -> Result<()> {
-        let reg_id = Id::parse(registry)?;
+    fn all_endpoints_active(&self) -> bool {
+        match &self.backing {
+            TranslatorBacking::Endpoints { inbound, outbound } => inbound
+                .values()
+                .chain(outbound.values())
+                .all(|reader| reader.active_epoch().is_some()),
+            TranslatorBacking::Snapshot(_) => true,
+        }
+    }
+
+    /// Verify that this translator, its `ItemSemanticTranslator`, its optional
+    /// `BlockStateTable`, and every bound endpoint/snapshot currently share a
+    /// single active content publication matching `(self.epoch, &self.lifetime)`.
+    fn verify_active_publication(&self) -> Result<u64> {
+        let item_pub = self.item_translator.live_publication_id()?;
+        if let Some(bs) = self.block_states {
+            if !bs.is_valid_for(self.epoch, &self.lifetime) {
+                return Err(Error::State(
+                    "block state table epoch/lifetime does not match recipes/tags translator",
+                ));
+            }
+            if bs.publication_id() != item_pub {
+                return Err(Error::State(
+                    "block state table publication does not match item translator publication",
+                ));
+            }
+        }
         match &self.backing {
             TranslatorBacking::Endpoints { inbound, outbound } => {
-                if !inbound.contains_key(&reg_id) || !outbound.contains_key(&reg_id) {
-                    return Err(Error::Missing(format!("unbound registry {reg_id}")));
+                for reader in inbound.values().chain(outbound.values()) {
+                    let pub_id = reader.active_publication_id(self.epoch, &self.lifetime)?;
+                    if pub_id != item_pub {
+                        return Err(Error::State(
+                            "recipes/tags endpoint publication does not match item translator publication",
+                        ));
+                    }
                 }
-                Ok(())
             }
             TranslatorBacking::Snapshot(snapshot) => {
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
@@ -2393,6 +2564,37 @@ impl<'a> RecipesTagsTranslator<'a> {
                         "recipes/tags snapshot epoch/lifetime mismatch",
                     ));
                 }
+                if snapshot.publication_id() != item_pub {
+                    return Err(Error::State(
+                        "recipes/tags snapshot publication does not match item translator publication",
+                    ));
+                }
+            }
+        }
+        Ok(item_pub)
+    }
+
+    fn ensure_registry_bound(&self, registry: &str) -> Result<()> {
+        let reg_id = Id::parse(registry)?;
+        self.verify_active_publication()?;
+        match &self.backing {
+            TranslatorBacking::Endpoints { inbound, outbound } => {
+                let in_reader = inbound
+                    .get(&reg_id)
+                    .ok_or_else(|| Error::Missing(format!("unbound registry {reg_id}")))?;
+                let out_reader = outbound
+                    .get(&reg_id)
+                    .ok_or_else(|| Error::Missing(format!("unbound registry {reg_id}")))?;
+                let in_pub = in_reader.active_publication_id(self.epoch, &self.lifetime)?;
+                let out_pub = out_reader.active_publication_id(self.epoch, &self.lifetime)?;
+                if in_pub != out_pub {
+                    return Err(Error::State(
+                        "inbound and outbound endpoints do not share a common publication",
+                    ));
+                }
+                Ok(())
+            }
+            TranslatorBacking::Snapshot(snapshot) => {
                 snapshot.table(&reg_id)?;
                 Ok(())
             }
@@ -2401,6 +2603,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     fn translate_inbound(&self, registry: &str, server_id: i32) -> Result<LocalRegistryRef> {
         let reg_id = Id::parse(registry)?;
+        self.verify_active_publication()?;
         match &self.backing {
             TranslatorBacking::Endpoints { inbound, .. } => {
                 let handle = inbound
@@ -2409,11 +2612,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                 handle.translate_inbound(self.epoch, &self.lifetime, server_id)
             }
             TranslatorBacking::Snapshot(snapshot) => {
-                if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
-                    return Err(Error::State(
-                        "recipes/tags snapshot epoch/lifetime mismatch",
-                    ));
-                }
                 let table = snapshot.table(&reg_id)?;
                 let entry = table.translate_inbound(server_id)?;
                 Ok(LocalRegistryRef {
@@ -2426,6 +2624,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     fn translate_outbound(&self, registry: &str, local: &LocalRegistryRef) -> Result<i32> {
         let reg_id = Id::parse(registry)?;
+        self.verify_active_publication()?;
         match &self.backing {
             TranslatorBacking::Endpoints { outbound, .. } => {
                 let handle = outbound
@@ -2434,11 +2633,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                 handle.translate_outbound(self.epoch, &self.lifetime, local)
             }
             TranslatorBacking::Snapshot(snapshot) => {
-                if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
-                    return Err(Error::State(
-                        "recipes/tags snapshot epoch/lifetime mismatch",
-                    ));
-                }
                 let table = snapshot.table(&reg_id)?;
                 let entry = table.translate_outbound(local.local_id)?;
                 if entry.id != local.id {
@@ -2448,6 +2642,76 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
                 Ok(entry.server_id)
             }
+        }
+    }
+
+    /// Build a publication-bound [`RecipeIndex`] for `pkt` and record it as this
+    /// translator's active recipe-set generation, superseding any earlier index.
+    pub fn build_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
+        let publication_id = self.verify_active_publication()?;
+        let mut recipes = BTreeMap::new();
+        for holder in &pkt.recipes {
+            if recipes
+                .insert(holder.id.clone(), holder.serializer.clone())
+                .is_some()
+            {
+                return Err(Error::Duplicate(format!("recipe {}", holder.id)));
+            }
+        }
+        let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let mut active = self
+            .active_recipe_generation
+            .lock()
+            .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+        *active = Some(generation);
+        Ok(RecipeIndex {
+            translator_id: self.translator_id,
+            publication_id,
+            epoch: self.epoch,
+            lifetime: self.lifetime.clone(),
+            generation,
+            recipes,
+        })
+    }
+
+    fn verify_recipe_index(&self, index: &RecipeIndex) -> Result<()> {
+        let live_pub = self.verify_active_publication()?;
+        if index.translator_id != self.translator_id
+            || index.publication_id != live_pub
+            || index.epoch != self.epoch
+            || index.lifetime != self.lifetime
+        {
+            return Err(Error::State(
+                "recipe index does not belong to this active translator publication",
+            ));
+        }
+        let active = self
+            .active_recipe_generation
+            .lock()
+            .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+        if *active != Some(index.generation) {
+            return Err(Error::State(
+                "recipe index has been superseded by a newer recipe publication",
+            ));
+        }
+        Ok(())
+    }
+
+    fn classify_particle(&self, id: &Id) -> ParticleDispatch {
+        let s = id.as_str();
+        if BLOCK_STATE_PARTICLE_TYPES.contains(&s) {
+            ParticleDispatch::BlockState
+        } else if s == "minecraft:item" {
+            ParticleDispatch::ItemStack
+        } else if s == "minecraft:dust" {
+            ParticleDispatch::Dust
+        } else if self.custom_codecs.particles.contains_key(id) {
+            ParticleDispatch::Custom
+        } else if COMPLEX_UNSUPPORTED_BUILTIN_PARTICLES.contains(&s) || !s.starts_with("minecraft:")
+        {
+            ParticleDispatch::Unsupported
+        } else {
+            ParticleDispatch::Simple
         }
     }
 
@@ -2462,6 +2726,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         phase: Phase,
         bytes: &[u8],
     ) -> Result<UpdateTagsPacket> {
+        self.verify_active_publication()?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let reg_count = r.read_count(self.limits.max_tag_registries)?;
         let mut registries = Vec::with_capacity(reg_count);
@@ -2513,6 +2778,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode a local [`UpdateTagsPacket`] into outbound wire bytes using server numeric IDs.
     pub fn encode_outbound_update_tags(&self, pkt: &UpdateTagsPacket) -> Result<Vec<u8>> {
+        self.verify_active_publication()?;
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         w.write_count(pkt.registries.len(), self.limits.max_tag_registries)?;
         let mut seen_registries = BTreeSet::new();
@@ -2668,8 +2934,12 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// Decode and semantically translate an inbound `ClientboundUpdateRecipesPacket`
     /// (`minecraft:update_recipes`).
     pub fn decode_inbound_update_recipes(&self, bytes: &[u8]) -> Result<UpdateRecipesPacket> {
+        self.verify_active_publication()?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let mut stack_budget = StackBudget::new(self.item_translator.limits());
+        let mut stack_budget = StackBudget::with_max_stacks(
+            self.item_translator.limits().max_nesting_depth,
+            self.limits.max_recipe_packet_stacks,
+        );
         let mut nbt_budget = NbtBudget::default();
 
         let count = r.read_count(self.limits.max_recipes)?;
@@ -2868,13 +3138,24 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
 
         r.finish()?;
+        // Decoding a new inbound recipe set invalidates any previously issued RecipeIndex
+        // until the caller indexes the new packet via `build_recipe_index`.
+        let mut active = self
+            .active_recipe_generation
+            .lock()
+            .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+        *active = None;
         Ok(UpdateRecipesPacket { recipes })
     }
 
     /// Encode a local [`UpdateRecipesPacket`] into outbound wire bytes.
     pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
+        self.verify_active_publication()?;
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        let mut stack_budget = StackBudget::new(self.item_translator.limits());
+        let mut stack_budget = StackBudget::with_max_stacks(
+            self.item_translator.limits().max_nesting_depth,
+            self.limits.max_recipe_packet_stacks,
+        );
         let mut nbt_budget = NbtBudget::default();
 
         w.write_count(pkt.recipes.len(), self.limits.max_recipes)?;
@@ -3083,6 +3364,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         bytes: &[u8],
         index: &RecipeIndex,
     ) -> Result<PlaceGhostRecipePacket> {
+        self.verify_recipe_index(index)?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let container_id = r.read_i8()?;
         let recipe_id = r.read_id()?;
@@ -3102,6 +3384,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         pkt: &PlaceGhostRecipePacket,
         index: &RecipeIndex,
     ) -> Result<Vec<u8>> {
+        self.verify_recipe_index(index)?;
         if !index.contains(&pkt.recipe_id) {
             return Err(Error::Missing(format!("unknown recipe {}", pkt.recipe_id)));
         }
@@ -3117,6 +3400,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         pkt: &PlaceRecipePacket,
         index: &RecipeIndex,
     ) -> Result<Vec<u8>> {
+        self.verify_recipe_index(index)?;
         if !index.contains(&pkt.recipe_id) {
             return Err(Error::Missing(format!("unknown recipe {}", pkt.recipe_id)));
         }
@@ -3133,6 +3417,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         bytes: &[u8],
         index: &RecipeIndex,
     ) -> Result<PlaceRecipePacket> {
+        self.verify_recipe_index(index)?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let container_id = r.read_i8()?;
         let recipe_id = r.read_id()?;
@@ -3154,6 +3439,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         pkt: &RecipeBookSeenRecipePacket,
         index: &RecipeIndex,
     ) -> Result<Vec<u8>> {
+        self.verify_recipe_index(index)?;
         if !index.contains(&pkt.recipe_id) {
             return Err(Error::Missing(format!("unknown recipe {}", pkt.recipe_id)));
         }
@@ -3168,6 +3454,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         bytes: &[u8],
         index: &RecipeIndex,
     ) -> Result<RecipeBookSeenRecipePacket> {
+        self.verify_recipe_index(index)?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let recipe_id = r.read_id()?;
         r.finish()?;
@@ -3261,6 +3548,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         bytes: &[u8],
         index: &RecipeIndex,
     ) -> Result<RecipeBookUpdatePacket> {
+        self.verify_recipe_index(index)?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let state = r.read_varint()?;
         let settings = Self::read_recipe_book_settings(&mut r)?;
@@ -3288,6 +3576,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         pkt: &RecipeBookUpdatePacket,
         index: &RecipeIndex,
     ) -> Result<Vec<u8>> {
+        self.verify_recipe_index(index)?;
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         match pkt {
             RecipeBookUpdatePacket::Init {
@@ -3347,7 +3636,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         Ok(w.finish())
     }
 
-    /// Decode NeoForge 21.1.248 extended open-screen payload (`neoforge:open_screen`).
+    /// Decode NeoForge 21.1.248 extended open-screen payload (`neoforge:advanced_open_screen`).
     pub fn decode_inbound_extended_open_screen(
         &self,
         bytes: &[u8],
@@ -3363,12 +3652,19 @@ impl<'a> RecipesTagsTranslator<'a> {
         let adapter = self.custom_codecs.menus.get(&menu_type.id).ok_or_else(|| {
             Error::UnsupportedTask(format!("unregistered extended menu type {}", menu_type.id))
         })?;
+        let extra_len = r.read_count(self.limits.max_extended_menu_data_bytes)?;
+        let extra_bytes = r.read_bytes(extra_len)?;
+        let mut sub_r = ComponentWireReader::with_max_bytes(
+            &extra_bytes,
+            self.limits.max_extended_menu_data_bytes,
+        )?;
         let mut ctx = RecipesTagsCustomContext {
             translator: self,
             stack_budget: &mut stack_budget,
             nbt_budget: &mut nbt_budget,
         };
-        let extra_data = adapter.decode_inbound(&mut r, &mut ctx)?;
+        let extra_data = adapter.decode_inbound(&mut sub_r, &mut ctx)?;
+        sub_r.finish()?;
         if extra_data.as_bytes().len() > self.limits.max_extended_menu_data_bytes {
             return Err(Error::Limit("extended menu data"));
         }
@@ -3381,7 +3677,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         })
     }
 
-    /// Encode NeoForge 21.1.248 extended open-screen payload (`neoforge:open_screen`).
+    /// Encode NeoForge 21.1.248 extended open-screen payload (`neoforge:advanced_open_screen`).
     pub fn encode_outbound_extended_open_screen(
         &self,
         pkt: &ExtendedOpenScreenPacket,
@@ -3407,12 +3703,16 @@ impl<'a> RecipesTagsTranslator<'a> {
         w.write_varint(pkt.container_id)?;
         w.write_varint(menu_server_id)?;
         encode_nbt_value(&pkt.title, &mut w, &mut nbt_budget)?;
+        let mut sub_w = ComponentWireWriter::new(self.limits.max_extended_menu_data_bytes);
         let mut ctx = RecipesTagsCustomContext {
             translator: self,
             stack_budget: &mut stack_budget,
             nbt_budget: &mut nbt_budget,
         };
-        adapter.encode_outbound(&pkt.extra_data, &mut w, &mut ctx)?;
+        adapter.encode_outbound(&pkt.extra_data, &mut sub_w, &mut ctx)?;
+        let extra_bytes = sub_w.finish();
+        w.write_count(extra_bytes.len(), self.limits.max_extended_menu_data_bytes)?;
+        w.write_slice(&extra_bytes)?;
         Ok(w.finish())
     }
 
@@ -3423,7 +3723,7 @@ impl<'a> RecipesTagsTranslator<'a> {
     ) -> Result<Vec<u8>> {
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         w.write_i8(pkt.container_id)?;
-        w.write_i8(pkt.button_id)?;
+        w.write_varint(pkt.button_id)?;
         Ok(w.finish())
     }
 
@@ -3434,7 +3734,7 @@ impl<'a> RecipesTagsTranslator<'a> {
     ) -> Result<ContainerButtonClickPacket> {
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let container_id = r.read_i8()?;
-        let button_id = r.read_i8()?;
+        let button_id = r.read_varint()?;
         r.finish()?;
         Ok(ContainerButtonClickPacket {
             container_id,
@@ -3520,16 +3820,8 @@ impl<'a> RecipesTagsTranslator<'a> {
                     component_type.id
                 )));
             }
-            if is_persistent_only_data_component(component_type.id.as_str())
-                && !self
-                    .item_translator
-                    .limits()
-                    .allow_persistent_only_wire_components
-            {
-                return Err(Error::Invalid(
-                    "persistent-only data component rejected on wire",
-                ));
-            }
+            self.item_translator
+                .ensure_wire_component_allowed(&component_type.id)?;
             let value = self.item_translator.decode_component_value(
                 &component_type.id,
                 r,
@@ -3582,14 +3874,11 @@ impl<'a> RecipesTagsTranslator<'a> {
                     entry.component_type.id
                 )));
             }
-            if is_persistent_only_data_component(entry.component_type.id.as_str())
-                && !self
-                    .item_translator
-                    .limits()
-                    .allow_persistent_only_wire_components
-            {
+            self.item_translator
+                .ensure_wire_component_allowed(&entry.component_type.id)?;
+            if entry.value.expected_component_id() != entry.component_type.id.as_str() {
                 return Err(Error::Invalid(
-                    "persistent-only data component rejected on wire",
+                    "merchant predicate component value does not match component_type",
                 ));
             }
             let comp_server_id = self
@@ -3960,64 +4249,75 @@ impl<'a> RecipesTagsTranslator<'a> {
 
         let particle_server_id = r.read_varint()?;
         let particle_type = self.translate_inbound(REGISTRY_PARTICLE_TYPE, particle_server_id)?;
-        let pt_str = particle_type.id.as_str();
-
-        let particle = if BLOCK_STATE_PARTICLE_TYPES.contains(&pt_str) {
-            let bs = self.block_states.ok_or_else(|| {
-                Error::Missing("block-state particle requires bound BlockStateTable".into())
-            })?;
-            let server_state_id = r.read_varint()?;
-            let translated = bs.translate_state_inbound(server_state_id)?;
-            ParticleOptions::BlockState {
-                particle_type,
-                local_block_state_id: translated.local_state_id,
+        let particle = match self.classify_particle(&particle_type.id) {
+            ParticleDispatch::BlockState => {
+                let bs = self.block_states.ok_or_else(|| {
+                    Error::Missing("block-state particle requires bound BlockStateTable".into())
+                })?;
+                let server_state_id = r.read_varint()?;
+                let translated = bs.translate_state_inbound(server_state_id)?;
+                ParticleOptions::BlockState {
+                    particle_type,
+                    local_block_state_id: translated.local_state_id,
+                }
             }
-        } else if pt_str == "minecraft:item" {
-            let item = self.item_translator.decode_non_empty_stack(
-                &mut r,
-                1,
-                &mut stack_budget,
-                &mut nbt_budget,
-            )?;
-            ParticleOptions::ItemStack {
-                particle_type,
-                item,
+            ParticleDispatch::ItemStack => {
+                let item = self.item_translator.decode_non_empty_stack(
+                    &mut r,
+                    1,
+                    &mut stack_budget,
+                    &mut nbt_budget,
+                )?;
+                ParticleOptions::ItemStack {
+                    particle_type,
+                    item,
+                }
             }
-        } else if pt_str == "minecraft:dust" {
-            let r_bits = r.read_f32_finite()?;
-            let g_bits = r.read_f32_finite()?;
-            let b_bits = r.read_f32_finite()?;
-            let scale_bits = r.read_f32_finite()?;
-            ParticleOptions::Dust {
-                particle_type,
-                r_bits,
-                g_bits,
-                b_bits,
-                scale_bits,
+            ParticleDispatch::Dust => {
+                let r_bits = r.read_f32_finite()?;
+                let g_bits = r.read_f32_finite()?;
+                let b_bits = r.read_f32_finite()?;
+                let scale_bits = r.read_f32_finite()?;
+                ParticleOptions::Dust {
+                    particle_type,
+                    r_bits,
+                    g_bits,
+                    b_bits,
+                    scale_bits,
+                }
             }
-        } else if let Some(codec) = self.custom_codecs.particles.get(&particle_type.id) {
-            let mut ctx = RecipesTagsCustomContext {
-                translator: self,
-                stack_budget: &mut stack_budget,
-                nbt_budget: &mut nbt_budget,
-            };
-            let payload = codec.decode_inbound(&mut r, &mut ctx)?;
-            if payload.as_bytes().len() > self.limits.max_custom_particle_bytes {
-                return Err(Error::Limit("custom particle payload"));
+            ParticleDispatch::Custom => {
+                let codec = self
+                    .custom_codecs
+                    .particles
+                    .get(&particle_type.id)
+                    .ok_or_else(|| {
+                        Error::UnsupportedTask(format!(
+                            "unregistered custom particle type {}",
+                            particle_type.id
+                        ))
+                    })?;
+                let mut ctx = RecipesTagsCustomContext {
+                    translator: self,
+                    stack_budget: &mut stack_budget,
+                    nbt_budget: &mut nbt_budget,
+                };
+                let payload = codec.decode_inbound(&mut r, &mut ctx)?;
+                if payload.as_bytes().len() > self.limits.max_custom_particle_bytes {
+                    return Err(Error::Limit("custom particle payload"));
+                }
+                ParticleOptions::Custom {
+                    particle_type,
+                    payload,
+                }
             }
-            ParticleOptions::Custom {
-                particle_type,
-                payload,
+            ParticleDispatch::Unsupported => {
+                return Err(Error::UnsupportedTask(format!(
+                    "unregistered complex/modded particle type {}",
+                    particle_type.id
+                )));
             }
-        } else if COMPLEX_UNSUPPORTED_BUILTIN_PARTICLES.contains(&pt_str)
-            || !pt_str.starts_with("minecraft:")
-        {
-            return Err(Error::UnsupportedTask(format!(
-                "unregistered complex/modded particle type {}",
-                particle_type.id
-            )));
-        } else {
-            ParticleOptions::Simple { particle_type }
+            ParticleDispatch::Simple => ParticleOptions::Simple { particle_type },
         };
 
         r.finish()?;
@@ -4056,15 +4356,9 @@ impl<'a> RecipesTagsTranslator<'a> {
 
         match &pkt.particle {
             ParticleOptions::Simple { particle_type } => {
-                let pt_str = particle_type.id.as_str();
-                if BLOCK_STATE_PARTICLE_TYPES.contains(&pt_str)
-                    || pt_str == "minecraft:item"
-                    || pt_str == "minecraft:dust"
-                    || COMPLEX_UNSUPPORTED_BUILTIN_PARTICLES.contains(&pt_str)
-                    || !pt_str.starts_with("minecraft:")
-                {
+                if self.classify_particle(&particle_type.id) != ParticleDispatch::Simple {
                     return Err(Error::Invalid(
-                        "non-simple particle type cannot use ParticleOptions::Simple",
+                        "non-simple or custom-registered particle type cannot use ParticleOptions::Simple",
                     ));
                 }
                 let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type)?;

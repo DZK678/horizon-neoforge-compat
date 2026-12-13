@@ -28,14 +28,15 @@ use horizon_neoforge_compat::{
         ItemCost, LevelParticlesPacket, MerchantOffer, MerchantOffersPacket, OpenScreenPacket,
         ParticleOptions, PlaceGhostRecipePacket, PlaceRecipePacket, RecipeBody,
         RecipeBookCategoryState, RecipeBookSeenRecipePacket, RecipeBookSettings,
-        RecipeBookUpdatePacket, RecipeHolder, RecipeIndex, RecipesTagsCustomCodecs,
-        RecipesTagsCustomContext, RecipesTagsEndpointHandle, RecipesTagsLimits,
+        RecipeBookUpdatePacket, RecipeHolder, RecipesTagsCustomCodecs, RecipesTagsCustomContext,
+        RecipesTagsEndpointHandle, RecipesTagsEndpointReader, RecipesTagsLimits,
         RecipesTagsTranslator, RemoveMobEffectPacket, SoundPacket, SoundSource, StatEntry,
         SurfaceRequirement, TagEntry, TagIndex, TagRegistryEntries, UpdateAttributesPacket,
         UpdateMobEffectPacket, UpdateRecipesPacket, UpdateTagsPacket, BUILTIN_RECIPE_SERIALIZERS,
-        MAX_RECIPES_TAGS_PACKET_BYTES, REGISTRY_CUSTOM_STAT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID,
-        REGISTRY_INGREDIENT_SERIALIZER, REGISTRY_MENU, REGISTRY_PARTICLE_TYPE,
-        REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE, REGISTRY_STAT_TYPE,
+        MAX_RECIPES_TAGS_PACKET_BYTES, MAX_RECIPE_PACKET_STACKS, NEOFORGE_OPEN_SCREEN_CHANNEL,
+        REGISTRY_CUSTOM_STAT, REGISTRY_ENTITY_TYPE, REGISTRY_FLUID, REGISTRY_INGREDIENT_SERIALIZER,
+        REGISTRY_MENU, REGISTRY_PARTICLE_TYPE, REGISTRY_RECIPE_SERIALIZER, REGISTRY_RECIPE_TYPE,
+        REGISTRY_STAT_TYPE,
     },
     registry::Snapshot,
     registry_sync::RegistrySyncHost,
@@ -70,7 +71,7 @@ struct FullHarness {
     lifetime: ContentLifetime,
     host: ContentTransactionHost,
     item_handles: Vec<ItemEndpointHandle>,
-    rt_handles: Vec<RecipesTagsEndpointHandle>,
+    rt_handles: Vec<RecipesTagsEndpointReader>,
     block_catalog: BlockCatalog,
     specs: Vec<SupportedRegistrySpec>,
 }
@@ -158,12 +159,12 @@ fn build_harness(generation: u64) -> FullHarness {
                 };
                 let h_in = RecipesTagsEndpointHandle::new(in_p.clone());
                 let h_out = RecipesTagsEndpointHandle::new(out_p.clone());
+                rt_handles.push(h_in.reader());
+                rt_handles.push(h_out.reader());
                 paths.push(in_p);
                 paths.push(out_p);
-                consumers.push(Box::new(h_in.clone()));
-                consumers.push(Box::new(h_out.clone()));
-                rt_handles.push(h_in);
-                rt_handles.push(h_out);
+                consumers.push(Box::new(h_in));
+                consumers.push(Box::new(h_out));
             }
             reg_specs.push(
                 SupportedRegistrySpec::new(domain, true, paths, entries, AliasPolicy::RejectAll)
@@ -631,9 +632,20 @@ fn content_surface_audit_invariants_and_pre_finish_gate() {
         Err(Error::UnsupportedTask(_))
     ));
     assert!(matches!(
-        gate.certify_custom_id(id("minecraft:select_known_packs")),
+        gate.certify_custom(deferred[0].clone()),
         Err(Error::Invalid(_))
     ));
+    assert_eq!(
+        NEOFORGE_OPEN_SCREEN_CHANNEL,
+        "neoforge:advanced_open_screen"
+    );
+    assert!(ContentSurfaceGate::lookup(
+        NEOFORGE_OPEN_SCREEN_CHANNEL,
+        Phase::Play,
+        PacketDirection::Inbound,
+        ContentSurfaceCategory::CustomPayload,
+    )
+    .is_some());
 
     // Explicitly rejected items fail closed and cannot be bypassed.
     for (rejected_id, phase, cat) in [
@@ -671,7 +683,7 @@ fn content_surface_audit_invariants_and_pre_finish_gate() {
             Err(Error::UnsupportedTask(_))
         ));
         assert!(matches!(
-            gate.certify_custom_id(id(rejected_id)),
+            gate.certify_custom(req[0].clone()),
             Err(Error::Invalid(_))
         ));
     }
@@ -701,13 +713,26 @@ fn content_surface_audit_invariants_and_pre_finish_gate() {
         gate.verify_before_finish(&custom_req),
         Err(Error::UnsupportedTask(_))
     ));
-    gate.certify_custom_id(id("create:milling")).unwrap();
+    gate.certify_custom(custom_req[0].clone()).unwrap();
     assert!(matches!(
-        gate.certify_custom_id(id("create:milling")),
+        gate.certify_custom(custom_req[0].clone()),
         Err(Error::Duplicate(_))
     ));
     gate.verify_before_finish(&custom_req)
-        .expect("certified custom ID passes");
+        .expect("certified custom surface passes");
+
+    // Certifying create:milling as a Play Serializer must NOT waive a Configuration CustomPayload!
+    let cross_phase_req = vec![SurfaceRequirement::new(
+        "create:milling",
+        Phase::Configuration,
+        PacketDirection::Inbound,
+        ContentSurfaceCategory::CustomPayload,
+    )
+    .unwrap()];
+    assert!(matches!(
+        gate.verify_before_finish(&cross_phase_req),
+        Err(Error::UnsupportedTask(_))
+    ));
 }
 
 #[test]
@@ -744,17 +769,12 @@ fn step19_transaction_lifecycle_commit_rebind_rotate_and_revoke() {
     let dec1 = rt_tx.decode_inbound_open_screen(&wire1).unwrap();
     assert_eq!(dec1, open);
 
-    // Tear down epoch 1 cleanly, then commit epoch 2 on a new host sharing the exact same live endpoint handles with shifted server IDs.
+    // Tear down epoch 1 cleanly, transfer single-owner consumers to host2 via into_consumers(),
+    // and commit epoch 2 on a rotated lifetime with shifted server IDs.
     h.host.clear_epoch(1);
     assert!(rt_tx.encode_outbound_open_screen(&open).is_err());
     let next_lifetime = ContentLifetime::baseline(2, "step23-profile").unwrap();
-    let mut consumers2: Vec<Box<dyn ContentPacketPathConsumer>> = Vec::new();
-    for handle in &h.item_handles {
-        consumers2.push(Box::new(handle.clone()));
-    }
-    for handle in &h.rt_handles {
-        consumers2.push(Box::new(handle.clone()));
-    }
+    let consumers2 = h.host.into_consumers();
     let inv2 = SupportedContentInventory::new(
         next_lifetime.clone(),
         ContentTransactionLimits::default(),
@@ -1456,7 +1476,7 @@ fn recipe_index_ghost_place_seen_and_recipe_book_packets() {
             },
         ],
     };
-    let index = RecipeIndex::from_packet(&recipes_pkt).unwrap();
+    let index = rt_tx.build_recipe_index(&recipes_pkt).unwrap();
     assert_eq!(index.len(), 2);
     assert!(!index.is_empty());
     assert!(index.contains(&id("minecraft:r_one")));
@@ -1617,12 +1637,39 @@ fn open_screen_extended_open_screen_and_menu_controls() {
         extra_data: CustomMenuDataValue::new(extra).unwrap(),
     };
     let ext_wire = rt_tx.encode_outbound_extended_open_screen(&ext).unwrap();
+    // Independent wire fixture for NeoForge 21.1.248 AdvancedOpenScreenPayload:
+    // VarInt(container_id=9) | VarInt(menu_server_id=150) | NBT_String("Mechanical Crafter")
+    // | VarInt(extra_len=3) | VarInt(oak_planks server_id=153) | u8(grid=3)
+    let mut expected_ext_wire = Vec::new();
+    expected_ext_wire.push(9u8); // container_id = 9
+    expected_ext_wire.extend_from_slice(&[0x96, 0x01]); // VarInt(150)
+    expected_ext_wire.push(8u8); // TAG_String
+    expected_ext_wire.extend_from_slice(&(18u16).to_be_bytes());
+    expected_ext_wire.extend_from_slice(b"Mechanical Crafter");
+    expected_ext_wire.push(3u8); // VarInt(extra_bytes.len() = 3)
+    expected_ext_wire.extend_from_slice(&[0x99, 0x01]); // VarInt(153)
+    expected_ext_wire.push(3u8); // grid_size = 3
+    assert_eq!(ext_wire, expected_ext_wire);
     assert_eq!(
         rt_tx
             .decode_inbound_extended_open_screen(&ext_wire)
             .unwrap(),
         ext
     );
+    // Truncated length-prefixed extra data fails closed
+    let mut truncated_ext = ext_wire.clone();
+    truncated_ext.pop();
+    assert!(rt_tx
+        .decode_inbound_extended_open_screen(&truncated_ext)
+        .is_err());
+    // Trailing extra bytes inside the declared length slice fail closed
+    let mut trailing_ext = expected_ext_wire.clone();
+    let len_idx = trailing_ext.len() - 4;
+    trailing_ext[len_idx] = 4; // declare 4 bytes instead of 3
+    trailing_ext.push(0x99);
+    assert!(rt_tx
+        .decode_inbound_extended_open_screen(&trailing_ext)
+        .is_err());
 
     // Unregistered extended menu fails closed
     let unreg_ext = ExtendedOpenScreenPacket {
@@ -1636,12 +1683,13 @@ fn open_screen_extended_open_screen_and_menu_controls() {
         Err(Error::UnsupportedTask(_))
     ));
 
-    // Menu controls
+    // Menu controls (including multi-byte VarInt button_id = 128 -> [0x05, 0x80, 0x01])
     let btn = ContainerButtonClickPacket {
         container_id: 5,
-        button_id: 2,
+        button_id: 128,
     };
     let bw = rt_tx.encode_outbound_container_button_click(&btn).unwrap();
+    assert_eq!(bw, vec![0x05, 0x80, 0x01]);
     assert_eq!(
         rt_tx.decode_inbound_container_button_click(&bw).unwrap(),
         btn
@@ -2112,4 +2160,577 @@ fn limits_validation_and_production_finish_gates_unchanged() {
     // Production finish refusal remains completely unchanged.
     let mut loader = Loader::new(MINECRAFT, PROTOCOL, NEOFORGE, vec![]).unwrap();
     assert!(loader.finish_configuration().is_err());
+}
+
+#[test]
+fn zero_tag_update_tags_enforces_active_epoch_and_fails_when_uncommitted_or_revoked() {
+    let mut h = build_harness(1);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    // Zero-tag registry entry for a bound registry (`minecraft:item`)
+    let zero_tag_pkt = UpdateTagsPacket {
+        phase: Phase::Configuration,
+        registries: vec![TagRegistryEntries {
+            registry: id(REGISTRY_ITEM),
+            tags: vec![],
+        }],
+    };
+    // Wire bytes: count=1, id="minecraft:item", tag_count=0
+    let mut zero_tag_wire = vec![1u8];
+    zero_tag_wire.push(REGISTRY_ITEM.len() as u8);
+    zero_tag_wire.extend_from_slice(REGISTRY_ITEM.as_bytes());
+    zero_tag_wire.push(0u8);
+
+    // Before commit: MUST fail closed!
+    assert!(matches!(
+        rt_tx.encode_outbound_update_tags(&zero_tag_pkt),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.decode_inbound_update_tags(Phase::Configuration, &zero_tag_wire),
+        Err(Error::State(_))
+    ));
+
+    // After commit: zero-tag registry succeeds!
+    commit_epoch(&mut h, 1, 0);
+    let encoded = rt_tx.encode_outbound_update_tags(&zero_tag_pkt).unwrap();
+    assert_eq!(encoded, zero_tag_wire);
+    assert_eq!(
+        rt_tx
+            .decode_inbound_update_tags(Phase::Configuration, &encoded)
+            .unwrap(),
+        zero_tag_pkt
+    );
+
+    // After revocation: MUST fail closed again!
+    h.host.revoke_epoch(1);
+    assert!(matches!(
+        rt_tx.encode_outbound_update_tags(&zero_tag_pkt),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.decode_inbound_update_tags(Phase::Configuration, &zero_tag_wire),
+        Err(Error::State(_))
+    ));
+}
+
+#[test]
+fn recipe_index_rejects_stale_rebind_replacement_and_revocation() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let pkt_a = UpdateRecipesPacket {
+        recipes: vec![RecipeHolder {
+            id: id("minecraft:recipe_a"),
+            serializer: lref("minecraft:crafting_special_armordye", 102),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Misc,
+            },
+        }],
+    };
+    let idx_a = rt_tx.build_recipe_index(&pkt_a).unwrap();
+    let place_a = PlaceRecipePacket {
+        container_id: 1,
+        recipe_id: id("minecraft:recipe_a"),
+        shift_down: false,
+    };
+    let ghost_a = PlaceGhostRecipePacket {
+        container_id: 1,
+        recipe_id: id("minecraft:recipe_a"),
+    };
+    let seen_a = RecipeBookSeenRecipePacket {
+        recipe_id: id("minecraft:recipe_a"),
+    };
+    let rb_a = RecipeBookUpdatePacket::Add {
+        settings: RecipeBookSettings::default(),
+        recipes: vec![id("minecraft:recipe_a")],
+    };
+
+    // Valid under active idx_a
+    let place_wire = rt_tx
+        .encode_outbound_place_recipe(&place_a, &idx_a)
+        .unwrap();
+    let ghost_wire = rt_tx
+        .encode_outbound_place_ghost_recipe(&ghost_a, &idx_a)
+        .unwrap();
+    let seen_wire = rt_tx
+        .encode_outbound_recipe_book_seen(&seen_a, &idx_a)
+        .unwrap();
+    let rb_wire = rt_tx
+        .encode_outbound_recipe_book_update(&rb_a, &idx_a)
+        .unwrap();
+
+    // Decoding a new UpdateRecipesPacket invalidates idx_a immediately
+    let pkt_b = UpdateRecipesPacket {
+        recipes: vec![RecipeHolder {
+            id: id("minecraft:recipe_b"),
+            serializer: lref("minecraft:crafting_special_armordye", 102),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Misc,
+            },
+        }],
+    };
+    let pkt_b_wire = rt_tx.encode_outbound_update_recipes(&pkt_b).unwrap();
+    let decoded_b = rt_tx.decode_inbound_update_recipes(&pkt_b_wire).unwrap();
+    assert_eq!(decoded_b, pkt_b);
+
+    // Stale idx_a is rejected on ALL follow-up recipe codecs
+    assert!(matches!(
+        rt_tx.encode_outbound_place_recipe(&place_a, &idx_a),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.decode_inbound_place_recipe(&place_wire, &idx_a),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.encode_outbound_place_ghost_recipe(&ghost_a, &idx_a),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.decode_inbound_place_ghost_recipe(&ghost_wire, &idx_a),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.encode_outbound_recipe_book_seen(&seen_a, &idx_a),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.decode_inbound_recipe_book_seen(&seen_wire, &idx_a),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.encode_outbound_recipe_book_update(&rb_a, &idx_a),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.decode_inbound_recipe_book_update(&rb_wire, &idx_a),
+        Err(Error::State(_))
+    ));
+
+    // Building idx_b works for recipe_b, then rebinding to epoch 2 invalidates idx_b
+    let idx_b = rt_tx.build_recipe_index(&decoded_b).unwrap();
+    let seen_b = RecipeBookSeenRecipePacket {
+        recipe_id: id("minecraft:recipe_b"),
+    };
+    let seen_b_wire = rt_tx
+        .encode_outbound_recipe_book_seen(&seen_b, &idx_b)
+        .unwrap();
+
+    let next_lifetime = ContentLifetime::baseline(2, "step23-profile").unwrap();
+    let consumers2 = h.host.into_consumers();
+    let inv2 = SupportedContentInventory::new(
+        next_lifetime.clone(),
+        ContentTransactionLimits::default(),
+        h.specs.clone(),
+    )
+    .unwrap();
+    let mut host2 = ContentTransactionHost::new(inv2, consumers2).unwrap();
+    let mut snaps2 = BTreeMap::new();
+    for spec in &h.specs {
+        let reg_id = spec.domain.registry_id().unwrap();
+        let mut ids = BTreeMap::new();
+        for (i, e) in spec.entries.values().enumerate() {
+            ids.insert(250 + (i as i32) * 3, e.id.clone());
+        }
+        snaps2.insert(
+            reg_id.clone(),
+            Snapshot {
+                registry: reg_id,
+                ids,
+                aliases: BTreeMap::new(),
+            },
+        );
+    }
+    let staged2 = host2.validate_content(2, &snaps2).unwrap();
+    host2.commit_atomically(2, staged2).unwrap();
+
+    let item_tx2 = item_tx.rebind_epoch(2, next_lifetime.clone()).unwrap();
+    let rt_tx2 = rt_tx
+        .rebind_epoch(2, next_lifetime, &item_tx2, None)
+        .unwrap();
+    assert!(matches!(
+        rt_tx2.decode_inbound_recipe_book_seen(&seen_b_wire, &idx_b),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx2.encode_outbound_recipe_book_seen(&seen_b, &idx_b),
+        Err(Error::State(_))
+    ));
+
+    // Indexing on epoch 2 succeeds, then revoking epoch 2 invalidates that index too
+    let idx_b2 = rt_tx2.build_recipe_index(&decoded_b).unwrap();
+    let _ = rt_tx2
+        .encode_outbound_recipe_book_seen(&seen_b, &idx_b2)
+        .unwrap();
+    host2.revoke_epoch(2);
+    assert!(matches!(
+        rt_tx2.encode_outbound_recipe_book_seen(&seen_b, &idx_b2),
+        Err(Error::State(_))
+    ));
+}
+
+#[test]
+fn stock_sized_1250_recipe_packet_succeeds_under_separate_recipe_stack_budget() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(), // max_total_stacks = 512!
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    // 1,250 smelting recipes = 2,500 stacks (1,250 ingredient stacks + 1,250 result stacks),
+    // far above ItemCodecLimits::default().max_total_stacks (512) and >= MC 1.21.1's 1,249 recipes.
+    let mut recipes = Vec::with_capacity(1_250);
+    for i in 0..1_250usize {
+        recipes.push(RecipeHolder {
+            id: id(&format!("minecraft:stock_smelt_{i:04}")),
+            serializer: lref("minecraft:smelting", 116),
+            body: RecipeBody::Cooking {
+                kind: CookingRecipeKind::Smelting,
+                group: String::new(),
+                category: CookingBookCategory::Misc,
+                ingredient: Ingredient::Vanilla(vec![NonEmptyItemStack {
+                    item: lref("minecraft:iron_ingot", 13),
+                    count: 1,
+                    patch: Default::default(),
+                }]),
+                result: NonEmptyItemStack {
+                    item: lref("minecraft:diamond_sword", 14),
+                    count: 1,
+                    patch: Default::default(),
+                },
+                experience_bits: 0.7f32.to_bits(),
+                cooking_time: 200,
+            },
+        });
+    }
+    let big_pkt = UpdateRecipesPacket { recipes };
+    let wire = rt_tx.encode_outbound_update_recipes(&big_pkt).unwrap();
+    let decoded = rt_tx.decode_inbound_update_recipes(&wire).unwrap();
+    assert_eq!(decoded.recipes.len(), 1_250);
+    assert_eq!(decoded, big_pkt);
+
+    // Tightening max_recipe_packet_stacks below 2,500 still enforces boundedness!
+    let tight_limits = RecipesTagsLimits {
+        max_recipe_packet_stacks: 1_000,
+        ..RecipesTagsLimits::default()
+    };
+    let tight_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        tight_limits,
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+    assert!(matches!(
+        tight_tx.decode_inbound_update_recipes(&wire),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        tight_tx.encode_outbound_update_recipes(&big_pkt),
+        Err(Error::Limit(_))
+    ));
+
+    // Hard ceiling check on max_recipe_packet_stacks
+    let over_stacks = RecipesTagsLimits {
+        max_recipe_packet_stacks: MAX_RECIPE_PACKET_STACKS + 1,
+        ..RecipesTagsLimits::default()
+    };
+    assert!(matches!(over_stacks.validate(), Err(Error::Limit(_))));
+}
+
+#[test]
+fn merchant_offer_rejects_mismatched_predicate_component_value_and_accepts_matching() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let bad_offer = MerchantOffersPacket {
+        container_id: 1,
+        offers: vec![MerchantOffer {
+            base_cost_a: ItemCost {
+                item: lref("minecraft:iron_ingot", 13),
+                count: 1,
+                components: vec![DataComponentEntry {
+                    component_type: lref("minecraft:damage", 20),
+                    value: DataComponentValue::RepairCost(1), // MISMATCH!
+                }],
+            },
+            result: NonEmptyItemStack {
+                item: lref("minecraft:diamond_sword", 14),
+                count: 1,
+                patch: Default::default(),
+            },
+            cost_b: None,
+            out_of_stock: false,
+            uses: 0,
+            max_uses: 10,
+            xp: 1,
+            special_price_diff: 0,
+            price_multiplier_bits: 0.05f32.to_bits(),
+            demand: 0,
+        }],
+        villager_level: 1,
+        villager_xp: 0,
+        show_progress: true,
+        can_restock: true,
+    };
+    assert!(matches!(
+        rt_tx.encode_outbound_merchant_offers(&bad_offer),
+        Err(Error::Invalid(_))
+    ));
+
+    let mut good_offer = bad_offer;
+    good_offer.offers[0].base_cost_a.components[0].value = DataComponentValue::Damage(1);
+    let wire = rt_tx.encode_outbound_merchant_offers(&good_offer).unwrap();
+    assert_eq!(
+        rt_tx.decode_inbound_merchant_offers(&wire).unwrap(),
+        good_offer
+    );
+}
+
+#[test]
+fn custom_particle_codec_blocks_simple_encoding_for_same_particle_id() {
+    struct FlameCustomParticleCodec(Id);
+    impl CustomParticleCodec for FlameCustomParticleCodec {
+        fn particle_type_id(&self) -> &Id {
+            &self.0
+        }
+        fn decode_inbound(
+            &self,
+            r: &mut ComponentWireReader<'_>,
+            _ctx: &mut RecipesTagsCustomContext<'_, '_>,
+        ) -> horizon_neoforge_compat::Result<CustomParticleValue> {
+            let b = r.read_u8()?;
+            CustomParticleValue::new(vec![b])
+        }
+        fn encode_outbound(
+            &self,
+            value: &CustomParticleValue,
+            w: &mut ComponentWireWriter,
+            _ctx: &mut RecipesTagsCustomContext<'_, '_>,
+        ) -> horizon_neoforge_compat::Result<()> {
+            w.write_u8(value.as_bytes()[0])
+        }
+    }
+
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+
+    // Without custom codec: minecraft:flame encodes as ParticleOptions::Simple
+    let stock_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+    let simple_flame = LevelParticlesPacket {
+        override_limiter: false,
+        x_bits: 0.0f64.to_bits(),
+        y_bits: 64.0f64.to_bits(),
+        z_bits: 0.0f64.to_bits(),
+        x_dist_bits: 0.0f32.to_bits(),
+        y_dist_bits: 0.0f32.to_bits(),
+        z_dist_bits: 0.0f32.to_bits(),
+        max_speed_bits: 0.0f32.to_bits(),
+        count: 1,
+        particle: ParticleOptions::Simple {
+            particle_type: lref("minecraft:flame", 800),
+        },
+    };
+    let stock_wire = stock_tx
+        .encode_outbound_level_particles(&simple_flame)
+        .unwrap();
+    assert_eq!(
+        stock_tx
+            .decode_inbound_level_particles(&stock_wire)
+            .unwrap(),
+        simple_flame
+    );
+
+    // With custom codec registered for minecraft:flame: Simple encoding MUST fail closed!
+    let mut custom = RecipesTagsCustomCodecs::new();
+    custom
+        .register_particle(Box::new(FlameCustomParticleCodec(id("minecraft:flame"))))
+        .unwrap();
+    let custom_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        custom,
+    )
+    .unwrap();
+    assert!(matches!(
+        custom_tx.encode_outbound_level_particles(&simple_flame),
+        Err(Error::Invalid(_))
+    ));
+    // Custom variant round-trips cleanly
+    let custom_flame = LevelParticlesPacket {
+        particle: ParticleOptions::Custom {
+            particle_type: lref("minecraft:flame", 800),
+            payload: CustomParticleValue::new(vec![0x42]).unwrap(),
+        },
+        ..simple_flame
+    };
+    let cw = custom_tx
+        .encode_outbound_level_particles(&custom_flame)
+        .unwrap();
+    assert_eq!(
+        custom_tx.decode_inbound_level_particles(&cw).unwrap(),
+        custom_flame
+    );
+}
+
+#[test]
+fn cross_host_same_epoch_and_lifetime_publication_mismatch_fails_closed() {
+    // Two independent hosts commit the EXACT same (epoch=1, lifetime) labels,
+    // producing distinct publication_ids. Mixing components across them must fail closed!
+    let mut h1 = build_harness(1);
+    let mut h2 = build_harness(1);
+    assert_eq!(h1.lifetime, h2.lifetime);
+    commit_epoch(&mut h1, 1, 0);
+    commit_epoch(&mut h2, 1, 0);
+
+    let item_tx1 = ItemSemanticTranslator::from_endpoints(
+        1,
+        h1.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h1.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let snap2 = h2.host.active_snapshot().unwrap();
+    let bs_table2 = BlockStateTable::from_published(
+        snap2.table(&id(REGISTRY_BLOCK)).unwrap(),
+        &h2.block_catalog,
+        &ServerStateLayout::ContiguousByServerBlockId,
+    )
+    .unwrap();
+
+    // 1. Endpoint-backed RecipesTagsTranslator from h2 paired with ItemSemanticTranslator from h1
+    assert!(matches!(
+        RecipesTagsTranslator::from_endpoints(
+            1,
+            h1.lifetime.clone(),
+            RecipesTagsLimits::default(),
+            &item_tx1,
+            None,
+            h2.rt_handles.clone(),
+            RecipesTagsCustomCodecs::new(),
+        ),
+        Err(Error::State(_))
+    ));
+
+    // 2. Snapshot-backed RecipesTagsTranslator from h2 paired with ItemSemanticTranslator from h1
+    assert!(matches!(
+        RecipesTagsTranslator::from_snapshot(
+            1,
+            h1.lifetime.clone(),
+            RecipesTagsLimits::default(),
+            &item_tx1,
+            None,
+            snap2,
+            RecipesTagsCustomCodecs::new(),
+        ),
+        Err(Error::State(_))
+    ));
+
+    // 3. Matching h1 endpoints + h1 item_tx paired with h2 BlockStateTable
+    assert!(matches!(
+        RecipesTagsTranslator::from_endpoints(
+            1,
+            h1.lifetime.clone(),
+            RecipesTagsLimits::default(),
+            &item_tx1,
+            Some(&bs_table2),
+            h1.rt_handles.clone(),
+            RecipesTagsCustomCodecs::new(),
+        ),
+        Err(Error::State(_))
+    ));
 }
