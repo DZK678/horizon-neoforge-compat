@@ -38,7 +38,6 @@ use crate::{
     },
     Error, Result,
 };
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -335,19 +334,30 @@ impl ItemEndpointHandle {
         expected_epoch: u64,
         expected_lifetime: &ContentLifetime,
     ) -> Result<u64> {
+        self.active_publication_id_if_active(expected_epoch, expected_lifetime)?
+            .ok_or(Error::State(
+                "item translator endpoint is not active or has been revoked",
+            ))
+    }
+
+    pub(crate) fn active_publication_id_if_active(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+    ) -> Result<Option<u64>> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
-        let active = guard.active_table().ok_or(Error::State(
-            "item translator endpoint is not active or has been revoked",
-        ))?;
+        let Some(active) = guard.active_table() else {
+            return Ok(None);
+        };
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
             return Err(Error::State(
                 "item translator endpoint epoch/lifetime mismatch or unfinalized",
             ));
         }
-        Ok(active.publication_id())
+        Ok(Some(active.publication_id()))
     }
 
     pub fn active_epoch(&self) -> Option<u64> {
@@ -410,6 +420,22 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
 
     fn has_staged(&self) -> bool {
         ItemEndpointHandle::has_staged(self)
+    }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        guard.verify_clean_state()
+    }
+
+    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        guard.verify_finalized(epoch)
     }
 }
 
@@ -1844,6 +1870,7 @@ pub struct ItemSemanticTranslator<'a> {
     limits: ItemCodecLimits,
     backing: TranslationBacking<'a>,
     custom_codecs: CustomComponentRegistry,
+    pinned_publication_id: Option<u64>,
 }
 
 impl<'a> ItemSemanticTranslator<'a> {
@@ -1914,6 +1941,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             limits,
             backing: TranslationBacking::Endpoints { inbound, outbound },
             custom_codecs,
+            pinned_publication_id: None,
         })
     }
 
@@ -1947,6 +1975,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             limits,
             backing: TranslationBacking::Snapshot(snapshot),
             custom_codecs,
+            pinned_publication_id: None,
         })
     }
 
@@ -1962,28 +1991,40 @@ impl<'a> ItemSemanticTranslator<'a> {
         self.limits
     }
 
+    /// Return a lightweight publication-pinned view of this translator.
+    ///
+    /// Every lookup performed through the returned translator (including inside
+    /// [`CustomComponentContext`] callbacks, even if delegated to a scoped
+    /// thread) verifies that the backing endpoint or snapshot still matches
+    /// `expected_publication_id`, without affecting any other translator
+    /// instance on the same thread.
+    pub(crate) fn pinned_to_publication(&self, expected_publication_id: u64) -> Self {
+        let backing = match &self.backing {
+            TranslationBacking::Endpoints { inbound, outbound } => TranslationBacking::Endpoints {
+                inbound: inbound.clone(),
+                outbound: outbound.clone(),
+            },
+            TranslationBacking::Snapshot(snapshot) => TranslationBacking::Snapshot(snapshot),
+        };
+        Self {
+            epoch: self.epoch,
+            lifetime: self.lifetime.clone(),
+            limits: self.limits,
+            backing,
+            custom_codecs: self.custom_codecs.clone(),
+            pinned_publication_id: Some(expected_publication_id),
+        }
+    }
+
     /// Verify that this item translator is currently backed by a single active
     /// content publication matching `(self.epoch, &self.lifetime)` and return
     /// its opaque `publication_id`.
-    /// Run `f` while pinning every item/component/cross-registry lookup on this
-    /// thread to `expected_publication_id`, verified under each endpoint's mutex.
-    pub(crate) fn with_publication_scope<T>(
-        &self,
-        expected_publication_id: u64,
-        f: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        struct ScopeGuard(Option<u64>);
-        impl Drop for ScopeGuard {
-            fn drop(&mut self) {
-                EXPECTED_ITEM_PUBLICATION.with(|cell| cell.set(self.0));
-            }
-        }
-        let prev =
-            EXPECTED_ITEM_PUBLICATION.with(|cell| cell.replace(Some(expected_publication_id)));
-        let _guard = ScopeGuard(prev);
-        f()
-    }
-
+    ///
+    /// Required registries (`minecraft:item` and `minecraft:data_component_type`)
+    /// must be active on both inbound and outbound endpoints with the same
+    /// `publication_id`. Optional auxiliary item registry pairs may remain
+    /// symmetrically inactive when omitted by the server; one-sided active or
+    /// mismatched auxiliary pairs are rejected.
     pub(crate) fn live_publication_id(&self) -> Result<u64> {
         match &self.backing {
             TranslationBacking::Snapshot(snapshot) => {
@@ -1995,20 +2036,62 @@ impl<'a> ItemSemanticTranslator<'a> {
                 Ok(snapshot.publication_id())
             }
             TranslationBacking::Endpoints { inbound, outbound } => {
+                let item_reg = Id::parse(REGISTRY_ITEM)?;
+                let comp_reg = Id::parse(REGISTRY_DATA_COMPONENT_TYPE)?;
                 let mut common_pub: Option<u64> = None;
-                for handle in inbound.values().chain(outbound.values()) {
-                    let pub_id = handle.active_publication_id(self.epoch, &self.lifetime)?;
+                for req in [&item_reg, &comp_reg] {
+                    let in_pub = inbound
+                        .get(req)
+                        .ok_or_else(|| Error::Missing(format!("inbound endpoint {req}")))?
+                        .active_publication_id(self.epoch, &self.lifetime)?;
+                    let out_pub = outbound
+                        .get(req)
+                        .ok_or_else(|| Error::Missing(format!("outbound endpoint {req}")))?
+                        .active_publication_id(self.epoch, &self.lifetime)?;
+                    if in_pub != out_pub {
+                        return Err(Error::State(
+                            "item translator endpoints do not belong to the same publication",
+                        ));
+                    }
                     if let Some(prev) = common_pub {
-                        if prev != pub_id {
+                        if prev != in_pub {
                             return Err(Error::State(
                                 "item translator endpoints do not belong to the same publication",
                             ));
                         }
                     } else {
-                        common_pub = Some(pub_id);
+                        common_pub = Some(in_pub);
                     }
                 }
-                common_pub.ok_or(Error::State("item translator has no endpoints"))
+                let expected =
+                    common_pub.ok_or(Error::State("item translator has no required endpoints"))?;
+                for (reg, in_handle) in inbound {
+                    if reg == &item_reg || reg == &comp_reg {
+                        continue;
+                    }
+                    let out_handle = outbound
+                        .get(reg)
+                        .ok_or_else(|| Error::Missing(format!("outbound endpoint {reg}")))?;
+                    let in_pub =
+                        in_handle.active_publication_id_if_active(self.epoch, &self.lifetime)?;
+                    let out_pub =
+                        out_handle.active_publication_id_if_active(self.epoch, &self.lifetime)?;
+                    match (in_pub, out_pub) {
+                        (None, None) => {}
+                        (Some(a), Some(b)) if a == expected && b == expected => {}
+                        (Some(_), Some(_)) => {
+                            return Err(Error::State(
+                                "item translator auxiliary endpoints do not belong to the same publication",
+                            ));
+                        }
+                        _ => {
+                            return Err(Error::State(
+                                "item translator auxiliary endpoint pair is partially active",
+                            ));
+                        }
+                    }
+                }
+                Ok(expected)
             }
         }
     }
@@ -2041,6 +2124,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             limits: self.limits,
             backing,
             custom_codecs: self.custom_codecs.clone(),
+            pinned_publication_id: None,
         })
     }
 
@@ -4191,14 +4275,10 @@ impl<'a> ItemSemanticTranslator<'a> {
     }
 }
 
-thread_local! {
-    static EXPECTED_ITEM_PUBLICATION: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
 impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
     fn translate_inbound(&self, registry: &str, server_id: i32) -> Result<LocalRegistryRef> {
         let reg_id = Id::parse(registry)?;
-        let expected_pub = EXPECTED_ITEM_PUBLICATION.with(Cell::get);
+        let expected_pub = self.pinned_publication_id;
         match &self.backing {
             TranslationBacking::Endpoints { inbound, .. } => {
                 let handle = inbound
@@ -4234,7 +4314,7 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
 
     fn translate_outbound(&self, registry: &str, local: &LocalRegistryRef) -> Result<i32> {
         let reg_id = Id::parse(registry)?;
-        let expected_pub = EXPECTED_ITEM_PUBLICATION.with(Cell::get);
+        let expected_pub = self.pinned_publication_id;
         let entry = match &self.backing {
             TranslationBacking::Endpoints { outbound, .. } => {
                 let handle = outbound

@@ -1081,6 +1081,14 @@ impl CachedEndpoint {
         self.endpoint.has_staged()
     }
 
+    fn verify_clean_state(&self) -> Result<()> {
+        self.endpoint.verify_clean_state()
+    }
+
+    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+        self.endpoint.verify_finalized(epoch)
+    }
+
     fn require_table_rc(
         &self,
         epoch: u64,
@@ -1270,6 +1278,21 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
             .try_borrow()
             .map(|s| s.endpoint(self.slot).has_staged())
             .unwrap_or(false)
+    }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        let state = self
+            .shared
+            .try_borrow()
+            .map_err(|_| Error::State("entity runtime borrow conflict during state inspection"))?;
+        state.endpoint(self.slot).verify_clean_state()
+    }
+
+    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+        let state = self.shared.try_borrow().map_err(|_| {
+            Error::State("entity runtime borrow conflict during finalize verification")
+        })?;
+        state.endpoint(self.slot).verify_finalized(epoch)
     }
 }
 

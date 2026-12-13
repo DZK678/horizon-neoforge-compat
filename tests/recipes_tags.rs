@@ -1222,7 +1222,7 @@ fn update_recipes_all_builtin_serializers_round_trip() {
         });
     }
 
-    let pkt = UpdateRecipesPacket { recipes };
+    let pkt = UpdateRecipesPacket::new(recipes);
     let wire = rt_tx.encode_outbound_update_recipes(&pkt).unwrap();
     let decoded = rt_tx.decode_inbound_update_recipes(&wire).unwrap();
     assert_eq!(decoded, pkt);
@@ -1260,73 +1260,67 @@ fn update_recipes_custom_recipe_serializer_and_neoforge_custom_ingredient() {
     milling_bytes.extend_from_slice(&120i32.to_be_bytes()); // 120 ticks
     milling_bytes.push(1u8); // 1 vanilla ingredient item
 
-    let pkt = UpdateRecipesPacket {
-        recipes: vec![
-            RecipeHolder {
-                id: id("create:cogwheel_custom_ing"),
-                serializer: lref("minecraft:crafting_shaped", 100),
-                body: RecipeBody::CraftingShaped {
-                    group: "create".into(),
-                    category: CraftingBookCategory::Redstone,
-                    width: 1,
-                    height: 1,
-                    ingredients: vec![Ingredient::Custom {
-                        serializer: lref("neoforge:tag_intersection", 300),
-                        payload: CustomIngredientValue::new(13u32.to_be_bytes().to_vec()).unwrap(),
-                    }],
-                    result: NonEmptyItemStack {
-                        count: 2,
-                        item: lref("create:cogwheel", 16),
-                        patch: DataComponentPatch::default(),
-                    },
-                    show_notification: false,
+    let pkt = UpdateRecipesPacket::new(vec![
+        RecipeHolder {
+            id: id("create:cogwheel_custom_ing"),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: "create".into(),
+                category: CraftingBookCategory::Redstone,
+                width: 1,
+                height: 1,
+                ingredients: vec![Ingredient::Custom {
+                    serializer: lref("neoforge:tag_intersection", 300),
+                    payload: CustomIngredientValue::new(13u32.to_be_bytes().to_vec()).unwrap(),
+                }],
+                result: NonEmptyItemStack {
+                    count: 2,
+                    item: lref("create:cogwheel", 16),
+                    patch: DataComponentPatch::default(),
                 },
+                show_notification: false,
             },
-            RecipeHolder {
-                id: id("create:mill_cogwheel"),
-                serializer: lref("create:milling", 200),
-                body: RecipeBody::Custom(CustomRecipeValue::new(milling_bytes).unwrap()),
-            },
-        ],
-    };
+        },
+        RecipeHolder {
+            id: id("create:mill_cogwheel"),
+            serializer: lref("create:milling", 200),
+            body: RecipeBody::Custom(CustomRecipeValue::new(milling_bytes).unwrap()),
+        },
+    ]);
 
     let wire = rt_tx.encode_outbound_update_recipes(&pkt).unwrap();
     let decoded = rt_tx.decode_inbound_update_recipes(&wire).unwrap();
     assert_eq!(decoded, pkt);
 
     // Unregistered custom recipe serializer fails closed!
-    let unreg_recipe = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("unregistered:r1"),
-            serializer: lref("unregistered:mystery_recipe", 201),
-            body: RecipeBody::Custom(CustomRecipeValue::new(vec![1, 2, 3]).unwrap()),
-        }],
-    };
+    let unreg_recipe = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("unregistered:r1"),
+        serializer: lref("unregistered:mystery_recipe", 201),
+        body: RecipeBody::Custom(CustomRecipeValue::new(vec![1, 2, 3]).unwrap()),
+    }]);
     assert!(matches!(
         rt_tx.encode_outbound_update_recipes(&unreg_recipe),
         Err(Error::UnsupportedTask(_))
     ));
 
     // Unregistered custom ingredient serializer fails closed!
-    let unreg_ing = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("unregistered:r2"),
-            serializer: lref("minecraft:crafting_shapeless", 101),
-            body: RecipeBody::CraftingShapeless {
-                group: String::new(),
-                category: CraftingBookCategory::Misc,
-                ingredients: vec![Ingredient::Custom {
-                    serializer: lref("unregistered:bad_ingredient", 301),
-                    payload: CustomIngredientValue::new(vec![0]).unwrap(),
-                }],
-                result: NonEmptyItemStack {
-                    count: 1,
-                    item: lref("minecraft:stick", 12),
-                    patch: DataComponentPatch::default(),
-                },
+    let unreg_ing = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("unregistered:r2"),
+        serializer: lref("minecraft:crafting_shapeless", 101),
+        body: RecipeBody::CraftingShapeless {
+            group: String::new(),
+            category: CraftingBookCategory::Misc,
+            ingredients: vec![Ingredient::Custom {
+                serializer: lref("unregistered:bad_ingredient", 301),
+                payload: CustomIngredientValue::new(vec![0]).unwrap(),
+            }],
+            result: NonEmptyItemStack {
+                count: 1,
+                item: lref("minecraft:stick", 12),
+                patch: DataComponentPatch::default(),
             },
-        }],
-    };
+        },
+    }]);
     assert!(matches!(
         rt_tx.encode_outbound_update_recipes(&unreg_ing),
         Err(Error::UnsupportedTask(_))
@@ -1371,63 +1365,57 @@ fn update_recipes_malformed_and_semantic_rejections() {
     };
 
     // Shaped grid mismatch (2x2 with 3 ingredients)
-    let bad_grid = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("minecraft:bad_grid"),
-            serializer: lref("minecraft:crafting_shaped", 100),
-            body: RecipeBody::CraftingShaped {
-                group: String::new(),
-                category: CraftingBookCategory::Misc,
-                width: 2,
-                height: 2,
-                ingredients: vec![Ingredient::Vanilla(vec![]); 3],
-                result: stick.clone(),
-                show_notification: true,
-            },
-        }],
-    };
+    let bad_grid = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:bad_grid"),
+        serializer: lref("minecraft:crafting_shaped", 100),
+        body: RecipeBody::CraftingShaped {
+            group: String::new(),
+            category: CraftingBookCategory::Misc,
+            width: 2,
+            height: 2,
+            ingredients: vec![Ingredient::Vanilla(vec![]); 3],
+            result: stick.clone(),
+            show_notification: true,
+        },
+    }]);
     assert!(matches!(
         rt_tx.encode_outbound_update_recipes(&bad_grid),
         Err(Error::Invalid(_))
     ));
 
     // Negative cooking experience rejected.
-    let neg_exp = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("minecraft:neg_exp"),
-            serializer: lref("minecraft:smelting", 116),
-            body: RecipeBody::Cooking {
-                kind: CookingRecipeKind::Smelting,
-                group: String::new(),
-                category: CookingBookCategory::Misc,
-                ingredient: Ingredient::Vanilla(vec![stick.clone()]),
-                result: stick.clone(),
-                experience_bits: (-1.0f32).to_bits(),
-                cooking_time: 100,
-            },
-        }],
-    };
+    let neg_exp = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:neg_exp"),
+        serializer: lref("minecraft:smelting", 116),
+        body: RecipeBody::Cooking {
+            kind: CookingRecipeKind::Smelting,
+            group: String::new(),
+            category: CookingBookCategory::Misc,
+            ingredient: Ingredient::Vanilla(vec![stick.clone()]),
+            result: stick.clone(),
+            experience_bits: (-1.0f32).to_bits(),
+            cooking_time: 100,
+        },
+    }]);
     assert!(matches!(
         rt_tx.encode_outbound_update_recipes(&neg_exp),
         Err(Error::Invalid(_))
     ));
 
     // Negative cooking time rejected.
-    let neg_time = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("minecraft:neg_time"),
-            serializer: lref("minecraft:smelting", 116),
-            body: RecipeBody::Cooking {
-                kind: CookingRecipeKind::Smelting,
-                group: String::new(),
-                category: CookingBookCategory::Misc,
-                ingredient: Ingredient::Vanilla(vec![stick.clone()]),
-                result: stick,
-                experience_bits: 0.5f32.to_bits(),
-                cooking_time: -5,
-            },
-        }],
-    };
+    let neg_time = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:neg_time"),
+        serializer: lref("minecraft:smelting", 116),
+        body: RecipeBody::Cooking {
+            kind: CookingRecipeKind::Smelting,
+            group: String::new(),
+            category: CookingBookCategory::Misc,
+            ingredient: Ingredient::Vanilla(vec![stick.clone()]),
+            result: stick,
+            experience_bits: 0.5f32.to_bits(),
+            cooking_time: -5,
+        },
+    }]);
     assert!(matches!(
         rt_tx.encode_outbound_update_recipes(&neg_time),
         Err(Error::Invalid(_))
@@ -1458,25 +1446,23 @@ fn recipe_index_ghost_place_seen_and_recipe_book_packets() {
     )
     .unwrap();
 
-    let recipes_pkt = UpdateRecipesPacket {
-        recipes: vec![
-            RecipeHolder {
-                id: id("minecraft:r_one"),
-                serializer: lref("minecraft:crafting_special_armordye", 102),
-                body: RecipeBody::SpecialCrafting {
-                    category: CraftingBookCategory::Equipment,
-                },
+    let recipes_pkt = UpdateRecipesPacket::new(vec![
+        RecipeHolder {
+            id: id("minecraft:r_one"),
+            serializer: lref("minecraft:crafting_special_armordye", 102),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Equipment,
             },
-            RecipeHolder {
-                id: id("minecraft:r_two"),
-                serializer: lref("minecraft:crafting_decorated_pot", 115),
-                body: RecipeBody::SpecialCrafting {
-                    category: CraftingBookCategory::Misc,
-                },
+        },
+        RecipeHolder {
+            id: id("minecraft:r_two"),
+            serializer: lref("minecraft:crafting_decorated_pot", 115),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Misc,
             },
-        ],
-    };
-    let index = rt_tx.build_recipe_index(&recipes_pkt).unwrap();
+        },
+    ]);
+    let index = rt_tx.build_local_recipe_index(&recipes_pkt).unwrap();
     assert_eq!(index.len(), 2);
     assert!(!index.is_empty());
     assert!(index.contains(&id("minecraft:r_one")));
@@ -2254,16 +2240,14 @@ fn recipe_index_rejects_stale_rebind_replacement_and_revocation() {
     )
     .unwrap();
 
-    let pkt_a = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("minecraft:recipe_a"),
-            serializer: lref("minecraft:crafting_special_armordye", 102),
-            body: RecipeBody::SpecialCrafting {
-                category: CraftingBookCategory::Misc,
-            },
-        }],
-    };
-    let idx_a = rt_tx.build_recipe_index(&pkt_a).unwrap();
+    let pkt_a = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:recipe_a"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let idx_a = rt_tx.build_local_recipe_index(&pkt_a).unwrap();
     let place_a = PlaceRecipePacket {
         container_id: 1,
         recipe_id: id("minecraft:recipe_a"),
@@ -2296,15 +2280,13 @@ fn recipe_index_rejects_stale_rebind_replacement_and_revocation() {
         .unwrap();
 
     // Decoding a new UpdateRecipesPacket invalidates idx_a immediately
-    let pkt_b = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("minecraft:recipe_b"),
-            serializer: lref("minecraft:crafting_special_armordye", 102),
-            body: RecipeBody::SpecialCrafting {
-                category: CraftingBookCategory::Misc,
-            },
-        }],
-    };
+    let pkt_b = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:recipe_b"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
     let pkt_b_wire = rt_tx.encode_outbound_update_recipes(&pkt_b).unwrap();
     let decoded_b = rt_tx.decode_inbound_update_recipes(&pkt_b_wire).unwrap();
     assert_eq!(decoded_b, pkt_b);
@@ -2393,8 +2375,20 @@ fn recipe_index_rejects_stale_rebind_replacement_and_revocation() {
         Err(Error::State(_))
     ));
 
-    // Indexing on epoch 2 succeeds, then revoking epoch 2 invalidates that index too
-    let idx_b2 = rt_tx2.build_recipe_index(&decoded_b).unwrap();
+    // Stale epoch-1 decoded packet cannot be indexed on epoch 2 via either path
+    assert!(matches!(
+        rt_tx2.build_recipe_index(&decoded_b),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx2.build_local_recipe_index(&decoded_b),
+        Err(Error::State(_))
+    ));
+
+    // Decoding and indexing a fresh epoch-2 recipe set succeeds, then revoking epoch 2 invalidates it
+    let pkt_b2_wire = rt_tx2.encode_outbound_update_recipes(&pkt_b).unwrap();
+    let decoded_b2 = rt_tx2.decode_inbound_update_recipes(&pkt_b2_wire).unwrap();
+    let idx_b2 = rt_tx2.build_recipe_index(&decoded_b2).unwrap();
     let _ = rt_tx2
         .encode_outbound_recipe_book_seen(&seen_b, &idx_b2)
         .unwrap();
@@ -2454,7 +2448,7 @@ fn stock_sized_1250_recipe_packet_succeeds_under_separate_recipe_stack_budget() 
             },
         });
     }
-    let big_pkt = UpdateRecipesPacket { recipes };
+    let big_pkt = UpdateRecipesPacket::new(recipes);
     let wire = rt_tx.encode_outbound_update_recipes(&big_pkt).unwrap();
     let decoded = rt_tx.decode_inbound_update_recipes(&wire).unwrap();
     assert_eq!(decoded.recipes.len(), 1_250);
@@ -3047,24 +3041,20 @@ fn build_recipe_index_rejects_reindexing_older_decoded_recipe_packet() {
     )
     .unwrap();
 
-    let pkt_a = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("minecraft:old_recipe_a"),
-            serializer: lref("minecraft:crafting_special_armordye", 102),
-            body: RecipeBody::SpecialCrafting {
-                category: CraftingBookCategory::Misc,
-            },
-        }],
-    };
-    let pkt_b = UpdateRecipesPacket {
-        recipes: vec![RecipeHolder {
-            id: id("minecraft:new_recipe_b"),
-            serializer: lref("minecraft:crafting_special_armordye", 102),
-            body: RecipeBody::SpecialCrafting {
-                category: CraftingBookCategory::Misc,
-            },
-        }],
-    };
+    let pkt_a = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:old_recipe_a"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let pkt_b = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:new_recipe_b"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
     let wire_a = rt_tx.encode_outbound_update_recipes(&pkt_a).unwrap();
     let wire_b = rt_tx.encode_outbound_update_recipes(&pkt_b).unwrap();
 
@@ -3263,4 +3253,524 @@ fn unfinalized_publication_is_invisible_to_readers_during_finalize_commit() {
     let translated = in_reader.translate_inbound(1, &lifetime, 42).unwrap();
     assert_eq!(translated.id, id("minecraft:generic_9x3"));
     assert_eq!(translated.local_id, 140);
+}
+
+#[test]
+fn revoke_epoch_panic_after_clearing_state_still_blocks_into_consumers_handoff() {
+    use horizon_neoforge_compat::content_transaction::{
+        PacketPathEndpoint, PublishedRegistryTable,
+    };
+
+    struct ClearThenPanicRevokeConsumer {
+        inner: PacketPathEndpoint,
+    }
+    impl ContentPacketPathConsumer for ClearThenPanicRevokeConsumer {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+            panic!("simulated panic after clearing endpoint table");
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+    }
+
+    let lifetime = ContentLifetime::baseline(1, "clear-then-panic-revoke").unwrap();
+    let spec = make_test_reg_spec(REGISTRY_RECIPE_TYPE, true, &[("minecraft:crafting", 10)]);
+    let paths: Vec<PacketPath> = spec.packet_paths.iter().cloned().collect();
+    let in_path = paths
+        .iter()
+        .find(|p| p.direction == PacketDirection::Inbound)
+        .unwrap()
+        .clone();
+    let out_path = paths
+        .iter()
+        .find(|p| p.direction == PacketDirection::Outbound)
+        .unwrap()
+        .clone();
+    let inv = SupportedContentInventory::new(
+        lifetime,
+        ContentTransactionLimits::default(),
+        vec![spec.clone()],
+    )
+    .unwrap();
+    let consumers: Vec<Box<dyn ContentPacketPathConsumer>> = vec![
+        Box::new(ClearThenPanicRevokeConsumer {
+            inner: PacketPathEndpoint::new(in_path),
+        }),
+        Box::new(PacketPathEndpoint::new(out_path)),
+    ];
+    let mut host = ContentTransactionHost::new(inv, consumers).unwrap();
+    let mut snaps = BTreeMap::new();
+    let mut ids = BTreeMap::new();
+    ids.insert(5, id("minecraft:crafting"));
+    snaps.insert(
+        id(REGISTRY_RECIPE_TYPE),
+        Snapshot {
+            registry: id(REGISTRY_RECIPE_TYPE),
+            ids,
+            aliases: BTreeMap::new(),
+        },
+    );
+    let batch = host.validate_content(1, &snaps).unwrap();
+    host.commit_atomically(1, batch).unwrap();
+
+    // revoke_epoch removes active_snapshot and catches the panic, but MUST remember the failure.
+    host.revoke_epoch(1);
+    assert!(matches!(host.into_consumers(), Err(Error::State(_))));
+}
+
+#[test]
+fn block_state_table_live_reads_are_gated_on_publication_finality_and_poisoned_mutex_fails_closed()
+{
+    use horizon_neoforge_compat::blocks::{
+        BlockCatalog, BlockDefinition, BlockPathConsumer, ServerStateLayout,
+        SharedBlockPathConsumer,
+    };
+    use horizon_neoforge_compat::content_transaction::{
+        ContentTransactionState, PacketPathEndpoint, PublishedRegistryTable,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct FinalizeBlockReadObserver {
+        inner: PacketPathEndpoint,
+        block_reader: SharedBlockPathConsumer,
+        lifetime: ContentLifetime,
+        saw_read_rejected: Arc<AtomicBool>,
+        poison_block_lock: bool,
+    }
+    impl ContentPacketPathConsumer for FinalizeBlockReadObserver {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+            let res = self
+                .block_reader
+                .with_consumer(|c| c.translate_state_inbound(epoch, &self.lifetime, 0));
+            if matches!(res, Err(Error::State(_))) {
+                self.saw_read_rejected.store(true, Ordering::SeqCst);
+            }
+            if self.poison_block_lock {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = self.block_reader.with_consumer(|_| -> Result<()> {
+                        panic!("poison shared block consumer lock during finalize");
+                    });
+                }));
+            }
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+    }
+
+    let make_block_setup = |obs_in_id: &str, poison_during_finalize: bool| {
+        let lifetime = ContentLifetime::baseline(1, "block-finality").unwrap();
+        let def = BlockDefinition::new("minecraft:stone", 1, 0, vec![], false, None).unwrap();
+        let fp = def.semantic_fingerprint();
+        let catalog = BlockCatalog::new(vec![def]).unwrap();
+        let block_in = PacketPath::new(
+            ContentDomain::Block,
+            PacketDirection::Inbound,
+            "play:block_in",
+        )
+        .unwrap();
+        let block_out = PacketPath::new(
+            ContentDomain::Block,
+            PacketDirection::Outbound,
+            "play:block_out",
+        )
+        .unwrap();
+        let obs_in = PacketPath::new(
+            ContentDomain::RecipeType,
+            PacketDirection::Inbound,
+            obs_in_id,
+        )
+        .unwrap();
+        let obs_out = PacketPath::new(
+            ContentDomain::RecipeType,
+            PacketDirection::Outbound,
+            "zzz:observer_out",
+        )
+        .unwrap();
+
+        let block_spec = SupportedRegistrySpec::new(
+            ContentDomain::Block,
+            true,
+            vec![block_in.clone(), block_out.clone()],
+            vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "block-test").unwrap()],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap();
+        let rt_spec = SupportedRegistrySpec::new(
+            ContentDomain::RecipeType,
+            true,
+            vec![obs_in.clone(), obs_out.clone()],
+            vec![ContentEntrySpec::both_ways("minecraft:crafting", 10, 0x10, "rt-test").unwrap()],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap();
+        let inv = SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            vec![block_spec, rt_spec],
+        )
+        .unwrap();
+
+        let shared_block_in = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                block_in,
+                catalog.clone(),
+                ServerStateLayout::ContiguousByServerBlockId,
+            )
+            .unwrap(),
+        );
+        let shared_block_out = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                block_out,
+                catalog,
+                ServerStateLayout::ContiguousByServerBlockId,
+            )
+            .unwrap(),
+        );
+        let saw_read_rejected = Arc::new(AtomicBool::new(false));
+        let consumers: Vec<Box<dyn ContentPacketPathConsumer>> = vec![
+            Box::new(shared_block_in.clone()),
+            Box::new(shared_block_out),
+            Box::new(FinalizeBlockReadObserver {
+                inner: PacketPathEndpoint::new(obs_in),
+                block_reader: shared_block_in.clone(),
+                lifetime: lifetime.clone(),
+                saw_read_rejected: Arc::clone(&saw_read_rejected),
+                poison_block_lock: poison_during_finalize,
+            }),
+            Box::new(PacketPathEndpoint::new(obs_out)),
+        ];
+        let host = ContentTransactionHost::new(inv, consumers).unwrap();
+        let mut snaps = BTreeMap::new();
+        let mut b_ids = BTreeMap::new();
+        b_ids.insert(0, id("minecraft:stone"));
+        snaps.insert(
+            id("minecraft:block"),
+            Snapshot {
+                registry: id("minecraft:block"),
+                ids: b_ids,
+                aliases: BTreeMap::new(),
+            },
+        );
+        let mut r_ids = BTreeMap::new();
+        r_ids.insert(0, id("minecraft:crafting"));
+        snaps.insert(
+            id(REGISTRY_RECIPE_TYPE),
+            Snapshot {
+                registry: id(REGISTRY_RECIPE_TYPE),
+                ids: r_ids,
+                aliases: BTreeMap::new(),
+            },
+        );
+        let batch = host.validate_content(1, &snaps).unwrap();
+        (host, batch, shared_block_in, lifetime, saw_read_rejected)
+    };
+
+    // Case 1: Normal commit rejects live block-state reads during finalize_commit, then allows them after commit.
+    let (mut host, batch, block_reader, lifetime, saw_read_rejected) =
+        make_block_setup("zzz:observer_in", false);
+    host.commit_atomically(1, batch).unwrap();
+    assert!(
+        saw_read_rejected.load(Ordering::SeqCst),
+        "live block-state read must fail closed before finalize_commit completes"
+    );
+    assert!(block_reader
+        .with_consumer(|c| c.translate_state_inbound(1, &lifetime, 0))
+        .is_ok());
+
+    // Case 2: Poisoning the shared block mutex after commit must reject into_consumers handoff.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = block_reader.with_consumer(|_| -> Result<()> {
+            panic!("poison block consumer mutex after commit");
+        });
+    }));
+    assert!(matches!(host.into_consumers(), Err(Error::State(_))));
+
+    // Case 3: Poisoning the shared block mutex during finalize_commit fails commit_atomically cleanly.
+    let (mut host3, batch3, _, _, _) = make_block_setup("aaa:observer_in", true);
+    assert!(matches!(
+        host3.commit_atomically(1, batch3),
+        Err(Error::State(_))
+    ));
+    assert_eq!(host3.state(), ContentTransactionState::Poisoned);
+    assert!(host3.active_snapshot().is_none());
+}
+
+#[test]
+fn optional_inactive_item_auxiliary_registry_allows_unrelated_step23_packets() {
+    let lifetime = ContentLifetime::baseline(1, "opt-item-aux").unwrap();
+    let mut specs = Vec::new();
+    let mut consumers: Vec<Box<dyn ContentPacketPathConsumer>> = Vec::new();
+    let mut item_endpoints = Vec::new();
+    let mut rt_readers = Vec::new();
+
+    // Required item registries
+    for (domain, reg, in_id, out_id, entries) in [
+        (
+            ContentDomain::Item,
+            REGISTRY_ITEM,
+            "item:in_item",
+            "item:out_item",
+            vec![ContentEntrySpec::both_ways("minecraft:stone", 1, 0x1, "item").unwrap()],
+        ),
+        (
+            ContentDomain::DataComponentType,
+            REGISTRY_DATA_COMPONENT_TYPE,
+            "item:in_comp",
+            "item:out_comp",
+            vec![ContentEntrySpec::both_ways("minecraft:enchantments", 2, 0x2, "comp").unwrap()],
+        ),
+    ] {
+        let _ = reg;
+        let in_p = PacketPath::new(domain.clone(), PacketDirection::Inbound, in_id).unwrap();
+        let out_p = PacketPath::new(domain.clone(), PacketDirection::Outbound, out_id).unwrap();
+        let in_h = ItemEndpointHandle::new(in_p.clone());
+        let out_h = ItemEndpointHandle::new(out_p.clone());
+        item_endpoints.push(in_h.clone());
+        item_endpoints.push(out_h.clone());
+        consumers.push(Box::new(in_h));
+        consumers.push(Box::new(out_h));
+        specs.push(
+            SupportedRegistrySpec::new(
+                domain,
+                true,
+                vec![in_p, out_p],
+                entries,
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        );
+    }
+
+    // Optional auxiliary item registry: minecraft:enchantment (declared optional, omitted by server)
+    let ench_domain = ContentDomain::Custom(id("minecraft:enchantment"));
+    let ench_in = PacketPath::new(
+        ench_domain.clone(),
+        PacketDirection::Inbound,
+        "item:in_ench",
+    )
+    .unwrap();
+    let ench_out = PacketPath::new(
+        ench_domain.clone(),
+        PacketDirection::Outbound,
+        "item:out_ench",
+    )
+    .unwrap();
+    let ench_in_h = ItemEndpointHandle::new(ench_in.clone());
+    let ench_out_h = ItemEndpointHandle::new(ench_out.clone());
+    item_endpoints.push(ench_in_h.clone());
+    item_endpoints.push(ench_out_h.clone());
+    consumers.push(Box::new(ench_in_h));
+    consumers.push(Box::new(ench_out_h));
+    specs.push(
+        SupportedRegistrySpec::new(
+            ench_domain,
+            false,
+            vec![ench_in, ench_out],
+            vec![ContentEntrySpec::both_ways("minecraft:sharpness", 10, 0x10, "ench").unwrap()],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap(),
+    );
+
+    // Required Step 23 core registries
+    for (domain, in_p, out_p, entries) in [
+        (
+            ContentDomain::RecipeType,
+            recipe_type_inbound_path().unwrap(),
+            recipe_type_outbound_path().unwrap(),
+            vec![ContentEntrySpec::both_ways("minecraft:crafting", 20, 0x20, "rt").unwrap()],
+        ),
+        (
+            ContentDomain::RecipeSerializer,
+            recipe_serializer_inbound_path().unwrap(),
+            recipe_serializer_outbound_path().unwrap(),
+            vec![ContentEntrySpec::both_ways(
+                "minecraft:crafting_special_armordye",
+                21,
+                0x21,
+                "rs",
+            )
+            .unwrap()],
+        ),
+        (
+            ContentDomain::MenuType,
+            menu_type_inbound_path().unwrap(),
+            menu_type_outbound_path().unwrap(),
+            vec![ContentEntrySpec::both_ways("minecraft:generic_9x3", 22, 0x22, "menu").unwrap()],
+        ),
+    ] {
+        let in_h = RecipesTagsEndpointHandle::new(in_p.clone());
+        let out_h = RecipesTagsEndpointHandle::new(out_p.clone());
+        rt_readers.push(in_h.reader());
+        rt_readers.push(out_h.reader());
+        consumers.push(Box::new(in_h));
+        consumers.push(Box::new(out_h));
+        specs.push(
+            SupportedRegistrySpec::new(
+                domain,
+                true,
+                vec![in_p, out_p],
+                entries,
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        );
+    }
+
+    let inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        specs.clone(),
+    )
+    .unwrap();
+    let mut host = ContentTransactionHost::new(inv, consumers).unwrap();
+
+    // Commit WITHOUT minecraft:enchantment snapshot (server omits optional auxiliary registry)
+    let mut snaps = BTreeMap::new();
+    for spec in &specs {
+        if !spec.required {
+            continue;
+        }
+        let reg_id = spec.domain.registry_id().unwrap();
+        let mut ids = BTreeMap::new();
+        for (i, e) in spec.entries.values().enumerate() {
+            ids.insert(i as i32, e.id.clone());
+        }
+        snaps.insert(
+            reg_id.clone(),
+            Snapshot {
+                registry: reg_id,
+                ids,
+                aliases: BTreeMap::new(),
+            },
+        );
+    }
+    let batch = host.validate_content(1, &snaps).unwrap();
+    host.commit_atomically(1, batch).unwrap();
+
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        ItemCodecLimits::default(),
+        item_endpoints,
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        lifetime,
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        rt_readers,
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    // Unrelated Step 23 menu packet succeeds even though optional minecraft:enchantment is inactive
+    let open = OpenScreenPacket {
+        container_id: 1,
+        menu_type: lref("minecraft:generic_9x3", 22),
+        title: ItemNbt::String(ItemNbtString::from_utf8("Chest").unwrap()),
+    };
+    let wire = rt_tx.encode_outbound_open_screen(&open).unwrap();
+    assert_eq!(rt_tx.decode_inbound_open_screen(&wire).unwrap(), open);
+}
+
+#[test]
+fn local_recipe_index_works_after_inbound_decode_and_supersedes_prior_decoded_packet() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let pkt_in = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:inbound_only"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let wire_in = rt_tx.encode_outbound_update_recipes(&pkt_in).unwrap();
+    let decoded_in = rt_tx.decode_inbound_update_recipes(&wire_in).unwrap();
+    let _idx_in = rt_tx.build_recipe_index(&decoded_in).unwrap();
+
+    // Relay authors a different local recipe set, encodes it, and indexes it explicitly via build_local_recipe_index
+    let pkt_local = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:relay_authored"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let _wire_local = rt_tx.encode_outbound_update_recipes(&pkt_local).unwrap();
+    let idx_local = rt_tx.build_local_recipe_index(&pkt_local).unwrap();
+    let seen_local = RecipeBookSeenRecipePacket {
+        recipe_id: id("minecraft:relay_authored"),
+    };
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(&seen_local, &idx_local)
+        .is_ok());
+    // Earlier inbound decoded packet is now superseded and cannot be re-indexed
+    assert!(matches!(
+        rt_tx.build_recipe_index(&decoded_in),
+        Err(Error::State(_))
+    ));
 }

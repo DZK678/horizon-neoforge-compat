@@ -1400,6 +1400,22 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
     fn has_staged(&self) -> bool {
         RecipesTagsEndpointHandle::has_staged(self)
     }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
+        guard.verify_clean_state()
+    }
+
+    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
+        guard.verify_finalized(epoch)
+    }
 }
 
 /// Canonical [`PacketPath`] helpers for Step 23 core domains.
@@ -1735,11 +1751,39 @@ pub struct RecipeHolder {
     pub body: RecipeBody,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodedRecipeOrigin {
+    translator_id: u64,
+    publication_id: u64,
+    update_seq: u64,
+}
+
 /// MC 1.21.1 `ClientboundUpdateRecipesPacket` (`minecraft:update_recipes`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct UpdateRecipesPacket {
     pub recipes: Vec<RecipeHolder>,
+    decoded_origin: Option<DecodedRecipeOrigin>,
 }
+
+impl UpdateRecipesPacket {
+    /// Construct a locally authored [`UpdateRecipesPacket`] for outbound
+    /// encoding or explicit local indexing via
+    /// [`RecipesTagsTranslator::build_local_recipe_index`].
+    pub fn new(recipes: Vec<RecipeHolder>) -> Self {
+        Self {
+            recipes,
+            decoded_origin: None,
+        }
+    }
+}
+
+impl PartialEq for UpdateRecipesPacket {
+    fn eq(&self, other: &Self) -> bool {
+        self.recipes == other.recipes
+    }
+}
+
+impl Eq for UpdateRecipesPacket {}
 
 /// Indexed active recipe set bound to a specific [`RecipesTagsTranslator`]
 /// instance, content publication (`epoch`, [`ContentLifetime`], `publication_id`),
@@ -2115,6 +2159,7 @@ pub struct AwardStatsPacket {
 /// particle codecs, sharing the active item/NBT budgets and registry tables.
 pub struct RecipesTagsCustomContext<'a, 't> {
     translator: &'a RecipesTagsTranslator<'t>,
+    item_translator: &'a ItemSemanticTranslator<'t>,
     publication_id: u64,
     stack_budget: &'a mut StackBudget,
     nbt_budget: &'a mut NbtBudget,
@@ -2139,12 +2184,8 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
         &mut self,
         r: &mut ComponentWireReader<'_>,
     ) -> Result<NonEmptyItemStack> {
-        self.translator.item_translator.decode_non_empty_stack(
-            r,
-            1,
-            self.stack_budget,
-            self.nbt_budget,
-        )
+        self.item_translator
+            .decode_non_empty_stack(r, 1, self.stack_budget, self.nbt_budget)
     }
 
     pub fn encode_non_empty_item_stack(
@@ -2152,13 +2193,8 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
         stack: &NonEmptyItemStack,
         w: &mut ComponentWireWriter,
     ) -> Result<()> {
-        self.translator.item_translator.encode_non_empty_stack(
-            stack,
-            w,
-            1,
-            self.stack_budget,
-            self.nbt_budget,
-        )
+        self.item_translator
+            .encode_non_empty_stack(stack, w, 1, self.stack_budget, self.nbt_budget)
     }
 
     pub fn decode_ingredient(&mut self, r: &mut ComponentWireReader<'_>) -> Result<Ingredient> {
@@ -2167,6 +2203,7 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
             self.stack_budget,
             self.nbt_budget,
             self.publication_id,
+            self.item_translator,
         )
     }
 
@@ -2181,6 +2218,7 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
             self.stack_budget,
             self.nbt_budget,
             self.publication_id,
+            self.item_translator,
         )
     }
 
@@ -2380,10 +2418,12 @@ const CORE_REQUIRED_REGISTRIES: [&str; 3] = [
     REGISTRY_MENU,
 ];
 
+static NEXT_RECIPE_UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Debug, Default)]
 struct RecipeIndexState {
     active_generation: Option<u64>,
-    latest_decoded_recipes: Option<BTreeMap<Id, LocalRegistryRef>>,
+    latest_update_seq: Option<u64>,
 }
 
 pub struct RecipesTagsTranslator<'a> {
@@ -2748,10 +2788,13 @@ impl<'a> RecipesTagsTranslator<'a> {
         Ok(item_pub)
     }
 
-    fn with_packet_publication<T>(&self, f: impl FnOnce(u64) -> Result<T>) -> Result<T> {
+    fn with_packet_publication<T>(
+        &self,
+        f: impl FnOnce(u64, &ItemSemanticTranslator<'a>) -> Result<T>,
+    ) -> Result<T> {
         let pub_id = self.verify_active_publication()?;
-        self.item_translator
-            .with_publication_scope(pub_id, || f(pub_id))
+        let pinned_item = self.item_translator.pinned_to_publication(pub_id);
+        f(pub_id, &pinned_item)
     }
 
     fn ensure_registry_bound(&self, registry: &str, expected_pub_id: u64) -> Result<()> {
@@ -2851,14 +2894,24 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
     }
 
-    /// Build a publication-bound [`RecipeIndex`] for `pkt` and record it as this
-    /// translator's active recipe-set generation, superseding any earlier index.
+    /// Build a publication-bound [`RecipeIndex`] for a decoded inbound
+    /// [`UpdateRecipesPacket`] and record it as this translator's active
+    /// recipe-set generation, superseding any earlier index.
     ///
-    /// Once an inbound [`UpdateRecipesPacket`] has been decoded on this
-    /// translator, only a packet matching the latest decoded inbound recipe set
-    /// may be indexed (re-indexing an older decoded packet is rejected).
+    /// Only an [`UpdateRecipesPacket`] decoded by this translator under its
+    /// current active publication and matching the latest recipe update may be
+    /// indexed here. To index a locally authored recipe set, call
+    /// [`Self::build_local_recipe_index`].
     pub fn build_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
         let publication_id = self.verify_active_publication()?;
+        let origin = pkt.decoded_origin.ok_or(Error::State(
+            "locally authored UpdateRecipesPacket must be indexed via build_local_recipe_index",
+        ))?;
+        if origin.translator_id != self.translator_id || origin.publication_id != publication_id {
+            return Err(Error::State(
+                "decoded UpdateRecipesPacket does not belong to this active translator publication",
+            ));
+        }
         let mut recipes = BTreeMap::new();
         for holder in &pkt.recipes {
             if recipes
@@ -2872,14 +2925,59 @@ impl<'a> RecipesTagsTranslator<'a> {
             .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        if let Some(expected) = &state.latest_decoded_recipes {
-            if &recipes != expected {
-                return Err(Error::State(
-                    "recipe packet does not match the latest decoded inbound recipe set",
-                ));
-            }
+        if state.latest_update_seq != Some(origin.update_seq) {
+            return Err(Error::State(
+                "decoded UpdateRecipesPacket has been superseded by a newer recipe update",
+            ));
         }
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
+        state.active_generation = Some(generation);
+        Ok(RecipeIndex {
+            translator_id: self.translator_id,
+            publication_id,
+            epoch: self.epoch,
+            lifetime: self.lifetime.clone(),
+            generation,
+            recipes,
+        })
+    }
+
+    /// Build a publication-bound [`RecipeIndex`] for a locally authored
+    /// [`UpdateRecipesPacket`] (constructed via [`UpdateRecipesPacket::new`])
+    /// on the current active publication.
+    ///
+    /// Validates every recipe serializer against the current publication,
+    /// rejects packets decoded from inbound wire traffic (which must use
+    /// [`Self::build_recipe_index`]), and advances the translator's recipe
+    /// update sequence so earlier decoded packets or indexes cannot be reused.
+    pub fn build_local_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
+        let publication_id = self.verify_active_publication()?;
+        if pkt.decoded_origin.is_some() {
+            return Err(Error::State(
+                "decoded UpdateRecipesPacket must be indexed via build_recipe_index on its originating publication",
+            ));
+        }
+        let mut recipes = BTreeMap::new();
+        for holder in &pkt.recipes {
+            let _ = self.translate_outbound(
+                REGISTRY_RECIPE_SERIALIZER,
+                &holder.serializer,
+                publication_id,
+            )?;
+            if recipes
+                .insert(holder.id.clone(), holder.serializer.clone())
+                .is_some()
+            {
+                return Err(Error::Duplicate(format!("recipe {}", holder.id)));
+            }
+        }
+        let mut state = self
+            .recipe_index_state
+            .lock()
+            .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+        let update_seq = NEXT_RECIPE_UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
+        state.latest_update_seq = Some(update_seq);
         state.active_generation = Some(generation);
         Ok(RecipeIndex {
             translator_id: self.translator_id,
@@ -2943,7 +3041,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         phase: Phase,
         bytes: &[u8],
     ) -> Result<UpdateTagsPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let reg_count = r.read_count(self.limits.max_tag_registries)?;
             let mut registries = Vec::with_capacity(reg_count);
@@ -2996,7 +3094,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode a local [`UpdateTagsPacket`] into outbound wire bytes using server numeric IDs.
     pub fn encode_outbound_update_tags(&self, pkt: &UpdateTagsPacket) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             w.write_count(pkt.registries.len(), self.limits.max_tag_registries)?;
             let mut seen_registries = BTreeSet::new();
@@ -3051,6 +3149,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         stack_budget: &mut StackBudget,
         nbt_budget: &mut NbtBudget,
         pub_id: u64,
+        item_tx: &ItemSemanticTranslator<'a>,
     ) -> Result<Ingredient> {
         let marker = r.read_varint()?;
         if marker == -1 {
@@ -3074,6 +3173,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 })?;
             let mut ctx = RecipesTagsCustomContext {
                 translator: self,
+                item_translator: item_tx,
                 publication_id: pub_id,
                 stack_budget,
                 nbt_budget,
@@ -3096,9 +3196,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
         let mut items = Vec::with_capacity(count);
         for _ in 0..count {
-            let stack =
-                self.item_translator
-                    .decode_non_empty_stack(r, 1, stack_budget, nbt_budget)?;
+            let stack = item_tx.decode_non_empty_stack(r, 1, stack_budget, nbt_budget)?;
             items.push(stack);
         }
         Ok(Ingredient::Vanilla(items))
@@ -3111,18 +3209,13 @@ impl<'a> RecipesTagsTranslator<'a> {
         stack_budget: &mut StackBudget,
         nbt_budget: &mut NbtBudget,
         pub_id: u64,
+        item_tx: &ItemSemanticTranslator<'a>,
     ) -> Result<()> {
         match ingredient {
             Ingredient::Vanilla(items) => {
                 w.write_count(items.len(), self.limits.max_ingredient_items)?;
                 for stack in items {
-                    self.item_translator.encode_non_empty_stack(
-                        stack,
-                        w,
-                        1,
-                        stack_budget,
-                        nbt_budget,
-                    )?;
+                    item_tx.encode_non_empty_stack(stack, w, 1, stack_budget, nbt_budget)?;
                 }
                 Ok(())
             }
@@ -3149,6 +3242,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 w.write_varint(server_id)?;
                 let mut ctx = RecipesTagsCustomContext {
                     translator: self,
+                    item_translator: item_tx,
                     publication_id: pub_id,
                     stack_budget,
                     nbt_budget,
@@ -3161,10 +3255,10 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// Decode and semantically translate an inbound `ClientboundUpdateRecipesPacket`
     /// (`minecraft:update_recipes`).
     pub fn decode_inbound_update_recipes(&self, bytes: &[u8]) -> Result<UpdateRecipesPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let mut stack_budget = StackBudget::with_max_stacks(
-                self.item_translator.limits().max_nesting_depth,
+                item_tx.limits().max_nesting_depth,
                 self.limits.max_recipe_packet_stacks,
             );
             let mut nbt_budget = NbtBudget::default();
@@ -3204,9 +3298,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 &mut stack_budget,
                                 &mut nbt_budget,
                                 pub_id,
+                                item_tx,
                             )?);
                         }
-                        let result = self.item_translator.decode_non_empty_stack(
+                        let result = item_tx.decode_non_empty_stack(
                             &mut r,
                             1,
                             &mut stack_budget,
@@ -3239,9 +3334,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 &mut stack_budget,
                                 &mut nbt_budget,
                                 pub_id,
+                                item_tx,
                             )?);
                         }
-                        let result = self.item_translator.decode_non_empty_stack(
+                        let result = item_tx.decode_non_empty_stack(
                             &mut r,
                             1,
                             &mut stack_budget,
@@ -3264,8 +3360,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
-                        let result = self.item_translator.decode_non_empty_stack(
+                        let result = item_tx.decode_non_empty_stack(
                             &mut r,
                             1,
                             &mut stack_budget,
@@ -3296,8 +3393,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
-                        let result = self.item_translator.decode_non_empty_stack(
+                        let result = item_tx.decode_non_empty_stack(
                             &mut r,
                             1,
                             &mut stack_budget,
@@ -3315,20 +3413,23 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         let base = self.decode_ingredient(
                             &mut r,
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         let addition = self.decode_ingredient(
                             &mut r,
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
-                        let result = self.item_translator.decode_non_empty_stack(
+                        let result = item_tx.decode_non_empty_stack(
                             &mut r,
                             1,
                             &mut stack_budget,
@@ -3347,18 +3448,21 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         let base = self.decode_ingredient(
                             &mut r,
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         let addition = self.decode_ingredient(
                             &mut r,
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         RecipeBody::SmithingTrim {
                             template,
@@ -3383,6 +3487,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 })?;
                         let mut ctx = RecipesTagsCustomContext {
                             translator: self,
+                            item_translator: item_tx,
                             publication_id: pub_id,
                             stack_budget: &mut stack_budget,
                             nbt_budget: &mut nbt_budget,
@@ -3404,27 +3509,31 @@ impl<'a> RecipesTagsTranslator<'a> {
 
             r.finish()?;
             // Decoding a new inbound recipe set invalidates any previously issued RecipeIndex
-            // and records the latest decoded recipe set so older packets cannot be re-indexed.
-            let decoded_map: BTreeMap<Id, LocalRegistryRef> = recipes
-                .iter()
-                .map(|h| (h.id.clone(), h.serializer.clone()))
-                .collect();
+            // and records a monotonic update sequence bound to this translator & publication.
+            let update_seq = NEXT_RECIPE_UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
             let mut state = self
                 .recipe_index_state
                 .lock()
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
             state.active_generation = None;
-            state.latest_decoded_recipes = Some(decoded_map);
-            Ok(UpdateRecipesPacket { recipes })
+            state.latest_update_seq = Some(update_seq);
+            Ok(UpdateRecipesPacket {
+                recipes,
+                decoded_origin: Some(DecodedRecipeOrigin {
+                    translator_id: self.translator_id,
+                    publication_id: pub_id,
+                    update_seq,
+                }),
+            })
         })
     }
 
     /// Encode a local [`UpdateRecipesPacket`] into outbound wire bytes.
     pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             let mut stack_budget = StackBudget::with_max_stacks(
-                self.item_translator.limits().max_nesting_depth,
+                item_tx.limits().max_nesting_depth,
                 self.limits.max_recipe_packet_stacks,
             );
             let mut nbt_budget = NbtBudget::default();
@@ -3480,9 +3589,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 &mut stack_budget,
                                 &mut nbt_budget,
                                 pub_id,
+                                item_tx,
                             )?;
                         }
-                        self.item_translator.encode_non_empty_stack(
+                        item_tx.encode_non_empty_stack(
                             result,
                             &mut w,
                             1,
@@ -3517,9 +3627,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 &mut stack_budget,
                                 &mut nbt_budget,
                                 pub_id,
+                                item_tx,
                             )?;
                         }
-                        self.item_translator.encode_non_empty_stack(
+                        item_tx.encode_non_empty_stack(
                             result,
                             &mut w,
                             1,
@@ -3554,8 +3665,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
-                        self.item_translator.encode_non_empty_stack(
+                        item_tx.encode_non_empty_stack(
                             result,
                             &mut w,
                             1,
@@ -3580,8 +3692,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
-                        self.item_translator.encode_non_empty_stack(
+                        item_tx.encode_non_empty_stack(
                             result,
                             &mut w,
                             1,
@@ -3606,6 +3719,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         self.encode_ingredient(
                             base,
@@ -3613,6 +3727,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         self.encode_ingredient(
                             addition,
@@ -3620,8 +3735,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
-                        self.item_translator.encode_non_empty_stack(
+                        item_tx.encode_non_empty_stack(
                             result,
                             &mut w,
                             1,
@@ -3643,6 +3759,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         self.encode_ingredient(
                             base,
@@ -3650,6 +3767,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                         self.encode_ingredient(
                             addition,
@@ -3657,6 +3775,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut stack_budget,
                             &mut nbt_budget,
                             pub_id,
+                            item_tx,
                         )?;
                     }
                     RecipeBody::SpecialCrafting { category } => {
@@ -3686,6 +3805,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             })?;
                         let mut ctx = RecipesTagsCustomContext {
                             translator: self,
+                            item_translator: item_tx,
                             publication_id: pub_id,
                             stack_budget: &mut stack_budget,
                             nbt_budget: &mut nbt_budget,
@@ -3949,7 +4069,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundOpenScreenPacket` (`minecraft:open_screen`).
     pub fn decode_inbound_open_screen(&self, bytes: &[u8]) -> Result<OpenScreenPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let mut nbt_budget = NbtBudget::default();
             let container_id = r.read_varint()?;
@@ -3968,7 +4088,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode `ClientboundOpenScreenPacket` (`minecraft:open_screen`).
     pub fn encode_outbound_open_screen(&self, pkt: &OpenScreenPacket) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             pkt.title.validate_text_component_envelope()?;
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             let mut nbt_budget = NbtBudget::default();
@@ -3985,9 +4105,9 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         bytes: &[u8],
     ) -> Result<ExtendedOpenScreenPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut stack_budget = StackBudget::new(item_tx.limits());
             let mut nbt_budget = NbtBudget::default();
             let container_id = r.read_varint()?;
             let menu_server_id = r.read_varint()?;
@@ -4005,6 +4125,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             )?;
             let mut ctx = RecipesTagsCustomContext {
                 translator: self,
+                item_translator: item_tx,
                 publication_id: pub_id,
                 stack_budget: &mut stack_budget,
                 nbt_budget: &mut nbt_budget,
@@ -4029,7 +4150,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &ExtendedOpenScreenPacket,
     ) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, item_tx| {
             pkt.title.validate_text_component_envelope()?;
             if pkt.extra_data.as_bytes().len() > self.limits.max_extended_menu_data_bytes {
                 return Err(Error::Limit("extended menu data"));
@@ -4045,7 +4166,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     ))
                 })?;
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut stack_budget = StackBudget::new(item_tx.limits());
             let mut nbt_budget = NbtBudget::default();
             let menu_server_id = self.translate_outbound(REGISTRY_MENU, &pkt.menu_type, pub_id)?;
             w.write_varint(pkt.container_id)?;
@@ -4054,6 +4175,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             let mut sub_w = ComponentWireWriter::new(self.limits.max_extended_menu_data_bytes);
             let mut ctx = RecipesTagsCustomContext {
                 translator: self,
+                item_translator: item_tx,
                 publication_id: pub_id,
                 stack_budget: &mut stack_budget,
                 nbt_budget: &mut nbt_budget,
@@ -4147,6 +4269,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         stack_budget: &mut StackBudget,
         nbt_budget: &mut NbtBudget,
+        item_tx: &ItemSemanticTranslator<'a>,
     ) -> Result<ItemCost> {
         let item_server_id = r.read_varint()?;
         let item = self
@@ -4159,7 +4282,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         if count <= 0 {
             return Err(Error::Invalid("merchant ItemCost count must be positive"));
         }
-        if count > self.item_translator.limits().max_stack_count {
+        if count > item_tx.limits().max_stack_count {
             return Err(Error::Limit("merchant ItemCost count"));
         }
         let comp_count = r.read_count(self.limits.max_merchant_predicate_components)?;
@@ -4176,9 +4299,8 @@ impl<'a> RecipesTagsTranslator<'a> {
                     component_type.id
                 )));
             }
-            self.item_translator
-                .ensure_wire_component_allowed(&component_type.id)?;
-            let value = self.item_translator.decode_component_value(
+            item_tx.ensure_wire_component_allowed(&component_type.id)?;
+            let value = item_tx.decode_component_value(
                 &component_type.id,
                 r,
                 2,
@@ -4203,6 +4325,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         w: &mut ComponentWireWriter,
         stack_budget: &mut StackBudget,
         nbt_budget: &mut NbtBudget,
+        item_tx: &ItemSemanticTranslator<'a>,
     ) -> Result<()> {
         if cost.item.id.as_str() == "minecraft:air" {
             return Err(Error::Invalid("merchant ItemCost cannot be minecraft:air"));
@@ -4210,7 +4333,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         if cost.count <= 0 {
             return Err(Error::Invalid("merchant ItemCost count must be positive"));
         }
-        if cost.count > self.item_translator.limits().max_stack_count {
+        if cost.count > item_tx.limits().max_stack_count {
             return Err(Error::Limit("merchant ItemCost count"));
         }
         let item_server_id = self
@@ -4230,8 +4353,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     entry.component_type.id
                 )));
             }
-            self.item_translator
-                .ensure_wire_component_allowed(&entry.component_type.id)?;
+            item_tx.ensure_wire_component_allowed(&entry.component_type.id)?;
             if entry.value.expected_component_id() != entry.component_type.id.as_str() {
                 return Err(Error::Invalid(
                     "merchant predicate component value does not match component_type",
@@ -4241,7 +4363,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 .item_translator
                 .translate_outbound(REGISTRY_DATA_COMPONENT_TYPE, &entry.component_type)?;
             w.write_varint(comp_server_id)?;
-            self.item_translator.encode_component_value(
+            item_tx.encode_component_value(
                 &entry.component_type.id,
                 &entry.value,
                 w,
@@ -4255,9 +4377,9 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundMerchantOffersPacket` (`minecraft:merchant_offers`).
     pub fn decode_inbound_merchant_offers(&self, bytes: &[u8]) -> Result<MerchantOffersPacket> {
-        self.with_packet_publication(|_pub_id| {
+        self.with_packet_publication(|_pub_id, item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut stack_budget = StackBudget::new(item_tx.limits());
             let mut nbt_budget = NbtBudget::default();
 
             let container_id = r.read_varint()?;
@@ -4265,15 +4387,20 @@ impl<'a> RecipesTagsTranslator<'a> {
             let mut offers = Vec::with_capacity(offer_count);
             for _ in 0..offer_count {
                 let base_cost_a =
-                    self.decode_item_cost(&mut r, &mut stack_budget, &mut nbt_budget)?;
-                let result = self.item_translator.decode_non_empty_stack(
+                    self.decode_item_cost(&mut r, &mut stack_budget, &mut nbt_budget, item_tx)?;
+                let result = item_tx.decode_non_empty_stack(
                     &mut r,
                     1,
                     &mut stack_budget,
                     &mut nbt_budget,
                 )?;
                 let cost_b = if r.read_bool()? {
-                    Some(self.decode_item_cost(&mut r, &mut stack_budget, &mut nbt_budget)?)
+                    Some(self.decode_item_cost(
+                        &mut r,
+                        &mut stack_budget,
+                        &mut nbt_budget,
+                        item_tx,
+                    )?)
                 } else {
                     None
                 };
@@ -4315,9 +4442,9 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode `ClientboundMerchantOffersPacket` (`minecraft:merchant_offers`).
     pub fn encode_outbound_merchant_offers(&self, pkt: &MerchantOffersPacket) -> Result<Vec<u8>> {
-        self.with_packet_publication(|_pub_id| {
+        self.with_packet_publication(|_pub_id, item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut stack_budget = StackBudget::new(item_tx.limits());
             let mut nbt_budget = NbtBudget::default();
 
             w.write_varint(pkt.container_id)?;
@@ -4328,8 +4455,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                     &mut w,
                     &mut stack_budget,
                     &mut nbt_budget,
+                    item_tx,
                 )?;
-                self.item_translator.encode_non_empty_stack(
+                item_tx.encode_non_empty_stack(
                     &offer.result,
                     &mut w,
                     1,
@@ -4339,7 +4467,13 @@ impl<'a> RecipesTagsTranslator<'a> {
                 match &offer.cost_b {
                     Some(cost_b) => {
                         w.write_bool(true)?;
-                        self.encode_item_cost(cost_b, &mut w, &mut stack_budget, &mut nbt_budget)?;
+                        self.encode_item_cost(
+                            cost_b,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            item_tx,
+                        )?;
                     }
                     None => w.write_bool(false)?,
                 }
@@ -4365,7 +4499,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundSoundPacket` (`minecraft:sound`).
     pub fn decode_inbound_sound(&self, bytes: &[u8]) -> Result<SoundPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let sound_raw = r.read_varint()?;
             let sound = if sound_raw == 0 {
@@ -4411,7 +4545,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode `ClientboundSoundPacket` (`minecraft:sound`).
     pub fn encode_outbound_sound(&self, pkt: &SoundPacket) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let vol = f32::from_bits(pkt.volume_bits);
             let pitch = f32::from_bits(pkt.pitch_bits);
             if !vol.is_finite() || vol < 0.0 || !pitch.is_finite() || pitch < 0.0 {
@@ -4451,7 +4585,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundUpdateMobEffectPacket` (`minecraft:update_mob_effect`).
     pub fn decode_inbound_update_mob_effect(&self, bytes: &[u8]) -> Result<UpdateMobEffectPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let entity_id = r.read_varint()?;
             let effect_server_id = r.read_varint()?;
@@ -4475,7 +4609,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &UpdateMobEffectPacket,
     ) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             let effect_server_id =
                 self.translate_outbound(REGISTRY_MOB_EFFECT, &pkt.effect, pub_id)?;
@@ -4490,7 +4624,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundRemoveMobEffectPacket` (`minecraft:remove_mob_effect`).
     pub fn decode_inbound_remove_mob_effect(&self, bytes: &[u8]) -> Result<RemoveMobEffectPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let entity_id = r.read_varint()?;
             let effect_server_id = r.read_varint()?;
@@ -4505,7 +4639,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &RemoveMobEffectPacket,
     ) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             let effect_server_id =
                 self.translate_outbound(REGISTRY_MOB_EFFECT, &pkt.effect, pub_id)?;
@@ -4517,7 +4651,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundUpdateAttributesPacket` (`minecraft:update_attributes`).
     pub fn decode_inbound_update_attributes(&self, bytes: &[u8]) -> Result<UpdateAttributesPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let entity_id = r.read_varint()?;
             let attr_count = r.read_count(self.limits.max_update_attributes)?;
@@ -4572,7 +4706,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &UpdateAttributesPacket,
     ) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             w.write_varint(pkt.entity_id)?;
             w.write_count(pkt.attributes.len(), self.limits.max_update_attributes)?;
@@ -4611,9 +4745,9 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundLevelParticlesPacket` (`minecraft:level_particles`).
     pub fn decode_inbound_level_particles(&self, bytes: &[u8]) -> Result<LevelParticlesPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut stack_budget = StackBudget::new(item_tx.limits());
             let mut nbt_budget = NbtBudget::default();
 
             let override_limiter = r.read_bool()?;
@@ -4645,7 +4779,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     }
                 }
                 ParticleDispatch::ItemStack => {
-                    let item = self.item_translator.decode_non_empty_stack(
+                    let item = item_tx.decode_non_empty_stack(
                         &mut r,
                         1,
                         &mut stack_budget,
@@ -4682,6 +4816,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                         })?;
                     let mut ctx = RecipesTagsCustomContext {
                         translator: self,
+                        item_translator: item_tx,
                         publication_id: pub_id,
                         stack_budget: &mut stack_budget,
                         nbt_budget: &mut nbt_budget,
@@ -4722,12 +4857,12 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode `ClientboundLevelParticlesPacket` (`minecraft:level_particles`).
     pub fn encode_outbound_level_particles(&self, pkt: &LevelParticlesPacket) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, item_tx| {
         if pkt.count < 0 {
             return Err(Error::Invalid("negative particle count"));
         }
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        let mut stack_budget = StackBudget::new(self.item_translator.limits());
+        let mut stack_budget = StackBudget::new(item_tx.limits());
         let mut nbt_budget = NbtBudget::default();
 
         w.write_bool(pkt.override_limiter)?;
@@ -4776,7 +4911,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
                 let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type, pub_id)?;
                 w.write_varint(server_id)?;
-                self.item_translator.encode_non_empty_stack(
+                item_tx.encode_non_empty_stack(
                     item,
                     &mut w,
                     1,
@@ -4822,6 +4957,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 w.write_varint(server_id)?;
                 let mut ctx = RecipesTagsCustomContext {
                     translator: self,
+                    item_translator: item_tx,
                     publication_id: pub_id,
                     stack_budget: &mut stack_budget,
                     nbt_budget: &mut nbt_budget,
@@ -4851,7 +4987,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundAwardStatsPacket` (`minecraft:award_stats`).
     pub fn decode_inbound_award_stats(&self, bytes: &[u8]) -> Result<AwardStatsPacket> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let count = r.read_count(self.limits.max_award_stats)?;
             let mut stats = Vec::with_capacity(count);
@@ -4884,7 +5020,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode `ClientboundAwardStatsPacket` (`minecraft:award_stats`).
     pub fn encode_outbound_award_stats(&self, pkt: &AwardStatsPacket) -> Result<Vec<u8>> {
-        self.with_packet_publication(|pub_id| {
+        self.with_packet_publication(|pub_id, _item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             w.write_count(pkt.stats.len(), self.limits.max_award_stats)?;
             let mut seen = BTreeSet::new();

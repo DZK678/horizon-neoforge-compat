@@ -43,6 +43,7 @@ use crate::{
     Error, Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Number of block states in one 16x16x16 Minecraft chunk section.
@@ -893,9 +894,10 @@ fn build_property_permutation(
 /// Built from a Step 19 [`PublishedRegistryTable`] for [`ContentDomain::Block`]
 /// plus a host-attested [`BlockCatalog`]. Every unknown server or local ID
 /// fails closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct BlockStateTable {
     publication_id: u64,
+    finalized: Arc<AtomicBool>,
     epoch: u64,
     lifetime: ContentLifetime,
     entries: Vec<CompiledBlockEntry>,
@@ -907,6 +909,24 @@ pub struct BlockStateTable {
     max_local_state_id: u32,
     total_states: usize,
 }
+
+impl PartialEq for BlockStateTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.publication_id == other.publication_id
+            && self.epoch == other.epoch
+            && self.lifetime == other.lifetime
+            && self.entries == other.entries
+            && self.by_server_block == other.by_server_block
+            && self.by_local_block == other.by_local_block
+            && self.by_server_state_base == other.by_server_state_base
+            && self.by_local_state_base == other.by_local_state_base
+            && self.max_server_state_id == other.max_server_state_id
+            && self.max_local_state_id == other.max_local_state_id
+            && self.total_states == other.total_states
+    }
+}
+
+impl Eq for BlockStateTable {}
 
 impl BlockStateTable {
     /// Compile and validate a bidirectional block/state table from a published
@@ -1089,6 +1109,7 @@ impl BlockStateTable {
 
         Ok(Self {
             publication_id: published.publication_id(),
+            finalized: published.finalization_flag(),
             epoch: published.epoch(),
             lifetime: published.lifetime().clone(),
             entries,
@@ -1114,8 +1135,12 @@ impl BlockStateTable {
         &self.lifetime
     }
 
+    pub(crate) fn is_finalized(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
+    }
+
     pub fn is_valid_for(&self, epoch: u64, lifetime: &ContentLifetime) -> bool {
-        self.epoch == epoch && &self.lifetime == lifetime
+        self.is_finalized() && self.epoch == epoch && &self.lifetime == lifetime
     }
 
     pub fn block_count(&self) -> usize {
@@ -3508,6 +3533,15 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
     fn has_staged(&self) -> bool {
         self.staged.is_some()
     }
+
+    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+        if self.active_epoch() != Some(epoch) || self.rollback_backup.is_some() {
+            return Err(Error::State(
+                "block path consumer did not complete finalize_commit cleanly",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Thread-safe shared handle around [`BlockPathConsumer`] so one handle can be
@@ -3588,5 +3622,21 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
 
     fn has_staged(&self) -> bool {
         self.inner.lock().map(|g| g.has_staged()).unwrap_or(false)
+    }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("shared block consumer lock poisoned"))?;
+        guard.verify_clean_state()
+    }
+
+    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("shared block consumer lock poisoned"))?;
+        guard.verify_finalized(epoch)
     }
 }

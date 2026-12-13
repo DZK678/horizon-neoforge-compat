@@ -712,7 +712,6 @@ pub struct PublishedRegistryTable {
 impl PartialEq for PublishedRegistryTable {
     fn eq(&self, other: &Self) -> bool {
         self.publication_id == other.publication_id
-            && self.is_finalized() == other.is_finalized()
             && self.epoch == other.epoch
             && self.lifetime == other.lifetime
             && self.domain == other.domain
@@ -808,6 +807,10 @@ impl PublishedRegistryTable {
         self.finalized.load(Ordering::Acquire)
     }
 
+    pub(crate) fn finalization_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.finalized)
+    }
+
     pub(crate) fn publication_id(&self) -> u64 {
         self.publication_id
     }
@@ -890,6 +893,21 @@ pub trait ContentPacketPathConsumer {
     fn has_staged(&self) -> bool {
         false
     }
+    /// Verify that this consumer's internal state is inspectable and cleanly
+    /// idle (no active epoch and no staged table) before registration or handoff.
+    fn verify_clean_state(&self) -> Result<()> {
+        if self.active_epoch().is_some() || self.has_staged() {
+            return Err(Error::State(
+                "packet path consumer already has active or staged state",
+            ));
+        }
+        Ok(())
+    }
+    /// Verify that this consumer completed `finalize_commit` cleanly for `epoch`
+    /// (for example, its internal lock was not poisoned and skipped finalization).
+    fn verify_finalized(&self, _epoch: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Concrete transactional in-memory packet-path endpoint implementing
@@ -918,6 +936,10 @@ impl PacketPathEndpoint {
 
     pub fn active_table(&self) -> Option<&PublishedRegistryTable> {
         self.active.as_ref()
+    }
+
+    pub(crate) fn has_rollback_backup(&self) -> bool {
+        self.rollback_backup.is_some()
     }
 
     pub fn has_staged(&self) -> bool {
@@ -1055,6 +1077,15 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
     fn has_staged(&self) -> bool {
         self.staged.is_some()
     }
+
+    fn verify_finalized(&self, epoch: u64) -> Result<()> {
+        if self.active_epoch() != Some(epoch) || self.has_rollback_backup() {
+            return Err(Error::State(
+                "packet path endpoint did not complete finalize_commit cleanly",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Lifecycle state of [`ContentTransactionHost`].
@@ -1164,6 +1195,7 @@ pub struct ContentTransactionHost {
     failure: Option<Error>,
     active_snapshot: Option<PublishedContentSnapshot>,
     revoked_epochs: BTreeSet<u64>,
+    revocation_failed: bool,
 }
 
 impl ContentTransactionHost {
@@ -1179,6 +1211,7 @@ impl ContentTransactionHost {
             failure: None,
             active_snapshot: None,
             revoked_epochs: BTreeSet::new(),
+            revocation_failed: false,
         }
     }
 
@@ -1191,11 +1224,7 @@ impl ContentTransactionHost {
     ) -> Result<Self> {
         let mut consumer_map = BTreeMap::new();
         for consumer in consumers {
-            if consumer.active_epoch().is_some() || consumer.has_staged() {
-                return Err(Error::State(
-                    "packet path consumer already has active or staged state",
-                ));
-            }
+            consumer.verify_clean_state()?;
             let path = consumer.path().clone();
             if !inventory.packet_paths().contains(&path) {
                 return Err(Error::Invalid(
@@ -1227,6 +1256,7 @@ impl ContentTransactionHost {
             failure: None,
             active_snapshot: None,
             revoked_epochs: BTreeSet::new(),
+            revocation_failed: false,
         })
     }
 
@@ -1328,13 +1358,12 @@ impl ContentTransactionHost {
         let revoked_cleanly = self.close_checked();
         let consumers: Vec<Box<dyn ContentPacketPathConsumer>> =
             std::mem::take(&mut self.consumers).into_values().collect();
-        if !revoked_cleanly
-            || consumers
-                .iter()
-                .any(|c| c.active_epoch().is_some() || c.has_staged())
+        if self.revocation_failed
+            || !revoked_cleanly
+            || consumers.iter().any(|c| c.verify_clean_state().is_err())
         {
             return Err(Error::State(
-                "consumer cleanup failed during host handoff; consumers retain active or staged state",
+                "consumer cleanup failed during host handoff; consumers retain active, staged, or uninspectable state",
             ));
         }
         Ok(consumers)
@@ -1382,7 +1411,18 @@ impl ContentTransactionHost {
                 {
                     all_clean = false;
                 }
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    consumer.verify_clean_state()
+                })) {
+                    Ok(Ok(())) => {}
+                    _ => {
+                        all_clean = false;
+                    }
+                }
             }
+        }
+        if !all_clean {
+            self.revocation_failed = true;
         }
         all_clean
     }
@@ -1698,6 +1738,7 @@ impl RegistrySyncHost for ContentTransactionHost {
         let finalize_paths = bound_paths.clone();
         guard.disarm();
         let mut finalize_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        let mut finalize_err: Option<Error> = None;
         for path in &finalize_paths {
             if let Some(consumer) = self.consumers.get_mut(path) {
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1708,12 +1749,39 @@ impl RegistrySyncHost for ContentTransactionHost {
                 }
             }
         }
+        if finalize_panic.is_none() {
+            for path in &finalize_paths {
+                if let Some(consumer) = self.consumers.get(path) {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        consumer.verify_finalized(batch_epoch)
+                    })) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            finalize_err = Some(err);
+                            break;
+                        }
+                        Err(payload) => {
+                            finalize_panic = Some(payload);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(payload) = finalize_panic {
             self.active_snapshot = None;
             let _ = self.revoke_consumers_for_paths(batch_epoch, &finalize_paths);
             self.revoked_epochs.insert(batch_epoch);
             self.state = ContentTransactionState::Poisoned;
             std::panic::resume_unwind(payload);
+        }
+        if let Some(err) = finalize_err {
+            self.active_snapshot = None;
+            let _ = self.revoke_consumers_for_paths(batch_epoch, &finalize_paths);
+            self.revoked_epochs.insert(batch_epoch);
+            self.state = ContentTransactionState::Poisoned;
+            self.failure.get_or_insert(err.clone());
+            return Err(err);
         }
         // Only expose the committed tables to concurrent readers once every
         // consumer has completed `finalize_commit` without unwinding.
