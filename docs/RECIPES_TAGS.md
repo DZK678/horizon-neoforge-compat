@@ -94,6 +94,7 @@ tags, menus, and remaining content-bearing play packets on top of
 
 ## Scope and limits
 
+- Exact target baseline: Minecraft 1.21.1 / protocol 767 / NeoForge 21.1.248 only.
 - Core recipes/tags/menus/audit module (`src/recipes_tags.rs`), crate-internal
   wire helper visibility bridge in `src/items.rs`, `pub mod recipes_tags;` in
   `src/lib.rs`, integration tests (`tests/recipes_tags.rs`), and this document
