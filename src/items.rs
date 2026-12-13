@@ -442,12 +442,26 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
         guard.verify_clean_state()
     }
 
+    fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        guard.verify_activated(epoch, publication_id)
+    }
+
     fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
         guard.verify_finalized(epoch, publication_id)
+    }
+
+    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.release_finalized_backup(epoch, publication_id);
+        }
     }
 }
 
@@ -1975,6 +1989,11 @@ impl<'a> ItemSemanticTranslator<'a> {
             return Err(Error::Invalid("item translator epoch must be non-zero"));
         }
         limits.validate()?;
+        if snapshot.is_revoked() {
+            return Err(Error::State(
+                "item translator snapshot publication has been revoked",
+            ));
+        }
         if snapshot.epoch() != epoch || snapshot.lifetime() != &lifetime {
             return Err(Error::State(
                 "item translator snapshot epoch/lifetime mismatch",
@@ -2043,6 +2062,11 @@ impl<'a> ItemSemanticTranslator<'a> {
     pub(crate) fn live_publication_id(&self) -> Result<u64> {
         match &self.backing {
             TranslationBacking::Snapshot(snapshot) => {
+                if snapshot.is_revoked() {
+                    return Err(Error::State(
+                        "item translator snapshot publication has been revoked",
+                    ));
+                }
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State(
                         "item translator snapshot epoch/lifetime mismatch",
@@ -4311,6 +4335,9 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
                 Ok(LocalRegistryRef::from_entry(&entry))
             }
             TranslationBacking::Snapshot(snapshot) => {
+                if snapshot.is_revoked() {
+                    return Err(Error::State("snapshot publication has been revoked"));
+                }
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State("snapshot epoch or lifetime mismatch"));
                 }
@@ -4348,6 +4375,9 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
                 }
             }
             TranslationBacking::Snapshot(snapshot) => {
+                if snapshot.is_revoked() {
+                    return Err(Error::State("snapshot publication has been revoked"));
+                }
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State("snapshot epoch or lifetime mismatch"));
                 }

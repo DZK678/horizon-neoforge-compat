@@ -3201,6 +3201,7 @@ pub struct BlockPathConsumer {
     active: Option<BlockStateTable>,
     staged: Option<BlockStateTable>,
     rollback_backup: Option<(u64, u64, Option<BlockStateTable>)>,
+    finalized_rollback_backup: Option<(u64, u64, Option<BlockStateTable>)>,
 }
 
 impl BlockPathConsumer {
@@ -3223,6 +3224,7 @@ impl BlockPathConsumer {
             active: None,
             staged: None,
             rollback_backup: None,
+            finalized_rollback_backup: None,
         })
     }
 
@@ -3464,6 +3466,7 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
             return Err(Error::State("block packet path already has staged table"));
         }
         let compiled = BlockStateTable::from_published(table, &self.catalog, &self.server_layout)?;
+        self.finalized_rollback_backup = None;
         self.staged = Some(compiled);
         Ok(())
     }
@@ -3493,10 +3496,20 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.take() {
             if backup_epoch == epoch {
                 self.active = previous;
-            } else {
-                self.rollback_backup = Some((backup_epoch, backup_pub, previous));
+                return;
             }
-        } else if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+            self.rollback_backup = Some((backup_epoch, backup_pub, previous));
+        }
+        if let Some((backup_epoch, backup_pub, previous)) = self.finalized_rollback_backup.take() {
+            if backup_epoch == epoch {
+                if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                    self.active = previous;
+                }
+                return;
+            }
+            self.finalized_rollback_backup = Some((backup_epoch, backup_pub, previous));
+        }
+        if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
         }
     }
@@ -3512,10 +3525,24 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         if let Some((backup_epoch, backup_pub, previous)) = self.rollback_backup.take() {
             if backup_epoch == epoch && backup_pub == publication_id {
                 self.active = previous;
-            } else {
-                self.rollback_backup = Some((backup_epoch, backup_pub, previous));
+                return;
             }
-        } else if self
+            self.rollback_backup = Some((backup_epoch, backup_pub, previous));
+        }
+        if let Some((backup_epoch, backup_pub, previous)) = self.finalized_rollback_backup.take() {
+            if backup_epoch == epoch && backup_pub == publication_id {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+                {
+                    self.active = previous;
+                }
+                return;
+            }
+            self.finalized_rollback_backup = Some((backup_epoch, backup_pub, previous));
+        }
+        if self
             .active
             .as_ref()
             .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
@@ -3530,7 +3557,17 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
             .as_ref()
             .is_some_and(|(e, _, _)| *e == epoch)
         {
-            self.rollback_backup = None;
+            self.finalized_rollback_backup = self.rollback_backup.take();
+        }
+    }
+
+    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
+        if self
+            .finalized_rollback_backup
+            .as_ref()
+            .is_some_and(|(e, p, _)| *e == epoch && *p == publication_id)
+        {
+            self.finalized_rollback_backup = None;
         }
     }
 
@@ -3541,6 +3578,13 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         if let Some((backup_epoch, _, previous)) = self.rollback_backup.as_mut() {
             if *backup_epoch == epoch {
                 self.rollback_backup = None;
+            } else if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                *previous = None;
+            }
+        }
+        if let Some((backup_epoch, _, previous)) = self.finalized_rollback_backup.as_mut() {
+            if *backup_epoch == epoch {
+                self.finalized_rollback_backup = None;
             } else if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
                 *previous = None;
             }
@@ -3568,6 +3612,17 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
                 *previous = None;
             }
         }
+        if let Some((backup_epoch, backup_pub, previous)) = self.finalized_rollback_backup.as_mut()
+        {
+            if *backup_epoch == epoch && *backup_pub == publication_id {
+                self.finalized_rollback_backup = None;
+            } else if previous
+                .as_ref()
+                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+            {
+                *previous = None;
+            }
+        }
         if self
             .active
             .as_ref()
@@ -3585,7 +3640,7 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         self.staged.is_some()
     }
 
-    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+    fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
         let active_matches = self
             .active
             .as_ref()
@@ -3595,6 +3650,17 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
             .as_ref()
             .is_some_and(|(e, p, _)| *e != epoch || *p != publication_id);
         if !active_matches || self.has_staged() || foreign_backup {
+            return Err(Error::State("block path consumer did not activate cleanly"));
+        }
+        Ok(())
+    }
+
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        let active_matches = self
+            .active
+            .as_ref()
+            .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id);
+        if !active_matches || self.has_staged() || self.rollback_backup.is_some() {
             return Err(Error::State(
                 "block path consumer did not complete finalize_commit cleanly",
             ));
@@ -3703,11 +3769,25 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
         guard.verify_clean_state()
     }
 
+    fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("shared block consumer lock poisoned"))?;
+        guard.verify_activated(epoch, publication_id)
+    }
+
     fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("shared block consumer lock poisoned"))?;
         guard.verify_finalized(epoch, publication_id)
+    }
+
+    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.release_finalized_backup(epoch, publication_id);
+        }
     }
 }

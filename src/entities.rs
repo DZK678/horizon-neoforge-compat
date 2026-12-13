@@ -1110,8 +1110,17 @@ impl CachedEndpoint {
         self.endpoint.verify_clean_state()
     }
 
+    fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        self.endpoint.verify_activated(epoch, publication_id)
+    }
+
     fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
         self.endpoint.verify_finalized(epoch, publication_id)
+    }
+
+    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
+        self.endpoint
+            .release_finalized_backup(epoch, publication_id);
     }
 
     fn require_table_rc(
@@ -1333,6 +1342,15 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
         state.endpoint(self.slot).verify_clean_state()
     }
 
+    fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        let state = self.shared.try_borrow().map_err(|_| {
+            Error::State("entity runtime borrow conflict during activate verification")
+        })?;
+        state
+            .endpoint(self.slot)
+            .verify_activated(epoch, publication_id)
+    }
+
     fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
         let state = self.shared.try_borrow().map_err(|_| {
             Error::State("entity runtime borrow conflict during finalize verification")
@@ -1340,6 +1358,14 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
         state
             .endpoint(self.slot)
             .verify_finalized(epoch, publication_id)
+    }
+
+    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
+            state
+                .endpoint_mut(self.slot)
+                .release_finalized_backup(epoch, publication_id);
+        }
     }
 }
 

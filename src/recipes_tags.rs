@@ -1421,12 +1421,26 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
         guard.verify_clean_state()
     }
 
+    fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
+        guard.verify_activated(epoch, publication_id)
+    }
+
     fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
         guard.verify_finalized(epoch, publication_id)
+    }
+
+    fn release_finalized_backup(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.release_finalized_backup(epoch, publication_id);
+        }
     }
 }
 
@@ -2449,6 +2463,7 @@ enum LatestRecipeUpdate {
 #[derive(Debug, Default)]
 struct RecipeIndexState {
     active_generation: Option<u64>,
+    active_membership: Option<(u64, BTreeMap<Id, LocalRegistryRef>)>,
     latest_update: Option<LatestRecipeUpdate>,
 }
 
@@ -2576,6 +2591,11 @@ impl<'a> RecipesTagsTranslator<'a> {
             ));
         }
         limits.validate()?;
+        if snapshot.is_revoked() {
+            return Err(Error::State(
+                "recipes/tags snapshot publication has been revoked",
+            ));
+        }
         if snapshot.epoch() != epoch || snapshot.lifetime() != &lifetime {
             return Err(Error::State(
                 "recipes/tags snapshot epoch/lifetime mismatch",
@@ -2784,6 +2804,11 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
             }
             TranslatorBacking::Snapshot(snapshot) => {
+                if snapshot.is_revoked() {
+                    return Err(Error::State(
+                        "recipes/tags snapshot publication has been revoked",
+                    ));
+                }
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State(
                         "recipes/tags snapshot epoch/lifetime mismatch",
@@ -2977,6 +3002,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
         state.active_generation = Some(generation);
+        state.active_membership = Some((publication_id, recipes.clone()));
         Ok(RecipeIndex {
             translator_id: self.translator_id,
             publication_id,
@@ -3040,6 +3066,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
         state.active_generation = Some(generation);
+        state.active_membership = Some((publication_id, recipes.clone()));
         Ok(RecipeIndex {
             translator_id: self.translator_id,
             publication_id,
@@ -3054,6 +3081,10 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// outbound wire bytes and activate its [`RecipeIndex`] under the same
     /// active publication.
     ///
+    /// Explicitly records and indexes the authored update as an outbound
+    /// publication even if its recipe IDs and serializers match a prior inbound
+    /// update.
+    ///
     /// Note on delivery ordering: local recipe-set tracking advances once wire
     /// encoding succeeds, prior to network transmission. If outbound delivery
     /// fails or is interrupted, the caller must halt dependent recipe traffic
@@ -3067,9 +3098,29 @@ impl<'a> RecipesTagsTranslator<'a> {
                 "decoded UpdateRecipesPacket must be indexed via build_recipe_index on its originating publication",
             ));
         }
-        let wire = self.encode_outbound_update_recipes(pkt)?;
-        let index = self.build_local_recipe_index(pkt)?;
-        Ok((wire, index))
+        let (pub_id, wire, outbound_membership) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let mut state = self
+            .recipe_index_state
+            .lock()
+            .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+        let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
+        state.active_generation = Some(generation);
+        state.active_membership = Some((pub_id, outbound_membership.clone()));
+        state.latest_update = Some(LatestRecipeUpdate::Outbound {
+            publication_id: pub_id,
+            membership: outbound_membership.clone(),
+        });
+        Ok((
+            wire,
+            RecipeIndex {
+                translator_id: self.translator_id,
+                publication_id: pub_id,
+                epoch: self.epoch,
+                lifetime: self.lifetime.clone(),
+                generation,
+                recipes: outbound_membership,
+            },
+        ))
     }
 
     fn verify_recipe_index(&self, index: &RecipeIndex) -> Result<()> {
@@ -3591,23 +3642,23 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
 
             r.finish()?;
-            if self.verify_active_publication()? != pub_id {
-                return Err(Error::State(
-                    "recipes/tags publication changed during UpdateRecipes decode",
-                ));
-            }
-            // Decoding a new inbound recipe set invalidates any previously issued RecipeIndex
-            // and records a monotonic update sequence bound to this translator & publication.
             let decoded_membership: BTreeMap<Id, LocalRegistryRef> = recipes
                 .iter()
                 .map(|h| (h.id.clone(), h.serializer.clone()))
                 .collect();
-            let update_seq = NEXT_RECIPE_UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
+            Ok((pub_id, recipes, decoded_membership))
+        })
+        .and_then(|(pub_id, recipes, decoded_membership)| {
+            // Apply state only after `with_packet_publication` has passed its
+            // final active-publication verification; no fallible checks follow
+            // the state write.
             let mut state = self
                 .recipe_index_state
                 .lock()
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+            let update_seq = NEXT_RECIPE_UPDATE_SEQ.fetch_add(1, Ordering::Relaxed);
             state.active_generation = None;
+            state.active_membership = None;
             state.latest_update = Some(LatestRecipeUpdate::Inbound {
                 seq: update_seq,
                 publication_id: pub_id,
@@ -3632,6 +3683,44 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// fails or is interrupted, the caller must halt dependent recipe traffic
     /// and re-establish a known common recipe set (or restart the session).
     pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
+        let (pub_id, wire, outbound_membership) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let mut state = self
+            .recipe_index_state
+            .lock()
+            .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+        let matches_active_index =
+            state
+                .active_membership
+                .as_ref()
+                .is_some_and(|(active_pub, membership)| {
+                    *active_pub == pub_id && membership == &outbound_membership
+                });
+        if !matches_active_index {
+            state.active_generation = None;
+            state.active_membership = None;
+        }
+        let preserves_inbound = pkt.decoded_origin.is_some()
+            && matches!(
+                &state.latest_update,
+                Some(LatestRecipeUpdate::Inbound {
+                    publication_id,
+                    membership,
+                    ..
+                }) if *publication_id == pub_id && membership == &outbound_membership
+            );
+        if !preserves_inbound {
+            state.latest_update = Some(LatestRecipeUpdate::Outbound {
+                publication_id: pub_id,
+                membership: outbound_membership,
+            });
+        }
+        Ok(wire)
+    }
+
+    fn encode_outbound_update_recipes_inner(
+        &self,
+        pkt: &UpdateRecipesPacket,
+    ) -> Result<(u64, Vec<u8>, BTreeMap<Id, LocalRegistryRef>)> {
         self.with_packet_publication(|pub_id, item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             let mut stack_budget = StackBudget::with_max_stacks(
@@ -3919,35 +4008,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
             }
             let wire = w.finish();
-            if self.verify_active_publication()? != pub_id {
-                return Err(Error::State(
-                    "recipes/tags publication changed during UpdateRecipes encode",
-                ));
-            }
-            let mut state = self
-                .recipe_index_state
-                .lock()
-                .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-            let matches_current = match &state.latest_update {
-                Some(LatestRecipeUpdate::Inbound {
-                    publication_id,
-                    membership,
-                    ..
-                })
-                | Some(LatestRecipeUpdate::Outbound {
-                    publication_id,
-                    membership,
-                }) => *publication_id == pub_id && membership == &outbound_membership,
-                None => false,
-            };
-            if !matches_current {
-                state.active_generation = None;
-                state.latest_update = Some(LatestRecipeUpdate::Outbound {
-                    publication_id: pub_id,
-                    membership: outbound_membership,
-                });
-            }
-            Ok(wire)
+            Ok((pub_id, wire, outbound_membership))
         })
     }
 
