@@ -1,6 +1,7 @@
 //! Bounded loader negotiation infrastructure, NOT a joining client or loadable mod.
 //! All byte slices are payload bodies (no channel, packet ID, compression or framing).
 #![forbid(unsafe_code)]
+pub mod blocks;
 pub mod codec;
 pub mod component;
 pub mod config_files;
