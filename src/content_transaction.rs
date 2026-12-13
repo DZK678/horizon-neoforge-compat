@@ -1645,6 +1645,12 @@ impl ContentTransactionHost {
     ///
     /// Fails closed if any consumer panicked during revocation or retains
     /// active/staged state after teardown.
+    ///
+    /// Callers transferring shared endpoint handles (such as direct
+    /// [`crate::items::ItemEndpointHandle`] readers) to a replacement host must
+    /// either advance `(epoch, lifetime)`, use publication-pinned translators or
+    /// `*_for_publication` lookups, or retire prior direct readers and queued
+    /// work before committing the successor host.
     pub fn into_consumers(mut self) -> Result<Vec<Box<dyn ContentPacketPathConsumer>>> {
         let revoked_cleanly = self.close_checked();
         let consumers: Vec<Box<dyn ContentPacketPathConsumer>> =
@@ -2076,6 +2082,23 @@ impl RegistrySyncHost for ContentTransactionHost {
             }
         }
 
+        // Classify each bound consumer ONCE while `guard` is still armed so:
+        // (1) any panic in a custom `is_builtin_endpoint()` override triggers
+        //     full rollback, revocation, and poisoning via `guard`'s Drop;
+        // (2) every consumer is dispatched to `verify_finalized` exactly once
+        //     (custom consumers first, built-in host endpoints last) even if a
+        //     custom override would otherwise be non-deterministic.
+        let mut custom_verify_paths = Vec::new();
+        let mut builtin_verify_paths = Vec::new();
+        for (path, _) in &bindings {
+            if let Some(consumer) = guard.host.consumers.get(path) {
+                if consumer.is_builtin_endpoint() {
+                    builtin_verify_paths.push(path.clone());
+                } else {
+                    custom_verify_paths.push(path.clone());
+                }
+            }
+        }
         let bound_paths: BTreeSet<PacketPath> =
             bindings.into_iter().map(|(path, _)| path).collect();
         let finalize_paths = bound_paths.clone();
@@ -2093,31 +2116,22 @@ impl RegistrySyncHost for ContentTransactionHost {
             }
         }
         if finalize_panic.is_none() {
-            // Run custom consumer `verify_finalized` callbacks first, then
-            // verify all built-in host endpoints last so a custom callback
-            // cannot poison or invalidate a shared built-in endpoint after it
-            // has already been verified.
-            for builtin_pass in [false, true] {
-                if finalize_panic.is_some() || finalize_err.is_some() {
-                    break;
-                }
-                for path in &finalize_paths {
-                    if let Some(consumer) = self.consumers.get(path) {
-                        if consumer.is_builtin_endpoint() != builtin_pass {
-                            continue;
+            for path in custom_verify_paths
+                .iter()
+                .chain(builtin_verify_paths.iter())
+            {
+                if let Some(consumer) = self.consumers.get(path) {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        consumer.verify_finalized(batch_epoch, publication_id)
+                    })) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            finalize_err = Some(err);
+                            break;
                         }
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            consumer.verify_finalized(batch_epoch, publication_id)
-                        })) {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                finalize_err = Some(err);
-                                break;
-                            }
-                            Err(payload) => {
-                                finalize_panic = Some(payload);
-                                break;
-                            }
+                        Err(payload) => {
+                            finalize_panic = Some(payload);
+                            break;
                         }
                     }
                 }

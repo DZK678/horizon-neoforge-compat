@@ -1780,7 +1780,7 @@ struct DecodedRecipeOrigin {
     translator_id: u64,
     publication_id: u64,
     update_seq: u64,
-    decoded_membership: BTreeMap<Id, LocalRegistryRef>,
+    decoded_recipes: Vec<RecipeHolder>,
 }
 
 /// MC 1.21.1 `ClientboundUpdateRecipesPacket` (`minecraft:update_recipes`).
@@ -2976,7 +2976,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 return Err(Error::Duplicate(format!("recipe {}", holder.id)));
             }
         }
-        if recipes != origin.decoded_membership {
+        if pkt.recipes != origin.decoded_recipes {
             return Err(Error::State(
                 "decoded UpdateRecipesPacket was modified after decode; use build_local_recipe_index for locally edited recipe sets",
             ));
@@ -3662,13 +3662,14 @@ impl<'a> RecipesTagsTranslator<'a> {
                 publication_id: pub_id,
                 membership: decoded_membership.clone(),
             });
+            let decoded_recipes = recipes.clone();
             Ok(UpdateRecipesPacket {
                 recipes,
                 decoded_origin: Some(DecodedRecipeOrigin {
                     translator_id: self.translator_id,
                     publication_id: pub_id,
                     update_seq,
-                    decoded_membership,
+                    decoded_recipes,
                 }),
             })
         })
@@ -3692,7 +3693,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     "decoded UpdateRecipesPacket does not belong to this active translator publication",
                 ));
             }
-            if outbound_membership != origin.decoded_membership {
+            if pkt.recipes != origin.decoded_recipes {
                 return Err(Error::State(
                     "decoded UpdateRecipesPacket was modified after decode; construct a new UpdateRecipesPacket to author an outbound recipe set",
                 ));

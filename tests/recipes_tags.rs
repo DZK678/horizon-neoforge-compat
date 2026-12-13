@@ -7677,3 +7677,284 @@ fn standalone_item_translator_pins_publication_across_same_epoch_handoff() {
         id("minecraft:dirt")
     );
 }
+
+#[test]
+fn decoded_recipe_body_mutation_rejected_by_relay_and_index() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:armor_dye"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let wire = rt_tx.encode_outbound_update_recipes(&pkt).unwrap();
+    let mut decoded = rt_tx.decode_inbound_update_recipes(&wire).unwrap();
+
+    // Mutate only the recipe body while keeping id and serializer unchanged.
+    decoded.recipes[0].body = RecipeBody::SpecialCrafting {
+        category: CraftingBookCategory::Building,
+    };
+
+    assert!(matches!(
+        rt_tx.encode_outbound_update_recipes(&decoded),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rt_tx.build_recipe_index(&decoded),
+        Err(Error::State(_))
+    ));
+}
+
+#[test]
+fn panicking_or_flipping_is_builtin_endpoint_preserves_rollback_and_verify_once() {
+    use horizon_neoforge_compat::content_transaction::{
+        AliasPolicy, ContentEntrySpec, ContentLifetime, ContentPacketPathConsumer,
+        ContentTransactionHost, ContentTransactionLimits, ContentTransactionState, PacketDirection,
+        PacketPath, PacketPathEndpoint, PublishedRegistryTable, SupportedContentInventory,
+        SupportedRegistrySpec,
+    };
+    use horizon_neoforge_compat::items::ItemEndpointHandle;
+    use horizon_neoforge_compat::registry::Snapshot;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let lifetime = ContentLifetime::baseline(1, "classifier-panic-and-flip").unwrap();
+    let item_in =
+        PacketPath::new(ContentDomain::Item, PacketDirection::Inbound, "cls:item_in").unwrap();
+    let item_out = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Outbound,
+        "cls:item_out",
+    )
+    .unwrap();
+    let gate_in = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Inbound,
+        "cls:gate_in",
+    )
+    .unwrap();
+    let gate_out = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Outbound,
+        "cls:gate_out",
+    )
+    .unwrap();
+
+    let shared_item_in = ItemEndpointHandle::new(item_in.clone());
+    let shared_item_out = ItemEndpointHandle::new(item_out.clone());
+
+    let make_inv = |with_gate: bool| {
+        let mut specs = vec![SupportedRegistrySpec::new(
+            ContentDomain::Item,
+            true,
+            vec![item_in.clone(), item_out.clone()],
+            vec![ContentEntrySpec::both_ways("minecraft:stone", 1, 101, "item").unwrap()],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap()];
+        if with_gate {
+            specs.push(
+                SupportedRegistrySpec::new(
+                    ContentDomain::RecipeType,
+                    true,
+                    vec![gate_in.clone(), gate_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:crafting", 1, 202, "rt").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            );
+        }
+        SupportedContentInventory::new(lifetime.clone(), ContentTransactionLimits::default(), specs)
+            .unwrap()
+    };
+
+    let make_snaps = |item_wire: i32, with_gate: bool| {
+        let mut m = BTreeMap::from([(
+            id("minecraft:item"),
+            Snapshot {
+                registry: id("minecraft:item"),
+                ids: BTreeMap::from([(item_wire, id("minecraft:stone"))]),
+                aliases: BTreeMap::new(),
+            },
+        )]);
+        if with_gate {
+            m.insert(
+                id("minecraft:recipe_type"),
+                Snapshot {
+                    registry: id("minecraft:recipe_type"),
+                    ids: BTreeMap::from([(0, id("minecraft:crafting"))]),
+                    aliases: BTreeMap::new(),
+                },
+            );
+        }
+        m
+    };
+
+    // Host A establishes incumbent epoch 1.
+    let mut host_a = ContentTransactionHost::new(
+        make_inv(false),
+        vec![
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+        ],
+    )
+    .unwrap();
+    let batch_a = host_a.validate_content(1, &make_snaps(10, false)).unwrap();
+
+    // Part 1: A custom consumer whose `is_builtin_endpoint()` panics MUST roll
+    // back Host B, restore Host A's incumbent epoch 1, and poison Host B.
+    struct PanicClassifier {
+        inner: PacketPathEndpoint,
+    }
+    impl ContentPacketPathConsumer for PanicClassifier {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_finalized(epoch, publication_id)
+        }
+        fn is_builtin_endpoint(&self) -> bool {
+            panic!("simulated classifier panic");
+        }
+    }
+
+    let mut host_b = ContentTransactionHost::new(
+        make_inv(true),
+        vec![
+            Box::new(shared_item_in.clone()),
+            Box::new(shared_item_out.clone()),
+            Box::new(PanicClassifier {
+                inner: PacketPathEndpoint::new(gate_in.clone()),
+            }),
+            Box::new(PacketPathEndpoint::new(gate_out.clone())),
+        ],
+    )
+    .unwrap();
+    let batch_b = host_b.validate_content(2, &make_snaps(20, true)).unwrap();
+    host_a.commit_atomically(1, batch_a).unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = host_b.commit_atomically(2, batch_b);
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(host_b.state(), ContentTransactionState::Poisoned);
+    assert_eq!(
+        shared_item_in
+            .translate_inbound(1, &lifetime, 10)
+            .expect("incumbent Host A must be restored after classifier panic")
+            .id,
+        id("minecraft:stone")
+    );
+
+    // Part 2: A non-deterministic `is_builtin_endpoint()` that flips every call
+    // MUST still have `verify_finalized` invoked exactly once.
+    let verify_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    struct FlippingClassifier {
+        inner: PacketPathEndpoint,
+        flip: AtomicBool,
+        verify_calls: std::sync::Arc<AtomicUsize>,
+    }
+    impl ContentPacketPathConsumer for FlippingClassifier {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.verify_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.verify_finalized(epoch, publication_id)
+        }
+        fn is_builtin_endpoint(&self) -> bool {
+            !self.flip.fetch_xor(true, Ordering::SeqCst)
+        }
+    }
+
+    let mut host_c = ContentTransactionHost::new(
+        make_inv(true),
+        vec![
+            Box::new(PacketPathEndpoint::new(item_in)),
+            Box::new(PacketPathEndpoint::new(item_out)),
+            Box::new(FlippingClassifier {
+                inner: PacketPathEndpoint::new(gate_in),
+                flip: AtomicBool::new(false),
+                verify_calls: std::sync::Arc::clone(&verify_calls),
+            }),
+            Box::new(PacketPathEndpoint::new(gate_out)),
+        ],
+    )
+    .unwrap();
+    let batch_c = host_c.validate_content(3, &make_snaps(30, true)).unwrap();
+    host_c.commit_atomically(3, batch_c).unwrap();
+    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+}
