@@ -55,6 +55,20 @@ pub const REGISTRY_POTION: &str = "minecraft:potion";
 pub const REGISTRY_MOB_EFFECT: &str = "minecraft:mob_effect";
 /// Canonical registry ID for attributes (`BuiltInRegistries.ATTRIBUTE`).
 pub const REGISTRY_ATTRIBUTE: &str = "minecraft:attribute";
+/// Canonical registry ID for armor trim materials (`Registries.TRIM_MATERIAL`).
+pub const REGISTRY_TRIM_MATERIAL: &str = "minecraft:trim_material";
+/// Canonical registry ID for armor trim patterns (`Registries.TRIM_PATTERN`).
+pub const REGISTRY_TRIM_PATTERN: &str = "minecraft:trim_pattern";
+/// Canonical registry ID for armor materials (`BuiltInRegistries.ARMOR_MATERIAL`).
+pub const REGISTRY_ARMOR_MATERIAL: &str = "minecraft:armor_material";
+/// Canonical registry ID for goat horn instruments (`BuiltInRegistries.INSTRUMENT`).
+pub const REGISTRY_INSTRUMENT: &str = "minecraft:instrument";
+/// Canonical registry ID for sound events (`BuiltInRegistries.SOUND_EVENT`).
+pub const REGISTRY_SOUND_EVENT: &str = "minecraft:sound_event";
+/// Canonical registry ID for jukebox songs (`Registries.JUKEBOX_SONG`).
+pub const REGISTRY_JUKEBOX_SONG: &str = "minecraft:jukebox_song";
+/// Canonical registry ID for banner patterns (`Registries.BANNER_PATTERN`).
+pub const REGISTRY_BANNER_PATTERN: &str = "minecraft:banner_pattern";
 
 /// Hard ceiling on a single item or item-bearing packet wire buffer.
 pub const MAX_ITEM_PACKET_BYTES: usize = 65_536;
@@ -72,6 +86,16 @@ pub const MAX_CONTAINER_SLOTS: usize = 256;
 pub const MAX_CLICK_CHANGED_SLOTS: usize = 128;
 /// Hard ceiling on lines in `minecraft:lore`.
 pub const MAX_LORE_LINES: usize = 256;
+/// Hard ceiling on pages in `minecraft:writable_book_content`.
+pub const MAX_WRITABLE_BOOK_PAGES: usize = 100;
+/// Hard ceiling on characters/bytes in a writable book page.
+pub const MAX_WRITABLE_BOOK_PAGE_BYTES: usize = 1_024;
+/// Hard ceiling on bytes in a written book title.
+pub const MAX_WRITTEN_BOOK_TITLE_BYTES: usize = 32;
+/// Hard ceiling on bytes in a profile username.
+pub const MAX_PROFILE_NAME_BYTES: usize = 16;
+/// Hard ceiling on firework explosions in `minecraft:fireworks`.
+pub const MAX_FIREWORK_EXPLOSIONS: usize = 256;
 /// Hard ceiling on elements in component lists (enchantments, effects, rules, etc.).
 pub const MAX_LIST_ELEMENTS: usize = 256;
 /// Hard ceiling on `MobEffectInstance` hidden-effect recursion depth.
@@ -643,6 +667,274 @@ pub struct ToolProperties {
     pub damage_per_block: i32,
 }
 
+/// Map post-processing stage (`minecraft:map_post_processing`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(i32)]
+pub enum MapPostProcessing {
+    Lock = 0,
+    Scale = 1,
+}
+
+impl MapPostProcessing {
+    fn from_ordinal(v: i32) -> Result<Self> {
+        match v {
+            0 => Ok(Self::Lock),
+            1 => Ok(Self::Scale),
+            _ => Err(Error::Invalid("map_post_processing ordinal")),
+        }
+    }
+}
+
+/// Dye color (`net.minecraft.world.item.DyeColor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(i32)]
+pub enum DyeColor {
+    White = 0,
+    Orange = 1,
+    Magenta = 2,
+    LightBlue = 3,
+    Yellow = 4,
+    Lime = 5,
+    Pink = 6,
+    Gray = 7,
+    LightGray = 8,
+    Cyan = 9,
+    Purple = 10,
+    Blue = 11,
+    Brown = 12,
+    Green = 13,
+    Red = 14,
+    Black = 15,
+}
+
+impl DyeColor {
+    fn from_ordinal(v: i32) -> Result<Self> {
+        match v {
+            0 => Ok(Self::White),
+            1 => Ok(Self::Orange),
+            2 => Ok(Self::Magenta),
+            3 => Ok(Self::LightBlue),
+            4 => Ok(Self::Yellow),
+            5 => Ok(Self::Lime),
+            6 => Ok(Self::Pink),
+            7 => Ok(Self::Gray),
+            8 => Ok(Self::LightGray),
+            9 => Ok(Self::Cyan),
+            10 => Ok(Self::Purple),
+            11 => Ok(Self::Blue),
+            12 => Ok(Self::Brown),
+            13 => Ok(Self::Green),
+            14 => Ok(Self::Red),
+            15 => Ok(Self::Black),
+            _ => Err(Error::Invalid("dye color ordinal")),
+        }
+    }
+}
+
+/// Firework explosion shape (`FireworkExplosion.Shape`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(i32)]
+pub enum FireworkShape {
+    SmallBall = 0,
+    LargeBall = 1,
+    Star = 2,
+    Creeper = 3,
+    Burst = 4,
+}
+
+impl FireworkShape {
+    fn from_ordinal(v: i32) -> Result<Self> {
+        match v {
+            0 => Ok(Self::SmallBall),
+            1 => Ok(Self::LargeBall),
+            2 => Ok(Self::Star),
+            3 => Ok(Self::Creeper),
+            4 => Ok(Self::Burst),
+            _ => Err(Error::Invalid("firework shape ordinal")),
+        }
+    }
+}
+
+/// Registry-backed holder (`ByteBufCodecs.holder`) carrying either an inline
+/// definition (wire `0`) or a registry reference (wire `id + 1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HolderOrInline<T> {
+    Reference(LocalRegistryRef),
+    Inline(T),
+}
+
+/// MC 1.21.1 `EitherHolder<T>` (`bool` `true` -> direct holder, `false` -> key `Id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EitherHolder<T> {
+    Direct(HolderOrInline<T>),
+    Key(Id),
+}
+
+/// Inline sound event (`SoundEvent.DIRECT_STREAM_CODEC`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineSoundEvent {
+    pub location: Id,
+    /// Optional fixed attenuation range (`f32` IEEE-754 bits).
+    pub fixed_range_bits: Option<u32>,
+}
+
+/// Suspicious stew effect entry (`SuspiciousStewEffects.Entry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuspiciousStewEffect {
+    pub effect: LocalRegistryRef,
+    pub duration: i32,
+}
+
+/// Filterable plain text (`Filterable<String>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterableText {
+    pub raw: String,
+    pub filtered: Option<String>,
+}
+
+/// Filterable text component (`Filterable<Component>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterableComponent {
+    pub raw: ItemNbt,
+    pub filtered: Option<ItemNbt>,
+}
+
+/// Writable book content (`minecraft:writable_book_content`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritableBookContent {
+    pub pages: Vec<FilterableText>,
+}
+
+/// Written book content (`minecraft:written_book_content`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenBookContent {
+    pub title: FilterableText,
+    pub author: String,
+    pub generation: i32,
+    pub pages: Vec<FilterableComponent>,
+    pub resolved: bool,
+}
+
+/// Inline armor trim material (`TrimMaterial.DIRECT_STREAM_CODEC`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineTrimMaterial {
+    pub asset_name: String,
+    pub ingredient: LocalRegistryRef,
+    pub item_model_index_bits: u32,
+    pub override_armor_materials: Vec<(LocalRegistryRef, String)>,
+    pub description: ItemNbt,
+}
+
+/// Inline armor trim pattern (`TrimPattern.DIRECT_STREAM_CODEC`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineTrimPattern {
+    pub asset_id: Id,
+    pub template_item: LocalRegistryRef,
+    pub description: ItemNbt,
+    pub decal: bool,
+}
+
+/// Armor trim component (`minecraft:trim`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmorTrim {
+    pub material: HolderOrInline<InlineTrimMaterial>,
+    pub pattern: HolderOrInline<InlineTrimPattern>,
+    pub show_in_tooltip: bool,
+}
+
+/// Inline goat horn instrument (`Instrument.DIRECT_STREAM_CODEC`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineInstrument {
+    pub sound_event: HolderOrInline<InlineSoundEvent>,
+    pub use_duration: i32,
+    pub range_bits: u32,
+}
+
+/// Inline jukebox song (`JukeboxSong.DIRECT_STREAM_CODEC`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineJukeboxSong {
+    pub sound_event: HolderOrInline<InlineSoundEvent>,
+    pub description: ItemNbt,
+    pub length_in_seconds_bits: u32,
+    pub comparator_output: i32,
+}
+
+/// Jukebox playable component (`minecraft:jukebox_playable`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JukeboxPlayable {
+    pub song: EitherHolder<InlineJukeboxSong>,
+    pub show_in_tooltip: bool,
+}
+
+/// Global block position (`GlobalPos`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobalPos {
+    pub dimension: Id,
+    pub packed_pos: i64,
+}
+
+/// Lodestone tracker component (`minecraft:lodestone_tracker`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LodestoneTracker {
+    pub target: Option<GlobalPos>,
+    pub tracked: bool,
+}
+
+/// Firework explosion (`minecraft:firework_explosion` / `FireworkExplosion`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FireworkExplosion {
+    pub shape: FireworkShape,
+    pub colors: Vec<i32>,
+    pub fade_colors: Vec<i32>,
+    pub has_trail: bool,
+    pub has_twinkle: bool,
+}
+
+/// Fireworks component (`minecraft:fireworks`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fireworks {
+    pub flight_duration: i32,
+    pub explosions: Vec<FireworkExplosion>,
+}
+
+/// Signed/unsigned profile property in `minecraft:profile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileProperty {
+    pub name: String,
+    pub value: String,
+    pub signature: Option<String>,
+}
+
+/// Resolvable player profile (`minecraft:profile`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvableProfile {
+    pub name: Option<String>,
+    pub id: Option<[u8; 16]>,
+    pub properties: Vec<ProfileProperty>,
+}
+
+/// Inline banner pattern (`BannerPattern.DIRECT_STREAM_CODEC`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineBannerPattern {
+    pub asset_id: Id,
+    pub translation_key: String,
+}
+
+/// Banner pattern layer (`BannerPatternLayers.Layer`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BannerPatternLayer {
+    pub pattern: HolderOrInline<InlineBannerPattern>,
+    pub color: DyeColor,
+}
+
+/// Beehive occupant (`BeehiveBlockEntity.Occupant`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeeOccupant {
+    pub entity_data: Vec<(ItemNbtString, ItemNbt)>,
+    pub ticks_in_hive: i32,
+    pub min_ticks_in_hive: i32,
+}
+
 /// Host-registered custom (modded) data component payload.
 ///
 /// Only constructed when a matching [`CustomComponentCodec`] is explicitly
@@ -653,6 +945,25 @@ pub struct CustomComponentValue {
     pub component_id: Id,
     /// Local translated payload bytes owned by the registered semantic codec.
     pub local_payload: Vec<u8>,
+    /// Nested item stacks translated under the active shared stack/depth budget.
+    pub nested_stacks: Vec<ItemStack>,
+    /// Lossless network NBT values decoded under the active shared NBT budget.
+    pub nbt_payloads: Vec<ItemNbt>,
+    /// Registry holder sets translated through the active epoch/lifetime tables.
+    pub holder_sets: Vec<HolderSet>,
+}
+
+impl CustomComponentValue {
+    /// Construct a custom component value carrying only `local_payload`.
+    pub fn new(component_id: Id, local_payload: Vec<u8>) -> Self {
+        Self {
+            component_id,
+            local_payload,
+            nested_stacks: Vec::new(),
+            nbt_payloads: Vec::new(),
+            holder_sets: Vec::new(),
+        }
+    }
 }
 
 /// Typed semantic value of a MC 1.21.1 / NeoForge 21.1.248 item data component.
@@ -685,16 +996,36 @@ pub enum DataComponentValue {
     DyedColor { rgb: i32, show_in_tooltip: bool },
     MapColor(i32),
     MapId(i32),
+    MapDecorations(Vec<(ItemNbtString, ItemNbt)>),
+    MapPostProcessing(MapPostProcessing),
     ChargedProjectiles(Vec<NonEmptyItemStack>),
     BundleContents(Vec<NonEmptyItemStack>),
     PotionContents(PotionContents),
-    OminousBottleAmplifier(i32),
-    BlockEntityData(Vec<(ItemNbtString, ItemNbt)>),
+    SuspiciousStewEffects(Vec<SuspiciousStewEffect>),
+    WritableBookContent(WritableBookContent),
+    WrittenBookContent(WrittenBookContent),
+    Trim(ArmorTrim),
+    DebugStickState(Vec<(ItemNbtString, ItemNbt)>),
     EntityData(Vec<(ItemNbtString, ItemNbt)>),
     BucketEntityData(Vec<(ItemNbtString, ItemNbt)>),
-    BlockState(Vec<(String, String)>),
-    Container(Vec<ItemStack>),
+    BlockEntityData(Vec<(ItemNbtString, ItemNbt)>),
+    Instrument(HolderOrInline<InlineInstrument>),
+    OminousBottleAmplifier(i32),
+    JukeboxPlayable(JukeboxPlayable),
+    Recipes(Vec<Id>),
+    LodestoneTracker(LodestoneTracker),
+    FireworkExplosion(FireworkExplosion),
+    Fireworks(Fireworks),
+    Profile(ResolvableProfile),
+    NoteBlockSound(Id),
+    BannerPatterns(Vec<BannerPatternLayer>),
+    BaseColor(DyeColor),
     PotDecorations(Vec<LocalRegistryRef>),
+    Container(Vec<ItemStack>),
+    BlockState(Vec<(String, String)>),
+    Bees(Vec<BeeOccupant>),
+    Lock(ItemNbtString),
+    ContainerLoot(Vec<(ItemNbtString, ItemNbt)>),
     Custom(CustomComponentValue),
 }
 
@@ -729,22 +1060,44 @@ impl DataComponentValue {
             Self::DyedColor { .. } => "minecraft:dyed_color",
             Self::MapColor(_) => "minecraft:map_color",
             Self::MapId(_) => "minecraft:map_id",
+            Self::MapDecorations(_) => "minecraft:map_decorations",
+            Self::MapPostProcessing(_) => "minecraft:map_post_processing",
             Self::ChargedProjectiles(_) => "minecraft:charged_projectiles",
             Self::BundleContents(_) => "minecraft:bundle_contents",
             Self::PotionContents(_) => "minecraft:potion_contents",
-            Self::OminousBottleAmplifier(_) => "minecraft:ominous_bottle_amplifier",
-            Self::BlockEntityData(_) => "minecraft:block_entity_data",
+            Self::SuspiciousStewEffects(_) => "minecraft:suspicious_stew_effects",
+            Self::WritableBookContent(_) => "minecraft:writable_book_content",
+            Self::WrittenBookContent(_) => "minecraft:written_book_content",
+            Self::Trim(_) => "minecraft:trim",
+            Self::DebugStickState(_) => "minecraft:debug_stick_state",
             Self::EntityData(_) => "minecraft:entity_data",
             Self::BucketEntityData(_) => "minecraft:bucket_entity_data",
-            Self::BlockState(_) => "minecraft:block_state",
-            Self::Container(_) => "minecraft:container",
+            Self::BlockEntityData(_) => "minecraft:block_entity_data",
+            Self::Instrument(_) => "minecraft:instrument",
+            Self::OminousBottleAmplifier(_) => "minecraft:ominous_bottle_amplifier",
+            Self::JukeboxPlayable(_) => "minecraft:jukebox_playable",
+            Self::Recipes(_) => "minecraft:recipes",
+            Self::LodestoneTracker(_) => "minecraft:lodestone_tracker",
+            Self::FireworkExplosion(_) => "minecraft:firework_explosion",
+            Self::Fireworks(_) => "minecraft:fireworks",
+            Self::Profile(_) => "minecraft:profile",
+            Self::NoteBlockSound(_) => "minecraft:note_block_sound",
+            Self::BannerPatterns(_) => "minecraft:banner_patterns",
+            Self::BaseColor(_) => "minecraft:base_color",
             Self::PotDecorations(_) => "minecraft:pot_decorations",
+            Self::Container(_) => "minecraft:container",
+            Self::BlockState(_) => "minecraft:block_state",
+            Self::Bees(_) => "minecraft:bees",
+            Self::Lock(_) => "minecraft:lock",
+            Self::ContainerLoot(_) => "minecraft:container_loot",
             Self::Custom(c) => c.component_id.as_str(),
         }
     }
 }
 
-/// Built-in MC 1.21.1 data component types with verified bidirectional wire codecs.
+/// All 57 built-in MC 1.21.1 `BuiltInRegistries.DATA_COMPONENT_TYPE` components
+/// with bidirectional wire codecs (51 `networkSynchronized` stream codecs plus
+/// the 6 `persistent`-only NBT-backed codecs via `fromCodecWithRegistries`).
 pub const BUILTIN_DATA_COMPONENTS: &[&str] = &[
     "minecraft:custom_data",
     "minecraft:max_stack_size",
@@ -756,7 +1109,6 @@ pub const BUILTIN_DATA_COMPONENTS: &[&str] = &[
     "minecraft:lore",
     "minecraft:rarity",
     "minecraft:enchantments",
-    "minecraft:stored_enchantments",
     "minecraft:can_place_on",
     "minecraft:can_break",
     "minecraft:attribute_modifiers",
@@ -770,19 +1122,40 @@ pub const BUILTIN_DATA_COMPONENTS: &[&str] = &[
     "minecraft:food",
     "minecraft:fire_resistant",
     "minecraft:tool",
+    "minecraft:stored_enchantments",
     "minecraft:dyed_color",
     "minecraft:map_color",
     "minecraft:map_id",
+    "minecraft:map_decorations",
+    "minecraft:map_post_processing",
     "minecraft:charged_projectiles",
     "minecraft:bundle_contents",
     "minecraft:potion_contents",
-    "minecraft:ominous_bottle_amplifier",
-    "minecraft:block_entity_data",
+    "minecraft:suspicious_stew_effects",
+    "minecraft:writable_book_content",
+    "minecraft:written_book_content",
+    "minecraft:trim",
+    "minecraft:debug_stick_state",
     "minecraft:entity_data",
     "minecraft:bucket_entity_data",
-    "minecraft:block_state",
-    "minecraft:container",
+    "minecraft:block_entity_data",
+    "minecraft:instrument",
+    "minecraft:ominous_bottle_amplifier",
+    "minecraft:jukebox_playable",
+    "minecraft:recipes",
+    "minecraft:lodestone_tracker",
+    "minecraft:firework_explosion",
+    "minecraft:fireworks",
+    "minecraft:profile",
+    "minecraft:note_block_sound",
+    "minecraft:banner_patterns",
+    "minecraft:base_color",
     "minecraft:pot_decorations",
+    "minecraft:container",
+    "minecraft:block_state",
+    "minecraft:bees",
+    "minecraft:lock",
+    "minecraft:container_loot",
 ];
 
 /// One added entry in a [`DataComponentPatch`].
@@ -823,7 +1196,7 @@ impl ItemStack {
 /// Clientbound `minecraft:container_set_slot` packet body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerSetSlot {
-    pub container_id: u8,
+    pub container_id: i8,
     pub state_id: i32,
     pub slot: i16,
     pub item: ItemStack,
@@ -832,7 +1205,7 @@ pub struct ContainerSetSlot {
 /// Clientbound `minecraft:container_set_content` packet body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerSetContent {
-    pub container_id: u8,
+    pub container_id: i8,
     pub state_id: i32,
     pub items: Vec<ItemStack>,
     pub carried_item: ItemStack,
@@ -861,7 +1234,7 @@ pub enum ContainerClickType {
 /// Serverbound `minecraft:container_click` packet body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContainerClick {
-    pub container_id: u8,
+    pub container_id: i8,
     pub state_id: i32,
     pub slot_num: i16,
     pub button_num: i8,
@@ -1108,31 +1481,170 @@ impl ComponentWireWriter {
     }
 }
 
+/// Translation context passed to [`CustomComponentCodec`] implementations.
+///
+/// Exposes registry translation plus nested `ItemStack`, network NBT, and
+/// `HolderSet` helpers that share the active nesting depth, stack budget, and
+/// per-operation NBT budget so modded components cannot bypass safety ceilings.
+pub struct CustomComponentContext<'a, 't> {
+    translator: &'a ItemSemanticTranslator<'t>,
+    depth: usize,
+    stack_budget: &'a mut StackBudget,
+    nbt_budget: &'a mut NbtBudget,
+}
+
+impl<'a, 't> CustomComponentContext<'a, 't> {
+    pub fn limits(&self) -> ItemCodecLimits {
+        self.translator.limits
+    }
+
+    /// Decode a nested optional `ItemStack` (`ItemStack.OPTIONAL_STREAM_CODEC`)
+    /// under the active shared nesting depth and stack/NBT budgets.
+    pub fn decode_optional_item_stack(
+        &mut self,
+        reader: &mut ComponentWireReader<'_>,
+    ) -> Result<ItemStack> {
+        self.translator.decode_optional_stack(
+            reader,
+            self.depth + 1,
+            self.stack_budget,
+            self.nbt_budget,
+        )
+    }
+
+    /// Decode a nested non-empty `ItemStack` (`ItemStack.STREAM_CODEC`)
+    /// under the active shared nesting depth and stack/NBT budgets.
+    pub fn decode_non_empty_item_stack(
+        &mut self,
+        reader: &mut ComponentWireReader<'_>,
+    ) -> Result<NonEmptyItemStack> {
+        self.translator.decode_non_empty_stack(
+            reader,
+            self.depth + 1,
+            self.stack_budget,
+            self.nbt_budget,
+        )
+    }
+
+    /// Encode a nested optional `ItemStack` (`ItemStack.OPTIONAL_STREAM_CODEC`)
+    /// under the active shared nesting depth and stack/NBT budgets.
+    pub fn encode_optional_item_stack(
+        &mut self,
+        stack: &ItemStack,
+        writer: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        self.translator.encode_optional_stack(
+            stack,
+            writer,
+            self.depth + 1,
+            self.stack_budget,
+            self.nbt_budget,
+        )
+    }
+
+    /// Encode a nested non-empty `ItemStack` (`ItemStack.STREAM_CODEC`)
+    /// under the active shared nesting depth and stack/NBT budgets.
+    pub fn encode_non_empty_item_stack(
+        &mut self,
+        stack: &NonEmptyItemStack,
+        writer: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        self.translator.encode_non_empty_stack(
+            stack,
+            writer,
+            self.depth + 1,
+            self.stack_budget,
+            self.nbt_budget,
+        )
+    }
+
+    /// Decode a nameless-root network NBT compound under the active shared NBT budget.
+    pub fn decode_nbt_compound(
+        &mut self,
+        reader: &mut ComponentWireReader<'_>,
+    ) -> Result<Vec<(ItemNbtString, ItemNbt)>> {
+        decode_nbt_compound(reader, self.nbt_budget)
+    }
+
+    /// Encode a nameless-root network NBT compound under the active shared NBT budget.
+    pub fn encode_nbt_compound(
+        &mut self,
+        entries: &[(ItemNbtString, ItemNbt)],
+        writer: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        encode_nbt_compound(entries, writer, self.nbt_budget)
+    }
+
+    /// Decode any nameless-root network NBT value under the active shared NBT budget.
+    pub fn decode_nbt_value(&mut self, reader: &mut ComponentWireReader<'_>) -> Result<ItemNbt> {
+        decode_nbt_value(reader, self.nbt_budget)
+    }
+
+    /// Encode any nameless-root network NBT value under the active shared NBT budget.
+    pub fn encode_nbt_value(
+        &mut self,
+        value: &ItemNbt,
+        writer: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        encode_nbt_value(value, writer, self.nbt_budget)
+    }
+
+    /// Decode a registry-backed `HolderSet` for `registry`.
+    pub fn decode_holder_set(
+        &mut self,
+        registry: &str,
+        reader: &mut ComponentWireReader<'_>,
+    ) -> Result<HolderSet> {
+        self.translator.decode_holder_set(registry, reader)
+    }
+
+    /// Encode a registry-backed `HolderSet` for `registry`.
+    pub fn encode_holder_set(
+        &mut self,
+        registry: &str,
+        set: &HolderSet,
+        writer: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        self.translator.encode_holder_set(registry, set, writer)
+    }
+}
+
+impl ItemRegistryLookup for CustomComponentContext<'_, '_> {
+    fn translate_inbound(&self, registry: &str, server_id: i32) -> Result<LocalRegistryRef> {
+        self.translator.translate_inbound(registry, server_id)
+    }
+
+    fn translate_outbound(&self, registry: &str, local: &LocalRegistryRef) -> Result<i32> {
+        self.translator.translate_outbound(registry, local)
+    }
+}
+
 /// Host-registered bidirectional semantic codec for a custom/modded data component.
-pub trait CustomComponentCodec {
+pub trait CustomComponentCodec: Send + Sync {
     fn component_id(&self) -> &Id;
 
     fn decode_inbound(
         &self,
         reader: &mut ComponentWireReader<'_>,
-        lookup: &dyn ItemRegistryLookup,
+        ctx: &mut CustomComponentContext<'_, '_>,
     ) -> Result<CustomComponentValue>;
 
     fn encode_outbound(
         &self,
         value: &CustomComponentValue,
         writer: &mut ComponentWireWriter,
-        lookup: &dyn ItemRegistryLookup,
+        ctx: &mut CustomComponentContext<'_, '_>,
     ) -> Result<()>;
 }
 
-/// Explicit registry of host-verified bidirectional custom component codecs.
+/// Explicit, thread-safe, cloneable registry of host-verified bidirectional
+/// custom component codecs.
 ///
 /// Refuses duplicate component IDs and refuses shadowing any built-in MC 1.21.1
 /// data component ID.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CustomComponentRegistry {
-    codecs: BTreeMap<Id, Box<dyn CustomComponentCodec>>,
+    codecs: BTreeMap<Id, Arc<dyn CustomComponentCodec>>,
 }
 
 impl CustomComponentRegistry {
@@ -1150,12 +1662,12 @@ impl CustomComponentRegistry {
         if self.codecs.contains_key(&id) {
             return Err(Error::Duplicate(id.to_string()));
         }
-        self.codecs.insert(id, codec);
+        self.codecs.insert(id, Arc::from(codec));
         Ok(())
     }
 
     pub fn get(&self, id: &Id) -> Option<&dyn CustomComponentCodec> {
-        self.codecs.get(id).map(Box::as_ref)
+        self.codecs.get(id).map(Arc::as_ref)
     }
 
     pub fn len(&self) -> usize {
@@ -1308,12 +1820,61 @@ impl<'a> ItemSemanticTranslator<'a> {
         self.limits
     }
 
+    pub fn custom_codecs(&self) -> &CustomComponentRegistry {
+        &self.custom_codecs
+    }
+
+    /// Rebind an endpoint-backed translator to a new committed `epoch` and
+    /// [`ContentLifetime`], reusing the live endpoint handles, limits, and
+    /// registered [`CustomComponentRegistry`] without reconstructing codecs.
+    pub fn rebind_epoch(&self, epoch: u64, lifetime: ContentLifetime) -> Result<Self> {
+        if epoch == 0 {
+            return Err(Error::Invalid("item translator epoch must be non-zero"));
+        }
+        let backing = match &self.backing {
+            TranslationBacking::Endpoints { inbound, outbound } => TranslationBacking::Endpoints {
+                inbound: inbound.clone(),
+                outbound: outbound.clone(),
+            },
+            TranslationBacking::Snapshot(_) => {
+                return Err(Error::State(
+                    "snapshot-backed item translator must use rebind_snapshot",
+                ));
+            }
+        };
+        Ok(Self {
+            epoch,
+            lifetime,
+            limits: self.limits,
+            backing,
+            custom_codecs: self.custom_codecs.clone(),
+        })
+    }
+
+    /// Rebind any translator to a new [`PublishedContentSnapshot`], reusing
+    /// its limits and registered [`CustomComponentRegistry`].
+    pub fn rebind_snapshot<'b>(
+        &self,
+        epoch: u64,
+        lifetime: ContentLifetime,
+        snapshot: &'b PublishedContentSnapshot,
+    ) -> Result<ItemSemanticTranslator<'b>> {
+        ItemSemanticTranslator::from_snapshot(
+            epoch,
+            lifetime,
+            self.limits,
+            snapshot,
+            self.custom_codecs.clone(),
+        )
+    }
+
     /// Decode an inbound `ItemStack.OPTIONAL_STREAM_CODEC` wire payload into a
     /// semantically translated local [`ItemStack`].
     pub fn decode_inbound_item_stack(&self, bytes: &[u8]) -> Result<ItemStack> {
         let mut r = ComponentWireReader::new(bytes, self.limits)?;
         let mut budget = StackBudget::new(self.limits);
-        let stack = self.decode_optional_stack(&mut r, 1, &mut budget)?;
+        let mut nbt_budget = NbtBudget::default();
+        let stack = self.decode_optional_stack(&mut r, 1, &mut budget, &mut nbt_budget)?;
         r.finish()?;
         Ok(stack)
     }
@@ -1323,7 +1884,8 @@ impl<'a> ItemSemanticTranslator<'a> {
     pub fn decode_inbound_non_empty_item_stack(&self, bytes: &[u8]) -> Result<NonEmptyItemStack> {
         let mut r = ComponentWireReader::new(bytes, self.limits)?;
         let mut budget = StackBudget::new(self.limits);
-        let stack = self.decode_non_empty_stack(&mut r, 1, &mut budget)?;
+        let mut nbt_budget = NbtBudget::default();
+        let stack = self.decode_non_empty_stack(&mut r, 1, &mut budget, &mut nbt_budget)?;
         r.finish()?;
         Ok(stack)
     }
@@ -1333,7 +1895,8 @@ impl<'a> ItemSemanticTranslator<'a> {
     pub fn encode_outbound_item_stack(&self, stack: &ItemStack) -> Result<Vec<u8>> {
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         let mut budget = StackBudget::new(self.limits);
-        self.encode_optional_stack(stack, &mut w, 1, &mut budget)?;
+        let mut nbt_budget = NbtBudget::default();
+        self.encode_optional_stack(stack, &mut w, 1, &mut budget, &mut nbt_budget)?;
         Ok(w.finish())
     }
 
@@ -1345,7 +1908,8 @@ impl<'a> ItemSemanticTranslator<'a> {
     ) -> Result<Vec<u8>> {
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         let mut budget = StackBudget::new(self.limits);
-        self.encode_non_empty_stack(stack, &mut w, 1, &mut budget)?;
+        let mut nbt_budget = NbtBudget::default();
+        self.encode_non_empty_stack(stack, &mut w, 1, &mut budget, &mut nbt_budget)?;
         Ok(w.finish())
     }
 
@@ -1353,10 +1917,11 @@ impl<'a> ItemSemanticTranslator<'a> {
     pub fn decode_inbound_container_set_slot(&self, bytes: &[u8]) -> Result<ContainerSetSlot> {
         let mut r = ComponentWireReader::new(bytes, self.limits)?;
         let mut budget = StackBudget::new(self.limits);
-        let container_id = r.read_u8()?;
+        let mut nbt_budget = NbtBudget::default();
+        let container_id = r.read_i8()?;
         let state_id = r.read_varint()?;
         let slot = r.read_i16()?;
-        let item = self.decode_optional_stack(&mut r, 1, &mut budget)?;
+        let item = self.decode_optional_stack(&mut r, 1, &mut budget, &mut nbt_budget)?;
         r.finish()?;
         Ok(ContainerSetSlot {
             container_id,
@@ -1373,14 +1938,15 @@ impl<'a> ItemSemanticTranslator<'a> {
     ) -> Result<ContainerSetContent> {
         let mut r = ComponentWireReader::new(bytes, self.limits)?;
         let mut budget = StackBudget::new(self.limits);
-        let container_id = r.read_u8()?;
+        let mut nbt_budget = NbtBudget::default();
+        let container_id = r.read_i8()?;
         let state_id = r.read_varint()?;
         let count = r.read_count(self.limits.max_container_slots)?;
         let mut items = Vec::with_capacity(count);
         for _ in 0..count {
-            items.push(self.decode_optional_stack(&mut r, 1, &mut budget)?);
+            items.push(self.decode_optional_stack(&mut r, 1, &mut budget, &mut nbt_budget)?);
         }
-        let carried_item = self.decode_optional_stack(&mut r, 1, &mut budget)?;
+        let carried_item = self.decode_optional_stack(&mut r, 1, &mut budget, &mut nbt_budget)?;
         r.finish()?;
         Ok(ContainerSetContent {
             container_id,
@@ -1397,8 +1963,9 @@ impl<'a> ItemSemanticTranslator<'a> {
     ) -> Result<Vec<u8>> {
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         let mut budget = StackBudget::new(self.limits);
+        let mut nbt_budget = NbtBudget::default();
         w.write_i16(pkt.slot)?;
-        self.encode_optional_stack(&pkt.item, &mut w, 1, &mut budget)?;
+        self.encode_optional_stack(&pkt.item, &mut w, 1, &mut budget, &mut nbt_budget)?;
         Ok(w.finish())
     }
 
@@ -1416,7 +1983,8 @@ impl<'a> ItemSemanticTranslator<'a> {
         }
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         let mut budget = StackBudget::new(self.limits);
-        w.write_u8(pkt.container_id)?;
+        let mut nbt_budget = NbtBudget::default();
+        w.write_i8(pkt.container_id)?;
         w.write_varint(pkt.state_id)?;
         w.write_i16(pkt.slot_num)?;
         w.write_i8(pkt.button_num)?;
@@ -1424,9 +1992,9 @@ impl<'a> ItemSemanticTranslator<'a> {
         w.write_count(pkt.changed_slots.len(), max_changed)?;
         for (slot, item) in &pkt.changed_slots {
             w.write_i16(*slot)?;
-            self.encode_optional_stack(item, &mut w, 1, &mut budget)?;
+            self.encode_optional_stack(item, &mut w, 1, &mut budget, &mut nbt_budget)?;
         }
-        self.encode_optional_stack(&pkt.carried_item, &mut w, 1, &mut budget)?;
+        self.encode_optional_stack(&pkt.carried_item, &mut w, 1, &mut budget, &mut nbt_budget)?;
         Ok(w.finish())
     }
 
@@ -1435,6 +2003,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<ItemStack> {
         budget.stack(depth)?;
         let count = r.read_varint()?;
@@ -1447,7 +2016,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         if count > self.limits.max_stack_count {
             return Err(Error::Limit("item stack count"));
         }
-        let stack = self.decode_non_empty_after_count(count, r, depth, budget)?;
+        let stack = self.decode_non_empty_after_count(count, r, depth, budget, nbt_budget)?;
         Ok(ItemStack::NonEmpty(stack))
     }
 
@@ -1456,6 +2025,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<NonEmptyItemStack> {
         budget.stack(depth)?;
         let count = r.read_varint()?;
@@ -1467,7 +2037,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         if count > self.limits.max_stack_count {
             return Err(Error::Limit("item stack count"));
         }
-        self.decode_non_empty_after_count(count, r, depth, budget)
+        self.decode_non_empty_after_count(count, r, depth, budget, nbt_budget)
     }
 
     fn decode_non_empty_after_count(
@@ -1476,10 +2046,11 @@ impl<'a> ItemSemanticTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<NonEmptyItemStack> {
         let server_item_id = r.read_varint()?;
         let item = self.translate_inbound(REGISTRY_ITEM, server_item_id)?;
-        let patch = self.decode_patch(r, depth, budget)?;
+        let patch = self.decode_patch(r, depth, budget, nbt_budget)?;
         Ok(NonEmptyItemStack { count, item, patch })
     }
 
@@ -1489,12 +2060,13 @@ impl<'a> ItemSemanticTranslator<'a> {
         w: &mut ComponentWireWriter,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<()> {
         budget.stack(depth)?;
         match stack {
             ItemStack::Empty => w.write_varint(0),
             ItemStack::NonEmpty(non_empty) => {
-                self.encode_non_empty_body(non_empty, w, depth, budget)
+                self.encode_non_empty_body(non_empty, w, depth, budget, nbt_budget)
             }
         }
     }
@@ -1505,9 +2077,10 @@ impl<'a> ItemSemanticTranslator<'a> {
         w: &mut ComponentWireWriter,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<()> {
         budget.stack(depth)?;
-        self.encode_non_empty_body(stack, w, depth, budget)
+        self.encode_non_empty_body(stack, w, depth, budget, nbt_budget)
     }
 
     fn encode_non_empty_body(
@@ -1516,6 +2089,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         w: &mut ComponentWireWriter,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<()> {
         if stack.count <= 0 {
             return Err(Error::Invalid(
@@ -1528,7 +2102,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         let server_item_id = self.translate_outbound(REGISTRY_ITEM, &stack.item)?;
         w.write_varint(stack.count)?;
         w.write_varint(server_item_id)?;
-        self.encode_patch(&stack.patch, w, depth, budget)
+        self.encode_patch(&stack.patch, w, depth, budget, nbt_budget)
     }
 
     fn decode_patch(
@@ -1536,6 +2110,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<DataComponentPatch> {
         let added_count = r.read_count(self.limits.max_patch_components)?;
         let removed_count = r.read_count(self.limits.max_patch_components)?;
@@ -1554,7 +2129,8 @@ impl<'a> ItemSemanticTranslator<'a> {
             if !seen.insert(component_type.id.clone()) {
                 return Err(Error::Duplicate(component_type.id.to_string()));
             }
-            let value = self.decode_component_value(&component_type.id, r, depth, budget)?;
+            let value =
+                self.decode_component_value(&component_type.id, r, depth, budget, nbt_budget)?;
             added.push(DataComponentEntry {
                 component_type,
                 value,
@@ -1584,6 +2160,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         w: &mut ComponentWireWriter,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<()> {
         let total = patch
             .added
@@ -1609,7 +2186,14 @@ impl<'a> ItemSemanticTranslator<'a> {
             let server_type_id =
                 self.translate_outbound(REGISTRY_DATA_COMPONENT_TYPE, &entry.component_type)?;
             w.write_varint(server_type_id)?;
-            self.encode_component_value(&entry.component_type.id, &entry.value, w, depth, budget)?;
+            self.encode_component_value(
+                &entry.component_type.id,
+                &entry.value,
+                w,
+                depth,
+                budget,
+                nbt_budget,
+            )?;
         }
 
         for removed in &patch.removed {
@@ -1636,9 +2220,12 @@ impl<'a> ItemSemanticTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<DataComponentValue> {
         match component_id.as_str() {
-            "minecraft:custom_data" => Ok(DataComponentValue::CustomData(decode_nbt_compound(r)?)),
+            "minecraft:custom_data" => Ok(DataComponentValue::CustomData(decode_nbt_compound(
+                r, nbt_budget,
+            )?)),
             "minecraft:max_stack_size" => {
                 let v = r.read_varint()?;
                 if !(1..=MAX_STACK_COUNT).contains(&v) {
@@ -1664,12 +2251,12 @@ impl<'a> ItemSemanticTranslator<'a> {
                 show_in_tooltip: r.read_bool()?,
             }),
             "minecraft:custom_name" => {
-                let nbt = decode_nbt_value(r)?;
+                let nbt = decode_nbt_value(r, nbt_budget)?;
                 nbt.validate_text_component_envelope()?;
                 Ok(DataComponentValue::CustomName(nbt))
             }
             "minecraft:item_name" => {
-                let nbt = decode_nbt_value(r)?;
+                let nbt = decode_nbt_value(r, nbt_budget)?;
                 nbt.validate_text_component_envelope()?;
                 Ok(DataComponentValue::ItemName(nbt))
             }
@@ -1677,7 +2264,7 @@ impl<'a> ItemSemanticTranslator<'a> {
                 let count = r.read_count(MAX_LORE_LINES.min(self.limits.max_list_elements))?;
                 let mut lines = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let nbt = decode_nbt_value(r)?;
+                    let nbt = decode_nbt_value(r, nbt_budget)?;
                     nbt.validate_text_component_envelope()?;
                     lines.push(nbt);
                 }
@@ -1694,10 +2281,10 @@ impl<'a> ItemSemanticTranslator<'a> {
                 self.decode_enchantments(r)?,
             )),
             "minecraft:can_place_on" => Ok(DataComponentValue::CanPlaceOn(
-                self.decode_adventure_predicate(r)?,
+                self.decode_adventure_predicate(r, nbt_budget)?,
             )),
             "minecraft:can_break" => Ok(DataComponentValue::CanBreak(
-                self.decode_adventure_predicate(r)?,
+                self.decode_adventure_predicate(r, nbt_budget)?,
             )),
             "minecraft:attribute_modifiers" => Ok(DataComponentValue::AttributeModifiers(
                 self.decode_attribute_modifiers(r)?,
@@ -1718,9 +2305,17 @@ impl<'a> ItemSemanticTranslator<'a> {
             "minecraft:enchantment_glint_override" => {
                 Ok(DataComponentValue::EnchantmentGlintOverride(r.read_bool()?))
             }
-            "minecraft:intangible_projectile" => Ok(DataComponentValue::IntangibleProjectile),
+            "minecraft:intangible_projectile" => {
+                let entries = decode_nbt_compound(r, nbt_budget)?;
+                if !entries.is_empty() {
+                    return Err(Error::Invalid(
+                        "intangible_projectile must be an empty NBT compound",
+                    ));
+                }
+                Ok(DataComponentValue::IntangibleProjectile)
+            }
             "minecraft:food" => Ok(DataComponentValue::Food(
-                self.decode_food(r, depth, budget)?,
+                self.decode_food(r, depth, budget, nbt_budget)?,
             )),
             "minecraft:fire_resistant" => Ok(DataComponentValue::FireResistant),
             "minecraft:tool" => Ok(DataComponentValue::Tool(self.decode_tool(r)?)),
@@ -1734,11 +2329,17 @@ impl<'a> ItemSemanticTranslator<'a> {
             }
             "minecraft:map_color" => Ok(DataComponentValue::MapColor(r.read_i32()?)),
             "minecraft:map_id" => Ok(DataComponentValue::MapId(r.read_varint()?)),
+            "minecraft:map_decorations" => Ok(DataComponentValue::MapDecorations(
+                decode_nbt_compound(r, nbt_budget)?,
+            )),
+            "minecraft:map_post_processing" => Ok(DataComponentValue::MapPostProcessing(
+                MapPostProcessing::from_ordinal(r.read_varint()?)?,
+            )),
             "minecraft:charged_projectiles" => {
                 let count = r.read_count(self.limits.max_list_elements)?;
                 let mut stacks = Vec::with_capacity(count);
                 for _ in 0..count {
-                    stacks.push(self.decode_non_empty_stack(r, depth + 1, budget)?);
+                    stacks.push(self.decode_non_empty_stack(r, depth + 1, budget, nbt_budget)?);
                 }
                 Ok(DataComponentValue::ChargedProjectiles(stacks))
             }
@@ -1746,12 +2347,37 @@ impl<'a> ItemSemanticTranslator<'a> {
                 let count = r.read_count(self.limits.max_list_elements)?;
                 let mut stacks = Vec::with_capacity(count);
                 for _ in 0..count {
-                    stacks.push(self.decode_non_empty_stack(r, depth + 1, budget)?);
+                    stacks.push(self.decode_non_empty_stack(r, depth + 1, budget, nbt_budget)?);
                 }
                 Ok(DataComponentValue::BundleContents(stacks))
             }
             "minecraft:potion_contents" => {
                 Ok(DataComponentValue::PotionContents(self.decode_potion(r)?))
+            }
+            "minecraft:suspicious_stew_effects" => Ok(DataComponentValue::SuspiciousStewEffects(
+                self.decode_suspicious_stew_effects(r)?,
+            )),
+            "minecraft:writable_book_content" => Ok(DataComponentValue::WritableBookContent(
+                self.decode_writable_book_content(r)?,
+            )),
+            "minecraft:written_book_content" => Ok(DataComponentValue::WrittenBookContent(
+                self.decode_written_book_content(r, nbt_budget)?,
+            )),
+            "minecraft:trim" => Ok(DataComponentValue::Trim(self.decode_trim(r, nbt_budget)?)),
+            "minecraft:debug_stick_state" => Ok(DataComponentValue::DebugStickState(
+                decode_nbt_compound(r, nbt_budget)?,
+            )),
+            "minecraft:entity_data" => Ok(DataComponentValue::EntityData(decode_nbt_compound(
+                r, nbt_budget,
+            )?)),
+            "minecraft:bucket_entity_data" => Ok(DataComponentValue::BucketEntityData(
+                decode_nbt_compound(r, nbt_budget)?,
+            )),
+            "minecraft:block_entity_data" => Ok(DataComponentValue::BlockEntityData(
+                decode_nbt_compound(r, nbt_budget)?,
+            )),
+            "minecraft:instrument" => {
+                Ok(DataComponentValue::Instrument(self.decode_instrument(r)?))
             }
             "minecraft:ominous_bottle_amplifier" => {
                 let v = r.read_varint()?;
@@ -1760,13 +2386,44 @@ impl<'a> ItemSemanticTranslator<'a> {
                 }
                 Ok(DataComponentValue::OminousBottleAmplifier(v))
             }
-            "minecraft:block_entity_data" => {
-                Ok(DataComponentValue::BlockEntityData(decode_nbt_compound(r)?))
-            }
-            "minecraft:entity_data" => Ok(DataComponentValue::EntityData(decode_nbt_compound(r)?)),
-            "minecraft:bucket_entity_data" => Ok(DataComponentValue::BucketEntityData(
-                decode_nbt_compound(r)?,
+            "minecraft:jukebox_playable" => Ok(DataComponentValue::JukeboxPlayable(
+                self.decode_jukebox_playable(r, nbt_budget)?,
             )),
+            "minecraft:recipes" => Ok(DataComponentValue::Recipes(
+                self.decode_recipes(r, nbt_budget)?,
+            )),
+            "minecraft:lodestone_tracker" => Ok(DataComponentValue::LodestoneTracker(
+                self.decode_lodestone_tracker(r)?,
+            )),
+            "minecraft:firework_explosion" => Ok(DataComponentValue::FireworkExplosion(
+                self.decode_firework_explosion(r)?,
+            )),
+            "minecraft:fireworks" => Ok(DataComponentValue::Fireworks(self.decode_fireworks(r)?)),
+            "minecraft:profile" => Ok(DataComponentValue::Profile(self.decode_profile(r)?)),
+            "minecraft:note_block_sound" => Ok(DataComponentValue::NoteBlockSound(r.read_id()?)),
+            "minecraft:banner_patterns" => Ok(DataComponentValue::BannerPatterns(
+                self.decode_banner_patterns(r)?,
+            )),
+            "minecraft:base_color" => Ok(DataComponentValue::BaseColor(DyeColor::from_ordinal(
+                r.read_varint()?,
+            )?)),
+            "minecraft:pot_decorations" => {
+                let count = r.read_count(self.limits.max_list_elements)?;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let server_item_id = r.read_varint()?;
+                    items.push(self.translate_inbound(REGISTRY_ITEM, server_item_id)?);
+                }
+                Ok(DataComponentValue::PotDecorations(items))
+            }
+            "minecraft:container" => {
+                let count = r.read_count(self.limits.max_container_slots)?;
+                let mut stacks = Vec::with_capacity(count);
+                for _ in 0..count {
+                    stacks.push(self.decode_optional_stack(r, depth + 1, budget, nbt_budget)?);
+                }
+                Ok(DataComponentValue::Container(stacks))
+            }
             "minecraft:block_state" => {
                 let count = r.read_count(self.limits.max_list_elements)?;
                 let mut seen = BTreeSet::new();
@@ -1781,29 +2438,26 @@ impl<'a> ItemSemanticTranslator<'a> {
                 }
                 Ok(DataComponentValue::BlockState(entries))
             }
-            "minecraft:container" => {
-                let count = r.read_count(self.limits.max_container_slots)?;
-                let mut stacks = Vec::with_capacity(count);
-                for _ in 0..count {
-                    stacks.push(self.decode_optional_stack(r, depth + 1, budget)?);
-                }
-                Ok(DataComponentValue::Container(stacks))
-            }
-            "minecraft:pot_decorations" => {
-                let count = r.read_count(self.limits.max_list_elements)?;
-                let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
-                    let server_item_id = r.read_varint()?;
-                    items.push(self.translate_inbound(REGISTRY_ITEM, server_item_id)?);
-                }
-                Ok(DataComponentValue::PotDecorations(items))
-            }
+            "minecraft:bees" => Ok(DataComponentValue::Bees(self.decode_bees(r, nbt_budget)?)),
+            "minecraft:lock" => match decode_nbt_value(r, nbt_budget)? {
+                ItemNbt::String(s) => Ok(DataComponentValue::Lock(s)),
+                _ => Err(Error::Invalid("lock component must be an NBT string")),
+            },
+            "minecraft:container_loot" => Ok(DataComponentValue::ContainerLoot(
+                decode_nbt_compound(r, nbt_budget)?,
+            )),
             _ => {
                 let codec = self
                     .custom_codecs
                     .get(component_id)
                     .ok_or(Error::Invalid("unsupported data component type"))?;
-                let custom = codec.decode_inbound(r, self)?;
+                let mut ctx = CustomComponentContext {
+                    translator: self,
+                    depth,
+                    stack_budget: budget,
+                    nbt_budget,
+                };
+                let custom = codec.decode_inbound(r, &mut ctx)?;
                 if &custom.component_id != component_id {
                     return Err(Error::Invalid(
                         "custom component codec returned mismatched component id",
@@ -1824,9 +2478,10 @@ impl<'a> ItemSemanticTranslator<'a> {
         w: &mut ComponentWireWriter,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<()> {
         match value {
-            DataComponentValue::CustomData(entries) => encode_nbt_compound(entries, w),
+            DataComponentValue::CustomData(entries) => encode_nbt_compound(entries, w, nbt_budget),
             DataComponentValue::MaxStackSize(v) => {
                 if !(1..=MAX_STACK_COUNT).contains(v) {
                     return Err(Error::Invalid("max_stack_size out of range"));
@@ -1848,14 +2503,14 @@ impl<'a> ItemSemanticTranslator<'a> {
             DataComponentValue::Unbreakable { show_in_tooltip } => w.write_bool(*show_in_tooltip),
             DataComponentValue::CustomName(nbt) | DataComponentValue::ItemName(nbt) => {
                 nbt.validate_text_component_envelope()?;
-                encode_nbt_value(nbt, w)
+                encode_nbt_value(nbt, w, nbt_budget)
             }
             DataComponentValue::Lore(lines) => {
                 let max_lore = MAX_LORE_LINES.min(self.limits.max_list_elements);
                 w.write_count(lines.len(), max_lore)?;
                 for line in lines {
                     line.validate_text_component_envelope()?;
-                    encode_nbt_value(line, w)?;
+                    encode_nbt_value(line, w, nbt_budget)?;
                 }
                 Ok(())
             }
@@ -1864,7 +2519,7 @@ impl<'a> ItemSemanticTranslator<'a> {
                 self.encode_enchantments(map, w)
             }
             DataComponentValue::CanPlaceOn(pred) | DataComponentValue::CanBreak(pred) => {
-                self.encode_adventure_predicate(pred, w)
+                self.encode_adventure_predicate(pred, w, nbt_budget)
             }
             DataComponentValue::AttributeModifiers(mods) => {
                 self.encode_attribute_modifiers(mods, w)
@@ -1873,8 +2528,8 @@ impl<'a> ItemSemanticTranslator<'a> {
             DataComponentValue::HideAdditionalTooltip
             | DataComponentValue::HideTooltip
             | DataComponentValue::CreativeSlotLock
-            | DataComponentValue::IntangibleProjectile
             | DataComponentValue::FireResistant => Ok(()),
+            DataComponentValue::IntangibleProjectile => encode_nbt_compound(&[], w, nbt_budget),
             DataComponentValue::RepairCost(v) => {
                 if *v < 0 {
                     return Err(Error::Invalid("repair_cost must be non-negative"));
@@ -1882,7 +2537,7 @@ impl<'a> ItemSemanticTranslator<'a> {
                 w.write_varint(*v)
             }
             DataComponentValue::EnchantmentGlintOverride(v) => w.write_bool(*v),
-            DataComponentValue::Food(food) => self.encode_food(food, w, depth, budget),
+            DataComponentValue::Food(food) => self.encode_food(food, w, depth, budget, nbt_budget),
             DataComponentValue::Tool(tool) => self.encode_tool(tool, w),
             DataComponentValue::DyedColor {
                 rgb,
@@ -1893,24 +2548,73 @@ impl<'a> ItemSemanticTranslator<'a> {
             }
             DataComponentValue::MapColor(rgb) => w.write_i32(*rgb),
             DataComponentValue::MapId(id) => w.write_varint(*id),
+            DataComponentValue::MapDecorations(entries) => {
+                encode_nbt_compound(entries, w, nbt_budget)
+            }
+            DataComponentValue::MapPostProcessing(stage) => w.write_varint(*stage as i32),
             DataComponentValue::ChargedProjectiles(stacks)
             | DataComponentValue::BundleContents(stacks) => {
                 w.write_count(stacks.len(), self.limits.max_list_elements)?;
                 for stack in stacks {
-                    self.encode_non_empty_stack(stack, w, depth + 1, budget)?;
+                    self.encode_non_empty_stack(stack, w, depth + 1, budget, nbt_budget)?;
                 }
                 Ok(())
             }
             DataComponentValue::PotionContents(potion) => self.encode_potion(potion, w),
+            DataComponentValue::SuspiciousStewEffects(effects) => {
+                self.encode_suspicious_stew_effects(effects, w)
+            }
+            DataComponentValue::WritableBookContent(book) => {
+                self.encode_writable_book_content(book, w)
+            }
+            DataComponentValue::WrittenBookContent(book) => {
+                self.encode_written_book_content(book, w, nbt_budget)
+            }
+            DataComponentValue::Trim(trim) => self.encode_trim(trim, w, nbt_budget),
+            DataComponentValue::DebugStickState(entries) => {
+                encode_nbt_compound(entries, w, nbt_budget)
+            }
+            DataComponentValue::BlockEntityData(entries)
+            | DataComponentValue::EntityData(entries)
+            | DataComponentValue::BucketEntityData(entries)
+            | DataComponentValue::ContainerLoot(entries) => {
+                encode_nbt_compound(entries, w, nbt_budget)
+            }
+            DataComponentValue::Instrument(inst) => self.encode_instrument(inst, w),
             DataComponentValue::OminousBottleAmplifier(v) => {
                 if !(0..=4).contains(v) {
                     return Err(Error::Invalid("ominous_bottle_amplifier out of range"));
                 }
                 w.write_varint(*v)
             }
-            DataComponentValue::BlockEntityData(entries)
-            | DataComponentValue::EntityData(entries)
-            | DataComponentValue::BucketEntityData(entries) => encode_nbt_compound(entries, w),
+            DataComponentValue::JukeboxPlayable(jb) => {
+                self.encode_jukebox_playable(jb, w, nbt_budget)
+            }
+            DataComponentValue::Recipes(recipes) => self.encode_recipes(recipes, w, nbt_budget),
+            DataComponentValue::LodestoneTracker(tracker) => {
+                self.encode_lodestone_tracker(tracker, w)
+            }
+            DataComponentValue::FireworkExplosion(expl) => self.encode_firework_explosion(expl, w),
+            DataComponentValue::Fireworks(fw) => self.encode_fireworks(fw, w),
+            DataComponentValue::Profile(profile) => self.encode_profile(profile, w),
+            DataComponentValue::NoteBlockSound(id) => w.write_id(id),
+            DataComponentValue::BannerPatterns(layers) => self.encode_banner_patterns(layers, w),
+            DataComponentValue::BaseColor(color) => w.write_varint(*color as i32),
+            DataComponentValue::PotDecorations(items) => {
+                w.write_count(items.len(), self.limits.max_list_elements)?;
+                for item in items {
+                    let server_item_id = self.translate_outbound(REGISTRY_ITEM, item)?;
+                    w.write_varint(server_item_id)?;
+                }
+                Ok(())
+            }
+            DataComponentValue::Container(stacks) => {
+                w.write_count(stacks.len(), self.limits.max_container_slots)?;
+                for stack in stacks {
+                    self.encode_optional_stack(stack, w, depth + 1, budget, nbt_budget)?;
+                }
+                Ok(())
+            }
             DataComponentValue::BlockState(entries) => {
                 w.write_count(entries.len(), self.limits.max_list_elements)?;
                 let mut seen = BTreeSet::new();
@@ -1923,20 +2627,9 @@ impl<'a> ItemSemanticTranslator<'a> {
                 }
                 Ok(())
             }
-            DataComponentValue::Container(stacks) => {
-                w.write_count(stacks.len(), self.limits.max_container_slots)?;
-                for stack in stacks {
-                    self.encode_optional_stack(stack, w, depth + 1, budget)?;
-                }
-                Ok(())
-            }
-            DataComponentValue::PotDecorations(items) => {
-                w.write_count(items.len(), self.limits.max_list_elements)?;
-                for item in items {
-                    let server_item_id = self.translate_outbound(REGISTRY_ITEM, item)?;
-                    w.write_varint(server_item_id)?;
-                }
-                Ok(())
+            DataComponentValue::Bees(bees) => self.encode_bees(bees, w, nbt_budget),
+            DataComponentValue::Lock(key) => {
+                encode_nbt_value(&ItemNbt::String(key.clone()), w, nbt_budget)
             }
             DataComponentValue::Custom(custom) => {
                 if &custom.component_id != component_id {
@@ -1949,7 +2642,13 @@ impl<'a> ItemSemanticTranslator<'a> {
                     .custom_codecs
                     .get(component_id)
                     .ok_or(Error::Invalid("unsupported data component type"))?;
-                codec.encode_outbound(custom, w, self)
+                let mut ctx = CustomComponentContext {
+                    translator: self,
+                    depth,
+                    stack_budget: budget,
+                    nbt_budget,
+                };
+                codec.encode_outbound(custom, w, &mut ctx)
             }
         }
     }
@@ -2082,6 +2781,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<FoodProperties> {
         let nutrition = r.read_varint()?;
         if nutrition < 0 {
@@ -2098,6 +2798,7 @@ impl<'a> ItemSemanticTranslator<'a> {
                 r,
                 depth + 1,
                 budget,
+                nbt_budget,
             )?))
         } else {
             None
@@ -2132,6 +2833,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         w: &mut ComponentWireWriter,
         depth: usize,
         budget: &mut StackBudget,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<()> {
         if food.nutrition < 0 {
             return Err(Error::Invalid("food nutrition must be non-negative"));
@@ -2148,7 +2850,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         match &food.using_converts_to {
             Some(stack) => {
                 w.write_bool(true)?;
-                self.encode_non_empty_stack(stack, w, depth + 1, budget)?;
+                self.encode_non_empty_stack(stack, w, depth + 1, budget, nbt_budget)?;
             }
             None => w.write_bool(false)?,
         }
@@ -2311,6 +3013,7 @@ impl<'a> ItemSemanticTranslator<'a> {
     fn decode_adventure_predicate(
         &self,
         r: &mut ComponentWireReader<'_>,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<AdventureModePredicate> {
         let count = r.read_count(self.limits.max_list_elements)?;
         if count == 0 {
@@ -2352,7 +3055,7 @@ impl<'a> ItemSemanticTranslator<'a> {
                 None
             };
             let nbt = if r.read_bool()? {
-                Some(decode_nbt_compound(r)?)
+                Some(decode_nbt_compound(r, nbt_budget)?)
             } else {
                 None
             };
@@ -2373,6 +3076,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         &self,
         pred: &AdventureModePredicate,
         w: &mut ComponentWireWriter,
+        nbt_budget: &mut NbtBudget,
     ) -> Result<()> {
         if pred.predicates.is_empty() {
             return Err(Error::Invalid(
@@ -2425,7 +3129,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             match &bp.nbt {
                 Some(entries) => {
                     w.write_bool(true)?;
-                    encode_nbt_compound(entries, w)?;
+                    encode_nbt_compound(entries, w, nbt_budget)?;
                 }
                 None => w.write_bool(false)?,
             }
@@ -2459,8 +3163,10 @@ impl<'a> ItemSemanticTranslator<'a> {
             });
         }
         let default_mining_speed_bits = r.read_f32_finite()?;
-        if f32::from_bits(default_mining_speed_bits) <= 0.0 {
-            return Err(Error::Invalid("tool default_mining_speed must be positive"));
+        if f32::from_bits(default_mining_speed_bits) < 0.0 {
+            return Err(Error::Invalid(
+                "tool default_mining_speed must be non-negative",
+            ));
         }
         let damage_per_block = r.read_varint()?;
         if damage_per_block < 0 {
@@ -2475,9 +3181,11 @@ impl<'a> ItemSemanticTranslator<'a> {
 
     fn encode_tool(&self, tool: &ToolProperties, w: &mut ComponentWireWriter) -> Result<()> {
         if !f32::from_bits(tool.default_mining_speed_bits).is_finite()
-            || f32::from_bits(tool.default_mining_speed_bits) <= 0.0
+            || f32::from_bits(tool.default_mining_speed_bits) < 0.0
         {
-            return Err(Error::Invalid("tool default_mining_speed must be positive"));
+            return Err(Error::Invalid(
+                "tool default_mining_speed must be non-negative",
+            ));
         }
         if tool.damage_per_block < 0 {
             return Err(Error::Invalid("tool damage_per_block must be non-negative"));
@@ -2505,6 +3213,757 @@ impl<'a> ItemSemanticTranslator<'a> {
         }
         w.write_f32_finite(tool.default_mining_speed_bits)?;
         w.write_varint(tool.damage_per_block)
+    }
+
+    fn decode_holder_or_inline<T, F>(
+        &self,
+        registry: &str,
+        r: &mut ComponentWireReader<'_>,
+        decode_inline: F,
+    ) -> Result<HolderOrInline<T>>
+    where
+        F: FnOnce(&mut ComponentWireReader<'_>) -> Result<T>,
+    {
+        let raw = r.read_varint()?;
+        if raw < 0 {
+            return Err(Error::Invalid("negative holder id"));
+        }
+        if raw == 0 {
+            Ok(HolderOrInline::Inline(decode_inline(r)?))
+        } else {
+            Ok(HolderOrInline::Reference(
+                self.translate_inbound(registry, raw - 1)?,
+            ))
+        }
+    }
+
+    fn encode_holder_or_inline<T, F>(
+        &self,
+        registry: &str,
+        holder: &HolderOrInline<T>,
+        w: &mut ComponentWireWriter,
+        encode_inline: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&T, &mut ComponentWireWriter) -> Result<()>,
+    {
+        match holder {
+            HolderOrInline::Inline(val) => {
+                w.write_varint(0)?;
+                encode_inline(val, w)
+            }
+            HolderOrInline::Reference(local) => {
+                let server_id = self.translate_outbound(registry, local)?;
+                let encoded = server_id
+                    .checked_add(1)
+                    .ok_or(Error::Limit("holder id overflow"))?;
+                w.write_varint(encoded)
+            }
+        }
+    }
+
+    fn decode_sound_event_holder(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+    ) -> Result<HolderOrInline<InlineSoundEvent>> {
+        self.decode_holder_or_inline(REGISTRY_SOUND_EVENT, r, |r| {
+            let location = r.read_id()?;
+            let fixed_range_bits = if r.read_bool()? {
+                Some(r.read_f32_finite()?)
+            } else {
+                None
+            };
+            Ok(InlineSoundEvent {
+                location,
+                fixed_range_bits,
+            })
+        })
+    }
+
+    fn encode_sound_event_holder(
+        &self,
+        holder: &HolderOrInline<InlineSoundEvent>,
+        w: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        self.encode_holder_or_inline(REGISTRY_SOUND_EVENT, holder, w, |s, w| {
+            w.write_id(&s.location)?;
+            match s.fixed_range_bits {
+                Some(bits) => {
+                    w.write_bool(true)?;
+                    w.write_f32_finite(bits)
+                }
+                None => w.write_bool(false),
+            }
+        })
+    }
+
+    fn decode_suspicious_stew_effects(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+    ) -> Result<Vec<SuspiciousStewEffect>> {
+        let count = r.read_count(self.limits.max_list_elements)?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let server_id = r.read_varint()?;
+            let effect = self.translate_inbound(REGISTRY_MOB_EFFECT, server_id)?;
+            let duration = r.read_varint()?;
+            if duration < 0 {
+                return Err(Error::Invalid("suspicious stew effect duration negative"));
+            }
+            out.push(SuspiciousStewEffect { effect, duration });
+        }
+        Ok(out)
+    }
+
+    fn encode_suspicious_stew_effects(
+        &self,
+        effects: &[SuspiciousStewEffect],
+        w: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        w.write_count(effects.len(), self.limits.max_list_elements)?;
+        for entry in effects {
+            if entry.duration < 0 {
+                return Err(Error::Invalid("suspicious stew effect duration negative"));
+            }
+            let server_id = self.translate_outbound(REGISTRY_MOB_EFFECT, &entry.effect)?;
+            w.write_varint(server_id)?;
+            w.write_varint(entry.duration)?;
+        }
+        Ok(())
+    }
+
+    fn decode_filterable_text(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+        max_bytes: usize,
+    ) -> Result<FilterableText> {
+        let raw = r.read_string(max_bytes)?;
+        let filtered = if r.read_bool()? {
+            Some(r.read_string(max_bytes)?)
+        } else {
+            None
+        };
+        Ok(FilterableText { raw, filtered })
+    }
+
+    fn encode_filterable_text(
+        &self,
+        text: &FilterableText,
+        w: &mut ComponentWireWriter,
+        max_bytes: usize,
+    ) -> Result<()> {
+        w.write_string(&text.raw, max_bytes)?;
+        match &text.filtered {
+            Some(f) => {
+                w.write_bool(true)?;
+                w.write_string(f, max_bytes)
+            }
+            None => w.write_bool(false),
+        }
+    }
+
+    fn decode_writable_book_content(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+    ) -> Result<WritableBookContent> {
+        let max_pages = MAX_WRITABLE_BOOK_PAGES.min(self.limits.max_list_elements);
+        let count = r.read_count(max_pages)?;
+        let mut pages = Vec::with_capacity(count);
+        for _ in 0..count {
+            pages.push(self.decode_filterable_text(r, MAX_WRITABLE_BOOK_PAGE_BYTES)?);
+        }
+        Ok(WritableBookContent { pages })
+    }
+
+    fn encode_writable_book_content(
+        &self,
+        book: &WritableBookContent,
+        w: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        let max_pages = MAX_WRITABLE_BOOK_PAGES.min(self.limits.max_list_elements);
+        w.write_count(book.pages.len(), max_pages)?;
+        for page in &book.pages {
+            self.encode_filterable_text(page, w, MAX_WRITABLE_BOOK_PAGE_BYTES)?;
+        }
+        Ok(())
+    }
+
+    fn decode_written_book_content(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<WrittenBookContent> {
+        let title = self.decode_filterable_text(r, MAX_WRITTEN_BOOK_TITLE_BYTES)?;
+        let author = r.read_string(MAX_COMPONENT_STRING_BYTES)?;
+        let generation = r.read_varint()?;
+        if !(0..=3).contains(&generation) {
+            return Err(Error::Invalid("written book generation out of range"));
+        }
+        let count = r.read_count(self.limits.max_list_elements)?;
+        let mut pages = Vec::with_capacity(count);
+        for _ in 0..count {
+            let raw = decode_nbt_value(r, nbt_budget)?;
+            raw.validate_text_component_envelope()?;
+            let filtered = if r.read_bool()? {
+                let f = decode_nbt_value(r, nbt_budget)?;
+                f.validate_text_component_envelope()?;
+                Some(f)
+            } else {
+                None
+            };
+            pages.push(FilterableComponent { raw, filtered });
+        }
+        let resolved = r.read_bool()?;
+        Ok(WrittenBookContent {
+            title,
+            author,
+            generation,
+            pages,
+            resolved,
+        })
+    }
+
+    fn encode_written_book_content(
+        &self,
+        book: &WrittenBookContent,
+        w: &mut ComponentWireWriter,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<()> {
+        if !(0..=3).contains(&book.generation) {
+            return Err(Error::Invalid("written book generation out of range"));
+        }
+        self.encode_filterable_text(&book.title, w, MAX_WRITTEN_BOOK_TITLE_BYTES)?;
+        w.write_string(&book.author, MAX_COMPONENT_STRING_BYTES)?;
+        w.write_varint(book.generation)?;
+        w.write_count(book.pages.len(), self.limits.max_list_elements)?;
+        for page in &book.pages {
+            page.raw.validate_text_component_envelope()?;
+            encode_nbt_value(&page.raw, w, nbt_budget)?;
+            match &page.filtered {
+                Some(f) => {
+                    f.validate_text_component_envelope()?;
+                    w.write_bool(true)?;
+                    encode_nbt_value(f, w, nbt_budget)?;
+                }
+                None => w.write_bool(false)?,
+            }
+        }
+        w.write_bool(book.resolved)
+    }
+
+    fn decode_trim(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<ArmorTrim> {
+        let material = self.decode_holder_or_inline(REGISTRY_TRIM_MATERIAL, r, |r| {
+            let asset_name = r.read_string(MAX_COMPONENT_STRING_BYTES)?;
+            let ingredient = self.translate_inbound(REGISTRY_ITEM, r.read_varint()?)?;
+            let item_model_index_bits = r.read_f32_finite()?;
+            let override_count = r.read_count(self.limits.max_list_elements)?;
+            let mut override_armor_materials = Vec::with_capacity(override_count);
+            for _ in 0..override_count {
+                let armor_mat =
+                    self.translate_inbound(REGISTRY_ARMOR_MATERIAL, r.read_varint()?)?;
+                let override_asset = r.read_string(MAX_COMPONENT_STRING_BYTES)?;
+                override_armor_materials.push((armor_mat, override_asset));
+            }
+            let description = decode_nbt_value(r, nbt_budget)?;
+            description.validate_text_component_envelope()?;
+            Ok(InlineTrimMaterial {
+                asset_name,
+                ingredient,
+                item_model_index_bits,
+                override_armor_materials,
+                description,
+            })
+        })?;
+        let pattern = self.decode_holder_or_inline(REGISTRY_TRIM_PATTERN, r, |r| {
+            let asset_id = r.read_id()?;
+            let template_item = self.translate_inbound(REGISTRY_ITEM, r.read_varint()?)?;
+            let description = decode_nbt_value(r, nbt_budget)?;
+            description.validate_text_component_envelope()?;
+            let decal = r.read_bool()?;
+            Ok(InlineTrimPattern {
+                asset_id,
+                template_item,
+                description,
+                decal,
+            })
+        })?;
+        let show_in_tooltip = r.read_bool()?;
+        Ok(ArmorTrim {
+            material,
+            pattern,
+            show_in_tooltip,
+        })
+    }
+
+    fn encode_trim(
+        &self,
+        trim: &ArmorTrim,
+        w: &mut ComponentWireWriter,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<()> {
+        self.encode_holder_or_inline(REGISTRY_TRIM_MATERIAL, &trim.material, w, |m, w| {
+            w.write_string(&m.asset_name, MAX_COMPONENT_STRING_BYTES)?;
+            let ing_id = self.translate_outbound(REGISTRY_ITEM, &m.ingredient)?;
+            w.write_varint(ing_id)?;
+            w.write_f32_finite(m.item_model_index_bits)?;
+            w.write_count(
+                m.override_armor_materials.len(),
+                self.limits.max_list_elements,
+            )?;
+            for (armor_mat, override_asset) in &m.override_armor_materials {
+                let am_id = self.translate_outbound(REGISTRY_ARMOR_MATERIAL, armor_mat)?;
+                w.write_varint(am_id)?;
+                w.write_string(override_asset, MAX_COMPONENT_STRING_BYTES)?;
+            }
+            m.description.validate_text_component_envelope()?;
+            encode_nbt_value(&m.description, w, nbt_budget)
+        })?;
+        self.encode_holder_or_inline(REGISTRY_TRIM_PATTERN, &trim.pattern, w, |p, w| {
+            w.write_id(&p.asset_id)?;
+            let tpl_id = self.translate_outbound(REGISTRY_ITEM, &p.template_item)?;
+            w.write_varint(tpl_id)?;
+            p.description.validate_text_component_envelope()?;
+            encode_nbt_value(&p.description, w, nbt_budget)?;
+            w.write_bool(p.decal)
+        })?;
+        w.write_bool(trim.show_in_tooltip)
+    }
+
+    fn decode_instrument(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+    ) -> Result<HolderOrInline<InlineInstrument>> {
+        self.decode_holder_or_inline(REGISTRY_INSTRUMENT, r, |r| {
+            let sound_event = self.decode_sound_event_holder(r)?;
+            let use_duration = r.read_varint()?;
+            if use_duration <= 0 {
+                return Err(Error::Invalid("instrument use_duration must be positive"));
+            }
+            let range_bits = r.read_f32_finite()?;
+            if f32::from_bits(range_bits) <= 0.0 {
+                return Err(Error::Invalid("instrument range must be positive"));
+            }
+            Ok(InlineInstrument {
+                sound_event,
+                use_duration,
+                range_bits,
+            })
+        })
+    }
+
+    fn encode_instrument(
+        &self,
+        inst: &HolderOrInline<InlineInstrument>,
+        w: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        self.encode_holder_or_inline(REGISTRY_INSTRUMENT, inst, w, |i, w| {
+            if i.use_duration <= 0 {
+                return Err(Error::Invalid("instrument use_duration must be positive"));
+            }
+            if !f32::from_bits(i.range_bits).is_finite() || f32::from_bits(i.range_bits) <= 0.0 {
+                return Err(Error::Invalid("instrument range must be positive"));
+            }
+            self.encode_sound_event_holder(&i.sound_event, w)?;
+            w.write_varint(i.use_duration)?;
+            w.write_f32_finite(i.range_bits)
+        })
+    }
+
+    fn decode_jukebox_playable(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<JukeboxPlayable> {
+        let song = if r.read_bool()? {
+            let holder = self.decode_holder_or_inline(REGISTRY_JUKEBOX_SONG, r, |r| {
+                let sound_event = self.decode_sound_event_holder(r)?;
+                let description = decode_nbt_value(r, nbt_budget)?;
+                description.validate_text_component_envelope()?;
+                let length_in_seconds_bits = r.read_f32_finite()?;
+                if f32::from_bits(length_in_seconds_bits) <= 0.0 {
+                    return Err(Error::Invalid("jukebox song length must be positive"));
+                }
+                let comparator_output = r.read_varint()?;
+                if !(0..=15).contains(&comparator_output) {
+                    return Err(Error::Invalid(
+                        "jukebox song comparator_output out of range",
+                    ));
+                }
+                Ok(InlineJukeboxSong {
+                    sound_event,
+                    description,
+                    length_in_seconds_bits,
+                    comparator_output,
+                })
+            })?;
+            EitherHolder::Direct(holder)
+        } else {
+            EitherHolder::Key(r.read_id()?)
+        };
+        let show_in_tooltip = r.read_bool()?;
+        Ok(JukeboxPlayable {
+            song,
+            show_in_tooltip,
+        })
+    }
+
+    fn encode_jukebox_playable(
+        &self,
+        jb: &JukeboxPlayable,
+        w: &mut ComponentWireWriter,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<()> {
+        match &jb.song {
+            EitherHolder::Direct(holder) => {
+                w.write_bool(true)?;
+                self.encode_holder_or_inline(REGISTRY_JUKEBOX_SONG, holder, w, |s, w| {
+                    if !f32::from_bits(s.length_in_seconds_bits).is_finite()
+                        || f32::from_bits(s.length_in_seconds_bits) <= 0.0
+                    {
+                        return Err(Error::Invalid("jukebox song length must be positive"));
+                    }
+                    if !(0..=15).contains(&s.comparator_output) {
+                        return Err(Error::Invalid(
+                            "jukebox song comparator_output out of range",
+                        ));
+                    }
+                    self.encode_sound_event_holder(&s.sound_event, w)?;
+                    s.description.validate_text_component_envelope()?;
+                    encode_nbt_value(&s.description, w, nbt_budget)?;
+                    w.write_f32_finite(s.length_in_seconds_bits)?;
+                    w.write_varint(s.comparator_output)
+                })?;
+            }
+            EitherHolder::Key(id) => {
+                w.write_bool(false)?;
+                w.write_id(id)?;
+            }
+        }
+        w.write_bool(jb.show_in_tooltip)
+    }
+
+    fn decode_recipes(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<Vec<Id>> {
+        match decode_nbt_value(r, nbt_budget)? {
+            ItemNbt::List {
+                element_type,
+                values,
+            } => {
+                if values.len() > self.limits.max_list_elements {
+                    return Err(Error::Limit("recipes component length"));
+                }
+                if values.is_empty() && (element_type == 0 || element_type == 8) {
+                    return Ok(Vec::new());
+                }
+                if element_type != 8 {
+                    return Err(Error::Invalid("recipes component must be NBT string list"));
+                }
+                let mut ids = Vec::with_capacity(values.len());
+                for v in values {
+                    match v {
+                        ItemNbt::String(s) => {
+                            let utf8 = s.to_utf8_string().ok_or(Error::Utf8)?;
+                            ids.push(Id::parse(&utf8)?);
+                        }
+                        _ => {
+                            return Err(Error::Invalid(
+                                "recipes component element must be NBT string",
+                            ));
+                        }
+                    }
+                }
+                Ok(ids)
+            }
+            _ => Err(Error::Invalid("recipes component must be an NBT list")),
+        }
+    }
+
+    fn encode_recipes(
+        &self,
+        recipes: &[Id],
+        w: &mut ComponentWireWriter,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<()> {
+        if recipes.len() > self.limits.max_list_elements {
+            return Err(Error::Limit("recipes component length"));
+        }
+        let nbt = if recipes.is_empty() {
+            ItemNbt::List {
+                element_type: 0,
+                values: Vec::new(),
+            }
+        } else {
+            let mut values = Vec::with_capacity(recipes.len());
+            for id in recipes {
+                values.push(ItemNbt::String(ItemNbtString::from_utf8(id.as_str())?));
+            }
+            ItemNbt::List {
+                element_type: 8,
+                values,
+            }
+        };
+        encode_nbt_value(&nbt, w, nbt_budget)
+    }
+
+    fn decode_lodestone_tracker(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+    ) -> Result<LodestoneTracker> {
+        let target = if r.read_bool()? {
+            let dimension = r.read_id()?;
+            let packed_pos = r.read_i64()?;
+            Some(GlobalPos {
+                dimension,
+                packed_pos,
+            })
+        } else {
+            None
+        };
+        let tracked = r.read_bool()?;
+        Ok(LodestoneTracker { target, tracked })
+    }
+
+    fn encode_lodestone_tracker(
+        &self,
+        tracker: &LodestoneTracker,
+        w: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        match &tracker.target {
+            Some(pos) => {
+                w.write_bool(true)?;
+                w.write_id(&pos.dimension)?;
+                w.write_i64(pos.packed_pos)?;
+            }
+            None => w.write_bool(false)?,
+        }
+        w.write_bool(tracker.tracked)
+    }
+
+    fn decode_firework_explosion(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+    ) -> Result<FireworkExplosion> {
+        let shape = FireworkShape::from_ordinal(r.read_varint()?)?;
+        let color_count = r.read_count(self.limits.max_list_elements)?;
+        let mut colors = Vec::with_capacity(color_count);
+        for _ in 0..color_count {
+            colors.push(r.read_i32()?);
+        }
+        let fade_count = r.read_count(self.limits.max_list_elements)?;
+        let mut fade_colors = Vec::with_capacity(fade_count);
+        for _ in 0..fade_count {
+            fade_colors.push(r.read_i32()?);
+        }
+        let has_trail = r.read_bool()?;
+        let has_twinkle = r.read_bool()?;
+        Ok(FireworkExplosion {
+            shape,
+            colors,
+            fade_colors,
+            has_trail,
+            has_twinkle,
+        })
+    }
+
+    fn encode_firework_explosion(
+        &self,
+        expl: &FireworkExplosion,
+        w: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        w.write_varint(expl.shape as i32)?;
+        w.write_count(expl.colors.len(), self.limits.max_list_elements)?;
+        for c in &expl.colors {
+            w.write_i32(*c)?;
+        }
+        w.write_count(expl.fade_colors.len(), self.limits.max_list_elements)?;
+        for c in &expl.fade_colors {
+            w.write_i32(*c)?;
+        }
+        w.write_bool(expl.has_trail)?;
+        w.write_bool(expl.has_twinkle)
+    }
+
+    fn decode_fireworks(&self, r: &mut ComponentWireReader<'_>) -> Result<Fireworks> {
+        let flight_duration = r.read_varint()?;
+        if !(0..=255).contains(&flight_duration) {
+            return Err(Error::Invalid("fireworks flight_duration out of range"));
+        }
+        let max_expl = MAX_FIREWORK_EXPLOSIONS.min(self.limits.max_list_elements);
+        let count = r.read_count(max_expl)?;
+        let mut explosions = Vec::with_capacity(count);
+        for _ in 0..count {
+            explosions.push(self.decode_firework_explosion(r)?);
+        }
+        Ok(Fireworks {
+            flight_duration,
+            explosions,
+        })
+    }
+
+    fn encode_fireworks(&self, fw: &Fireworks, w: &mut ComponentWireWriter) -> Result<()> {
+        if !(0..=255).contains(&fw.flight_duration) {
+            return Err(Error::Invalid("fireworks flight_duration out of range"));
+        }
+        let max_expl = MAX_FIREWORK_EXPLOSIONS.min(self.limits.max_list_elements);
+        w.write_varint(fw.flight_duration)?;
+        w.write_count(fw.explosions.len(), max_expl)?;
+        for expl in &fw.explosions {
+            self.encode_firework_explosion(expl, w)?;
+        }
+        Ok(())
+    }
+
+    fn decode_profile(&self, r: &mut ComponentWireReader<'_>) -> Result<ResolvableProfile> {
+        let name = if r.read_bool()? {
+            Some(r.read_string(MAX_PROFILE_NAME_BYTES)?)
+        } else {
+            None
+        };
+        let id = if r.read_bool()? {
+            Some(r.read_exact::<16>()?)
+        } else {
+            None
+        };
+        let prop_count = r.read_count(self.limits.max_list_elements)?;
+        let mut properties = Vec::with_capacity(prop_count);
+        for _ in 0..prop_count {
+            let prop_name = r.read_string(MAX_COMPONENT_STRING_BYTES)?;
+            let value = r.read_string(MAX_NBT_STRING_BYTES)?;
+            let signature = if r.read_bool()? {
+                Some(r.read_string(MAX_NBT_STRING_BYTES)?)
+            } else {
+                None
+            };
+            properties.push(ProfileProperty {
+                name: prop_name,
+                value,
+                signature,
+            });
+        }
+        Ok(ResolvableProfile {
+            name,
+            id,
+            properties,
+        })
+    }
+
+    fn encode_profile(
+        &self,
+        profile: &ResolvableProfile,
+        w: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        match &profile.name {
+            Some(n) => {
+                w.write_bool(true)?;
+                w.write_string(n, MAX_PROFILE_NAME_BYTES)?;
+            }
+            None => w.write_bool(false)?,
+        }
+        match &profile.id {
+            Some(uuid) => {
+                w.write_bool(true)?;
+                w.write_slice(uuid)?;
+            }
+            None => w.write_bool(false)?,
+        }
+        w.write_count(profile.properties.len(), self.limits.max_list_elements)?;
+        for prop in &profile.properties {
+            w.write_string(&prop.name, MAX_COMPONENT_STRING_BYTES)?;
+            w.write_string(&prop.value, MAX_NBT_STRING_BYTES)?;
+            match &prop.signature {
+                Some(sig) => {
+                    w.write_bool(true)?;
+                    w.write_string(sig, MAX_NBT_STRING_BYTES)?;
+                }
+                None => w.write_bool(false)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_banner_patterns(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+    ) -> Result<Vec<BannerPatternLayer>> {
+        let count = r.read_count(self.limits.max_list_elements)?;
+        let mut layers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let pattern = self.decode_holder_or_inline(REGISTRY_BANNER_PATTERN, r, |r| {
+                let asset_id = r.read_id()?;
+                let translation_key = r.read_string(MAX_COMPONENT_STRING_BYTES)?;
+                Ok(InlineBannerPattern {
+                    asset_id,
+                    translation_key,
+                })
+            })?;
+            let color = DyeColor::from_ordinal(r.read_varint()?)?;
+            layers.push(BannerPatternLayer { pattern, color });
+        }
+        Ok(layers)
+    }
+
+    fn encode_banner_patterns(
+        &self,
+        layers: &[BannerPatternLayer],
+        w: &mut ComponentWireWriter,
+    ) -> Result<()> {
+        w.write_count(layers.len(), self.limits.max_list_elements)?;
+        for layer in layers {
+            self.encode_holder_or_inline(REGISTRY_BANNER_PATTERN, &layer.pattern, w, |p, w| {
+                w.write_id(&p.asset_id)?;
+                w.write_string(&p.translation_key, MAX_COMPONENT_STRING_BYTES)
+            })?;
+            w.write_varint(layer.color as i32)?;
+        }
+        Ok(())
+    }
+
+    fn decode_bees(
+        &self,
+        r: &mut ComponentWireReader<'_>,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<Vec<BeeOccupant>> {
+        let count = r.read_count(self.limits.max_list_elements)?;
+        let mut bees = Vec::with_capacity(count);
+        for _ in 0..count {
+            let entity_data = decode_nbt_compound(r, nbt_budget)?;
+            let ticks_in_hive = r.read_varint()?;
+            let min_ticks_in_hive = r.read_varint()?;
+            if ticks_in_hive < 0 || min_ticks_in_hive < 0 {
+                return Err(Error::Invalid("bee hive tick counts must be non-negative"));
+            }
+            bees.push(BeeOccupant {
+                entity_data,
+                ticks_in_hive,
+                min_ticks_in_hive,
+            });
+        }
+        Ok(bees)
+    }
+
+    fn encode_bees(
+        &self,
+        bees: &[BeeOccupant],
+        w: &mut ComponentWireWriter,
+        nbt_budget: &mut NbtBudget,
+    ) -> Result<()> {
+        w.write_count(bees.len(), self.limits.max_list_elements)?;
+        for bee in bees {
+            if bee.ticks_in_hive < 0 || bee.min_ticks_in_hive < 0 {
+                return Err(Error::Invalid("bee hive tick counts must be non-negative"));
+            }
+            encode_nbt_compound(&bee.entity_data, w, nbt_budget)?;
+            w.write_varint(bee.ticks_in_hive)?;
+            w.write_varint(bee.min_ticks_in_hive)?;
+        }
+        Ok(())
     }
 }
 
@@ -2613,13 +4072,15 @@ impl NbtBudget {
     }
 }
 
-fn decode_nbt_compound(r: &mut ComponentWireReader<'_>) -> Result<Vec<(ItemNbtString, ItemNbt)>> {
+fn decode_nbt_compound(
+    r: &mut ComponentWireReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<Vec<(ItemNbtString, ItemNbt)>> {
     let tag_type = r.read_u8()?;
     if tag_type != 10 {
         return Err(Error::Invalid("expected network NBT compound root"));
     }
-    let mut budget = NbtBudget::default();
-    match decode_nbt_payload(r, 10, 1, &mut budget)? {
+    match decode_nbt_payload(r, 10, 1, budget)? {
         ItemNbt::Compound(entries) => Ok(entries),
         _ => Err(Error::Invalid("expected network NBT compound root")),
     }
@@ -2628,22 +4089,24 @@ fn decode_nbt_compound(r: &mut ComponentWireReader<'_>) -> Result<Vec<(ItemNbtSt
 fn encode_nbt_compound(
     entries: &[(ItemNbtString, ItemNbt)],
     w: &mut ComponentWireWriter,
+    budget: &mut NbtBudget,
 ) -> Result<()> {
-    let mut budget = NbtBudget::default();
     w.write_u8(10)?;
-    encode_nbt_compound_body(entries, w, 1, &mut budget)
+    encode_nbt_compound_body(entries, w, 1, budget)
 }
 
-fn decode_nbt_value(r: &mut ComponentWireReader<'_>) -> Result<ItemNbt> {
+fn decode_nbt_value(r: &mut ComponentWireReader<'_>, budget: &mut NbtBudget) -> Result<ItemNbt> {
     let tag_type = r.read_u8()?;
-    let mut budget = NbtBudget::default();
-    decode_nbt_payload(r, tag_type, 1, &mut budget)
+    decode_nbt_payload(r, tag_type, 1, budget)
 }
 
-fn encode_nbt_value(value: &ItemNbt, w: &mut ComponentWireWriter) -> Result<()> {
-    let mut budget = NbtBudget::default();
+fn encode_nbt_value(
+    value: &ItemNbt,
+    w: &mut ComponentWireWriter,
+    budget: &mut NbtBudget,
+) -> Result<()> {
     w.write_u8(value.tag_type())?;
-    encode_nbt_payload(value, w, 1, &mut budget)
+    encode_nbt_payload(value, w, 1, budget)
 }
 
 fn decode_nbt_string(

@@ -6,17 +6,24 @@ use horizon_neoforge_compat::{
         PublishedRegistryTable, SupportedContentInventory, SupportedRegistrySpec,
     },
     items::{
-        AdventureModePredicate, AttributeModifierEntry, AttributeOperation, BlockPredicate,
-        ComponentWireReader, ComponentWireWriter, ContainerClick, ContainerClickType,
-        ContainerSetContent, CustomComponentCodec, CustomComponentRegistry, CustomComponentValue,
-        DataComponentEntry, DataComponentPatch, DataComponentValue, EnchantmentMap,
-        EquipmentSlotGroup, FoodProperties, HolderSet, ItemAttributeModifiers, ItemCodecLimits,
-        ItemEndpointHandle, ItemNbt, ItemNbtString, ItemRarity, ItemRegistryLookup,
-        ItemSemanticTranslator, ItemStack, LocalRegistryRef, MobEffectDetails, MobEffectInstance,
-        NonEmptyItemStack, PossibleEffect, PotionContents, SetCreativeModeSlot,
-        StatePropertyMatcher, ToolProperties, ToolRule, BUILTIN_DATA_COMPONENTS,
-        REGISTRY_ATTRIBUTE, REGISTRY_BLOCK, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT,
-        REGISTRY_ITEM, REGISTRY_MOB_EFFECT, REGISTRY_POTION,
+        AdventureModePredicate, ArmorTrim, AttributeModifierEntry, AttributeOperation,
+        BannerPatternLayer, BeeOccupant, BlockPredicate, ComponentWireReader, ComponentWireWriter,
+        ContainerClick, ContainerClickType, ContainerSetContent, CustomComponentCodec,
+        CustomComponentContext, CustomComponentRegistry, CustomComponentValue, DataComponentEntry,
+        DataComponentPatch, DataComponentValue, DyeColor, EitherHolder, EnchantmentMap,
+        EquipmentSlotGroup, FilterableComponent, FilterableText, FireworkExplosion, FireworkShape,
+        Fireworks, FoodProperties, GlobalPos, HolderOrInline, HolderSet, InlineBannerPattern,
+        InlineInstrument, InlineJukeboxSong, InlineSoundEvent, InlineTrimMaterial,
+        InlineTrimPattern, ItemAttributeModifiers, ItemCodecLimits, ItemEndpointHandle, ItemNbt,
+        ItemNbtString, ItemRarity, ItemRegistryLookup, ItemSemanticTranslator, ItemStack,
+        JukeboxPlayable, LocalRegistryRef, LodestoneTracker, MapPostProcessing, MobEffectDetails,
+        MobEffectInstance, NonEmptyItemStack, PossibleEffect, PotionContents, ProfileProperty,
+        ResolvableProfile, SetCreativeModeSlot, StatePropertyMatcher, SuspiciousStewEffect,
+        ToolProperties, ToolRule, WritableBookContent, WrittenBookContent, BUILTIN_DATA_COMPONENTS,
+        REGISTRY_ARMOR_MATERIAL, REGISTRY_ATTRIBUTE, REGISTRY_BANNER_PATTERN, REGISTRY_BLOCK,
+        REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENCHANTMENT, REGISTRY_INSTRUMENT, REGISTRY_ITEM,
+        REGISTRY_JUKEBOX_SONG, REGISTRY_MOB_EFFECT, REGISTRY_POTION, REGISTRY_SOUND_EVENT,
+        REGISTRY_TRIM_MATERIAL, REGISTRY_TRIM_PATTERN,
     },
     registry::Snapshot,
     registry_sync::RegistrySyncHost,
@@ -107,6 +114,8 @@ struct PublishedFixture {
     handles: Vec<ItemEndpointHandle>,
     server_ids: BTreeMap<(&'static str, &'static str), i32>,
     local_ids: BTreeMap<(&'static str, &'static str), u32>,
+    specs: Vec<SupportedRegistrySpec>,
+    snapshots: BTreeMap<Id, Snapshot>,
 }
 
 impl PublishedFixture {
@@ -249,12 +258,59 @@ impl PublishedFixture {
                 ContentDomain::Custom(Id::parse(REGISTRY_ATTRIBUTE).unwrap()),
                 attributes,
             );
+            add_reg(
+                REGISTRY_TRIM_MATERIAL,
+                ContentDomain::Custom(Id::parse(REGISTRY_TRIM_MATERIAL).unwrap()),
+                &[
+                    ("minecraft:amethyst", 80, 8001),
+                    ("minecraft:gold", 81, 8002),
+                ],
+            );
+            add_reg(
+                REGISTRY_TRIM_PATTERN,
+                ContentDomain::Custom(Id::parse(REGISTRY_TRIM_PATTERN).unwrap()),
+                &[("minecraft:spire", 82, 8101), ("minecraft:ward", 83, 8102)],
+            );
+            add_reg(
+                REGISTRY_ARMOR_MATERIAL,
+                ContentDomain::Custom(Id::parse(REGISTRY_ARMOR_MATERIAL).unwrap()),
+                &[
+                    ("minecraft:diamond", 84, 8201),
+                    ("minecraft:netherite", 85, 8202),
+                ],
+            );
+            add_reg(
+                REGISTRY_INSTRUMENT,
+                ContentDomain::Custom(Id::parse(REGISTRY_INSTRUMENT).unwrap()),
+                &[("minecraft:ponder_goat_horn", 86, 8301)],
+            );
+            add_reg(
+                REGISTRY_SOUND_EVENT,
+                ContentDomain::Custom(Id::parse(REGISTRY_SOUND_EVENT).unwrap()),
+                &[
+                    ("minecraft:item.goat_horn.sound.0", 87, 8401),
+                    ("minecraft:music_disc.13", 88, 8402),
+                ],
+            );
+            add_reg(
+                REGISTRY_JUKEBOX_SONG,
+                ContentDomain::Custom(Id::parse(REGISTRY_JUKEBOX_SONG).unwrap()),
+                &[("minecraft:13", 89, 8501)],
+            );
+            add_reg(
+                REGISTRY_BANNER_PATTERN,
+                ContentDomain::Custom(Id::parse(REGISTRY_BANNER_PATTERN).unwrap()),
+                &[
+                    ("minecraft:creeper", 90, 8601),
+                    ("minecraft:skull", 91, 8602),
+                ],
+            );
         }
 
         let inventory = SupportedContentInventory::new(
             lifetime.clone(),
             ContentTransactionLimits::default(),
-            specs,
+            specs.clone(),
         )
         .expect("inventory");
 
@@ -268,6 +324,8 @@ impl PublishedFixture {
             handles,
             server_ids,
             local_ids,
+            specs,
+            snapshots,
         }
     }
 
@@ -321,7 +379,7 @@ impl CustomComponentCodec for CreateFilterSpecCodec {
     fn decode_inbound(
         &self,
         reader: &mut ComponentWireReader<'_>,
-        lookup: &dyn ItemRegistryLookup,
+        lookup: &mut CustomComponentContext<'_, '_>,
     ) -> Result<CustomComponentValue> {
         let server_item = reader.read_varint()?;
         let server_block = reader.read_varint()?;
@@ -334,17 +392,14 @@ impl CustomComponentCodec for CreateFilterSpecCodec {
         payload.extend_from_slice(&local_item.local_id.to_be_bytes());
         payload.extend_from_slice(&local_block.local_id.to_be_bytes());
         payload.push(u8::from(match_nbt));
-        Ok(CustomComponentValue {
-            component_id: self.id.clone(),
-            local_payload: payload,
-        })
+        Ok(CustomComponentValue::new(self.id.clone(), payload))
     }
 
     fn encode_outbound(
         &self,
         value: &CustomComponentValue,
         writer: &mut ComponentWireWriter,
-        lookup: &dyn ItemRegistryLookup,
+        lookup: &mut CustomComponentContext<'_, '_>,
     ) -> Result<()> {
         if value.local_payload.len() != 9 {
             return Err(Error::Invalid("create:filter_spec payload length"));
@@ -912,7 +967,7 @@ fn custom_modded_component_codec_round_trips_and_unregistered_fails_closed() {
         fn decode_inbound(
             &self,
             _: &mut ComponentWireReader<'_>,
-            _: &dyn ItemRegistryLookup,
+            _: &mut CustomComponentContext<'_, '_>,
         ) -> Result<CustomComponentValue> {
             unreachable!()
         }
@@ -920,7 +975,7 @@ fn custom_modded_component_codec_round_trips_and_unregistered_fails_closed() {
             &self,
             _: &CustomComponentValue,
             _: &mut ComponentWireWriter,
-            _: &dyn ItemRegistryLookup,
+            _: &mut CustomComponentContext<'_, '_>,
         ) -> Result<()> {
             unreachable!()
         }
@@ -1652,5 +1707,625 @@ fn total_stack_budget_prevents_wide_container_amplification() {
     assert!(matches!(
         tr.encode_outbound_item_stack(&wide),
         Err(Error::Limit("item total stacks"))
+    ));
+}
+
+#[test]
+fn all_57_mc_1_21_1_builtin_components_round_trip_including_newly_added_and_intangible_nbt() {
+    assert_eq!(BUILTIN_DATA_COMPONENTS.len(), 57);
+    let fx = PublishedFixture::build(true, &[]);
+    let tr = fx.translator(CustomComponentRegistry::new());
+
+    // Verify minecraft:intangible_projectile encodes as empty NBT compound (0x0a 0x00)
+    let mut raw_intangible = RawWire::default();
+    raw_intangible
+        .varint(1)
+        .varint(fx.server_id(REGISTRY_ITEM, "minecraft:arrow"))
+        .varint(1)
+        .varint(0)
+        .varint(fx.server_id(
+            REGISTRY_DATA_COMPONENT_TYPE,
+            "minecraft:intangible_projectile",
+        ))
+        .u8(10)
+        .u8(0);
+    let intangible_wire = raw_intangible.into_vec();
+    let decoded_intangible = tr
+        .decode_inbound_item_stack(&intangible_wire)
+        .expect("decode intangible_projectile");
+    assert_eq!(
+        tr.encode_outbound_item_stack(&decoded_intangible).unwrap(),
+        intangible_wire
+    );
+
+    // Non-empty NBT compound for intangible_projectile must fail closed
+    let mut bad_intangible = RawWire::default();
+    bad_intangible
+        .varint(1)
+        .varint(fx.server_id(REGISTRY_ITEM, "minecraft:arrow"))
+        .varint(1)
+        .varint(0)
+        .varint(fx.server_id(
+            REGISTRY_DATA_COMPONENT_TYPE,
+            "minecraft:intangible_projectile",
+        ))
+        .u8(10)
+        .u8(1)
+        .nbt_string_raw("x")
+        .u8(1)
+        .u8(0);
+    assert!(matches!(
+        tr.decode_inbound_item_stack(&bad_intangible.into_vec()),
+        Err(Error::Invalid(_))
+    ));
+
+    // Round-trip all 20 newly added vanilla MC 1.21.1 components (refs + inline variants)
+    let new_components: Vec<(&str, DataComponentValue)> = vec![
+        (
+            "minecraft:map_decorations",
+            DataComponentValue::MapDecorations(vec![(
+                ItemNbtString::from_utf8("marker").unwrap(),
+                ItemNbt::Compound(vec![(
+                    ItemNbtString::from_utf8("type").unwrap(),
+                    ItemNbt::String(ItemNbtString::from_utf8("minecraft:mansion").unwrap()),
+                )]),
+            )]),
+        ),
+        (
+            "minecraft:map_post_processing",
+            DataComponentValue::MapPostProcessing(MapPostProcessing::Scale),
+        ),
+        (
+            "minecraft:suspicious_stew_effects",
+            DataComponentValue::SuspiciousStewEffects(vec![SuspiciousStewEffect {
+                effect: fx.local_ref(REGISTRY_MOB_EFFECT, "minecraft:regeneration"),
+                duration: 160,
+            }]),
+        ),
+        (
+            "minecraft:writable_book_content",
+            DataComponentValue::WritableBookContent(WritableBookContent {
+                pages: vec![FilterableText {
+                    raw: "Page 1".into(),
+                    filtered: Some("Page 1".into()),
+                }],
+            }),
+        ),
+        (
+            "minecraft:written_book_content",
+            DataComponentValue::WrittenBookContent(WrittenBookContent {
+                title: FilterableText {
+                    raw: "Guide".into(),
+                    filtered: None,
+                },
+                author: "Alex".into(),
+                generation: 1,
+                pages: vec![FilterableComponent {
+                    raw: ItemNbt::String(ItemNbtString::from_utf8("Hello").unwrap()),
+                    filtered: Some(ItemNbt::String(ItemNbtString::from_utf8("Hello").unwrap())),
+                }],
+                resolved: true,
+            }),
+        ),
+        (
+            "minecraft:trim",
+            DataComponentValue::Trim(ArmorTrim {
+                material: HolderOrInline::Reference(
+                    fx.local_ref(REGISTRY_TRIM_MATERIAL, "minecraft:amethyst"),
+                ),
+                pattern: HolderOrInline::Inline(InlineTrimPattern {
+                    asset_id: Id::parse("minecraft:spire").unwrap(),
+                    template_item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+                    description: ItemNbt::String(ItemNbtString::from_utf8("Spire").unwrap()),
+                    decal: false,
+                }),
+                show_in_tooltip: true,
+            }),
+        ),
+        (
+            "minecraft:debug_stick_state",
+            DataComponentValue::DebugStickState(vec![(
+                ItemNbtString::from_utf8("minecraft:stone").unwrap(),
+                ItemNbt::String(ItemNbtString::from_utf8("facing").unwrap()),
+            )]),
+        ),
+        (
+            "minecraft:instrument",
+            DataComponentValue::Instrument(HolderOrInline::Inline(InlineInstrument {
+                sound_event: HolderOrInline::Reference(
+                    fx.local_ref(REGISTRY_SOUND_EVENT, "minecraft:item.goat_horn.sound.0"),
+                ),
+                use_duration: 140,
+                range_bits: 256.0_f32.to_bits(),
+            })),
+        ),
+        (
+            "minecraft:jukebox_playable",
+            DataComponentValue::JukeboxPlayable(JukeboxPlayable {
+                song: EitherHolder::Direct(HolderOrInline::Inline(InlineJukeboxSong {
+                    sound_event: HolderOrInline::Inline(InlineSoundEvent {
+                        location: Id::parse("minecraft:music_disc.13").unwrap(),
+                        fixed_range_bits: Some(64.0_f32.to_bits()),
+                    }),
+                    description: ItemNbt::String(ItemNbtString::from_utf8("13").unwrap()),
+                    length_in_seconds_bits: 178.0_f32.to_bits(),
+                    comparator_output: 1,
+                })),
+                show_in_tooltip: true,
+            }),
+        ),
+        (
+            "minecraft:recipes",
+            DataComponentValue::Recipes(vec![
+                Id::parse("minecraft:oak_planks").unwrap(),
+                Id::parse("create:brass_casing").unwrap(),
+            ]),
+        ),
+        (
+            "minecraft:lodestone_tracker",
+            DataComponentValue::LodestoneTracker(LodestoneTracker {
+                target: Some(GlobalPos {
+                    dimension: Id::parse("minecraft:overworld").unwrap(),
+                    packed_pos: 0x0123_4567_89ab_cdef_u64 as i64,
+                }),
+                tracked: true,
+            }),
+        ),
+        (
+            "minecraft:firework_explosion",
+            DataComponentValue::FireworkExplosion(FireworkExplosion {
+                shape: FireworkShape::Star,
+                colors: vec![0xff0000, 0x00ff00],
+                fade_colors: vec![0x0000ff],
+                has_trail: true,
+                has_twinkle: false,
+            }),
+        ),
+        (
+            "minecraft:fireworks",
+            DataComponentValue::Fireworks(Fireworks {
+                flight_duration: 2,
+                explosions: vec![FireworkExplosion {
+                    shape: FireworkShape::Burst,
+                    colors: vec![0xffffff],
+                    fade_colors: vec![],
+                    has_trail: false,
+                    has_twinkle: true,
+                }],
+            }),
+        ),
+        (
+            "minecraft:profile",
+            DataComponentValue::Profile(ResolvableProfile {
+                name: Some("Steve".into()),
+                id: Some([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+                properties: vec![ProfileProperty {
+                    name: "textures".into(),
+                    value: "e30=".into(),
+                    signature: Some("sig".into()),
+                }],
+            }),
+        ),
+        (
+            "minecraft:note_block_sound",
+            DataComponentValue::NoteBlockSound(
+                Id::parse("minecraft:entity.creeper.primed").unwrap(),
+            ),
+        ),
+        (
+            "minecraft:banner_patterns",
+            DataComponentValue::BannerPatterns(vec![
+                BannerPatternLayer {
+                    pattern: HolderOrInline::Reference(
+                        fx.local_ref(REGISTRY_BANNER_PATTERN, "minecraft:creeper"),
+                    ),
+                    color: DyeColor::Lime,
+                },
+                BannerPatternLayer {
+                    pattern: HolderOrInline::Inline(InlineBannerPattern {
+                        asset_id: Id::parse("minecraft:skull").unwrap(),
+                        translation_key: "block.minecraft.banner.skull".into(),
+                    }),
+                    color: DyeColor::Black,
+                },
+            ]),
+        ),
+        (
+            "minecraft:base_color",
+            DataComponentValue::BaseColor(DyeColor::Cyan),
+        ),
+        (
+            "minecraft:bees",
+            DataComponentValue::Bees(vec![BeeOccupant {
+                entity_data: vec![(
+                    ItemNbtString::from_utf8("id").unwrap(),
+                    ItemNbt::String(ItemNbtString::from_utf8("minecraft:bee").unwrap()),
+                )],
+                ticks_in_hive: 120,
+                min_ticks_in_hive: 2400,
+            }]),
+        ),
+        (
+            "minecraft:lock",
+            DataComponentValue::Lock(ItemNbtString::from_utf8("secret-key").unwrap()),
+        ),
+        (
+            "minecraft:container_loot",
+            DataComponentValue::ContainerLoot(vec![(
+                ItemNbtString::from_utf8("loot_table").unwrap(),
+                ItemNbt::String(
+                    ItemNbtString::from_utf8("minecraft:chests/simple_dungeon").unwrap(),
+                ),
+            )]),
+        ),
+    ];
+
+    let stack = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: new_components
+                .into_iter()
+                .map(|(cid, value)| DataComponentEntry {
+                    component_type: fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, cid),
+                    value,
+                })
+                .collect(),
+            removed: vec![],
+        },
+    });
+    let wire = tr
+        .encode_outbound_item_stack(&stack)
+        .expect("encode all 20 new components");
+    let decoded = tr
+        .decode_inbound_item_stack(&wire)
+        .expect("decode all 20 new components");
+    assert_eq!(decoded, stack);
+
+    // Also test inline TrimMaterial + Key JukeboxPlayable + ref Instrument
+    let stack2 = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: vec![
+                DataComponentEntry {
+                    component_type: fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:trim"),
+                    value: DataComponentValue::Trim(ArmorTrim {
+                        material: HolderOrInline::Inline(InlineTrimMaterial {
+                            asset_name: "gold".into(),
+                            ingredient: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+                            item_model_index_bits: 0.6_f32.to_bits(),
+                            override_armor_materials: vec![(
+                                fx.local_ref(REGISTRY_ARMOR_MATERIAL, "minecraft:diamond"),
+                                "gold_darker".into(),
+                            )],
+                            description: ItemNbt::String(ItemNbtString::from_utf8("Gold").unwrap()),
+                        }),
+                        pattern: HolderOrInline::Reference(
+                            fx.local_ref(REGISTRY_TRIM_PATTERN, "minecraft:ward"),
+                        ),
+                        show_in_tooltip: false,
+                    }),
+                },
+                DataComponentEntry {
+                    component_type: fx
+                        .local_ref(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:jukebox_playable"),
+                    value: DataComponentValue::JukeboxPlayable(JukeboxPlayable {
+                        song: EitherHolder::Key(Id::parse("minecraft:13").unwrap()),
+                        show_in_tooltip: false,
+                    }),
+                },
+                DataComponentEntry {
+                    component_type: fx
+                        .local_ref(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:instrument"),
+                    value: DataComponentValue::Instrument(HolderOrInline::Reference(
+                        fx.local_ref(REGISTRY_INSTRUMENT, "minecraft:ponder_goat_horn"),
+                    )),
+                },
+            ],
+            removed: vec![],
+        },
+    });
+    let w2 = tr.encode_outbound_item_stack(&stack2).unwrap();
+    assert_eq!(tr.decode_inbound_item_stack(&w2).unwrap(), stack2);
+}
+
+#[test]
+fn tool_allows_zero_default_mining_speed_but_rejects_negative_and_zero_rule_speed() {
+    let fx = PublishedFixture::build(true, &[]);
+    let tr = fx.translator(CustomComponentRegistry::new());
+
+    let zero_default_tool = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:diamond_sword"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:tool"),
+                value: DataComponentValue::Tool(ToolProperties {
+                    rules: vec![ToolRule {
+                        blocks: HolderSet::Direct(vec![
+                            fx.local_ref(REGISTRY_BLOCK, "minecraft:stone")
+                        ]),
+                        speed_bits: Some(4.0_f32.to_bits()),
+                        correct_for_drops: Some(true),
+                    }],
+                    default_mining_speed_bits: 0.0_f32.to_bits(),
+                    damage_per_block: 1,
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+    let wire = tr
+        .encode_outbound_item_stack(&zero_default_tool)
+        .expect("default_mining_speed == 0.0 must encode");
+    assert_eq!(
+        tr.decode_inbound_item_stack(&wire)
+            .expect("default_mining_speed == 0.0 must decode"),
+        zero_default_tool
+    );
+
+    // Negative default_mining_speed must still fail closed
+    let neg_default_tool = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:diamond_sword"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:tool"),
+                value: DataComponentValue::Tool(ToolProperties {
+                    rules: vec![],
+                    default_mining_speed_bits: (-0.5_f32).to_bits(),
+                    damage_per_block: 1,
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+    assert!(matches!(
+        tr.encode_outbound_item_stack(&neg_default_tool),
+        Err(Error::Invalid(_))
+    ));
+
+    // Zero rule speed (POSITIVE_FLOAT) must still fail closed
+    let zero_rule_tool = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:diamond_sword"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:tool"),
+                value: DataComponentValue::Tool(ToolProperties {
+                    rules: vec![ToolRule {
+                        blocks: HolderSet::Tag(Id::parse("minecraft:mineable/pickaxe").unwrap()),
+                        speed_bits: Some(0.0_f32.to_bits()),
+                        correct_for_drops: None,
+                    }],
+                    default_mining_speed_bits: 0.0_f32.to_bits(),
+                    damage_per_block: 1,
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+    assert!(matches!(
+        tr.encode_outbound_item_stack(&zero_rule_tool),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn custom_component_codec_supports_nested_stacks_nbt_holdersets_and_enforces_shared_budgets() {
+    struct CreateToolboxCodec {
+        id: Id,
+    }
+    impl CustomComponentCodec for CreateToolboxCodec {
+        fn component_id(&self) -> &Id {
+            &self.id
+        }
+        fn decode_inbound(
+            &self,
+            reader: &mut ComponentWireReader<'_>,
+            ctx: &mut CustomComponentContext<'_, '_>,
+        ) -> Result<CustomComponentValue> {
+            let nested = ctx.decode_optional_item_stack(reader)?;
+            let tag = ctx.decode_nbt_compound(reader)?;
+            let blocks = ctx.decode_holder_set(REGISTRY_BLOCK, reader)?;
+            Ok(CustomComponentValue {
+                component_id: self.id.clone(),
+                local_payload: vec![],
+                nested_stacks: vec![nested],
+                nbt_payloads: vec![ItemNbt::Compound(tag)],
+                holder_sets: vec![blocks],
+            })
+        }
+        fn encode_outbound(
+            &self,
+            value: &CustomComponentValue,
+            writer: &mut ComponentWireWriter,
+            ctx: &mut CustomComponentContext<'_, '_>,
+        ) -> Result<()> {
+            if value.nested_stacks.len() != 1
+                || value.nbt_payloads.len() != 1
+                || value.holder_sets.len() != 1
+            {
+                return Err(Error::Invalid("toolbox custom value shape"));
+            }
+            ctx.encode_optional_item_stack(&value.nested_stacks[0], writer)?;
+            let ItemNbt::Compound(entries) = &value.nbt_payloads[0] else {
+                return Err(Error::Invalid("toolbox nbt must be compound"));
+            };
+            ctx.encode_nbt_compound(entries, writer)?;
+            ctx.encode_holder_set(REGISTRY_BLOCK, &value.holder_sets[0], writer)
+        }
+    }
+
+    let fx = PublishedFixture::build(true, &["create:toolbox_data"]);
+    let mut reg = CustomComponentRegistry::new();
+    reg.register(Box::new(CreateToolboxCodec {
+        id: Id::parse("create:toolbox_data").unwrap(),
+    }))
+    .unwrap();
+    let tr = fx.translator(reg.clone());
+
+    let inner = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 4,
+        item: fx.local_ref(REGISTRY_ITEM, "create:brass_hand"),
+        patch: DataComponentPatch::default(),
+    });
+    let outer = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, "create:toolbox_data"),
+                value: DataComponentValue::Custom(CustomComponentValue {
+                    component_id: Id::parse("create:toolbox_data").unwrap(),
+                    local_payload: vec![],
+                    nested_stacks: vec![inner],
+                    nbt_payloads: vec![ItemNbt::Compound(vec![(
+                        ItemNbtString::from_utf8("slot").unwrap(),
+                        ItemNbt::Int(3),
+                    )])],
+                    holder_sets: vec![HolderSet::Direct(vec![
+                        fx.local_ref(REGISTRY_BLOCK, "create:brass_casing")
+                    ])],
+                }),
+            }],
+            removed: vec![],
+        },
+    });
+
+    let wire = tr
+        .encode_outbound_item_stack(&outer)
+        .expect("encode toolbox");
+    let decoded = tr.decode_inbound_item_stack(&wire).expect("decode toolbox");
+    assert_eq!(decoded, outer);
+
+    // Custom component nested stack MUST obey shared max_nesting_depth (cannot bypass budget)
+    let strict_limits = ItemCodecLimits {
+        max_nesting_depth: 1,
+        ..ItemCodecLimits::default()
+    };
+    let strict_tr = ItemSemanticTranslator::from_endpoints(
+        1,
+        fx.lifetime.clone(),
+        strict_limits,
+        fx.handles.clone(),
+        reg,
+    )
+    .unwrap();
+    assert!(matches!(
+        strict_tr.decode_inbound_item_stack(&wire),
+        Err(Error::Limit("item nesting depth"))
+    ));
+}
+
+#[test]
+fn translator_is_send_sync_and_rebinds_epochs_with_negative_container_ids() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CustomComponentRegistry>();
+    assert_send_sync::<ItemSemanticTranslator<'_>>();
+
+    let mut fx = PublishedFixture::build(true, &["create:filter_spec"]);
+    let mut reg = CustomComponentRegistry::new();
+    reg.register(Box::new(CreateFilterSpecCodec::new()))
+        .unwrap();
+    let tr_v1 = fx.translator(reg);
+
+    // Negative container_id (-1 cursor, -2 player inventory) in ContainerSetSlot & ContainerClick
+    let mut raw_cursor = RawWire::default();
+    raw_cursor
+        .u8((-1_i8) as u8)
+        .varint(5)
+        .i16(-1)
+        .varint(1)
+        .varint(fx.server_id(REGISTRY_ITEM, "minecraft:stone"))
+        .varint(0)
+        .varint(0);
+    let slot_pkt = tr_v1
+        .decode_inbound_container_set_slot(&raw_cursor.into_vec())
+        .expect("decode container_id -1");
+    assert_eq!(slot_pkt.container_id, -1);
+
+    let click_wire = tr_v1
+        .encode_outbound_container_click(&ContainerClick {
+            container_id: -2,
+            state_id: 7,
+            slot_num: 0,
+            button_num: 0,
+            click_type: ContainerClickType::Pickup,
+            changed_slots: vec![],
+            carried_item: ItemStack::Empty,
+        })
+        .expect("encode container_id -2");
+    assert_eq!(click_wire[0] as i8, -2);
+
+    // Rotate to epoch 2 / lifetime 2 on the same live ItemEndpointHandles, then rebind translator without rebuilding CustomComponentRegistry
+    let next_lifetime = ContentLifetime::baseline(2, "horizon-items-test").unwrap();
+    fx.host.rotate_lifetime(next_lifetime.clone());
+    let inv2 = SupportedContentInventory::new(
+        next_lifetime.clone(),
+        ContentTransactionLimits::default(),
+        fx.specs.clone(),
+    )
+    .expect("inv2");
+    let consumers2: Vec<Box<dyn ContentPacketPathConsumer>> = fx
+        .handles
+        .iter()
+        .cloned()
+        .map(|h| Box::new(h) as Box<dyn ContentPacketPathConsumer>)
+        .collect();
+    let mut host2 = ContentTransactionHost::new(inv2, consumers2).expect("host2");
+    let staged_v2 = host2
+        .validate_content(2, &fx.snapshots)
+        .expect("validate v2");
+    host2.commit_atomically(2, staged_v2).expect("commit v2");
+
+    let stone = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch::default(),
+    });
+    assert!(tr_v1.encode_outbound_item_stack(&stone).is_err());
+
+    let tr_v2 = tr_v1
+        .rebind_epoch(2, next_lifetime.clone())
+        .expect("rebind endpoint translator");
+    assert_eq!(tr_v2.custom_codecs().len(), 1);
+    let wire_v2 = tr_v2
+        .encode_outbound_item_stack(&stone)
+        .expect("encode on rebound epoch");
+    assert_eq!(tr_v2.decode_inbound_item_stack(&wire_v2).unwrap(), stone);
+
+    // Snapshot rebind also preserves registered custom codecs without reconstruction
+    let snap2 = host2.active_snapshot().expect("published snapshot 2");
+    let tr_snap2 = tr_v2
+        .rebind_snapshot(2, next_lifetime, snap2)
+        .expect("rebind snapshot");
+    assert_eq!(tr_snap2.custom_codecs().len(), 1);
+    assert_eq!(tr_snap2.decode_inbound_item_stack(&wire_v2).unwrap(), stone);
+}
+
+#[test]
+fn shared_nbt_budget_caps_cumulative_strings_across_lore_lines() {
+    let fx = PublishedFixture::build(true, &[]);
+    let tr = fx.translator(CustomComponentRegistry::new());
+
+    // 3 lore lines of 6,000 bytes each = 18,000 bytes > MAX_NBT_TOTAL_STRING_BYTES (16,384),
+    // even though each individual line is under MAX_NBT_STRING_BYTES (8,192).
+    let line = ItemNbt::String(ItemNbtString::from_utf8(&"a".repeat(6_000)).unwrap());
+    let stack = ItemStack::NonEmpty(NonEmptyItemStack {
+        count: 1,
+        item: fx.local_ref(REGISTRY_ITEM, "minecraft:stone"),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: fx.local_ref(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:lore"),
+                value: DataComponentValue::Lore(vec![line.clone(), line.clone(), line]),
+            }],
+            removed: vec![],
+        },
+    });
+    assert!(matches!(
+        tr.encode_outbound_item_stack(&stack),
+        Err(Error::Limit("item NBT string total"))
     ));
 }
