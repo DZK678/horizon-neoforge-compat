@@ -39,6 +39,7 @@ use crate::{
     Error, Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Canonical registry ID for items (`BuiltInRegistries.ITEM`).
@@ -456,6 +457,10 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
         guard.verify_finalized(epoch, publication_id)
+    }
+
+    fn is_builtin_endpoint(&self) -> bool {
+        true
     }
 }
 
@@ -1890,7 +1895,7 @@ pub struct ItemSemanticTranslator<'a> {
     limits: ItemCodecLimits,
     backing: TranslationBacking<'a>,
     custom_codecs: Arc<CustomComponentRegistry>,
-    pinned_publication_id: Option<u64>,
+    pinned_publication_id: AtomicU64,
 }
 
 impl<'a> ItemSemanticTranslator<'a> {
@@ -1955,7 +1960,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             ));
         }
 
-        Ok(Self {
+        let translator = Self {
             epoch,
             lifetime,
             limits,
@@ -1964,8 +1969,14 @@ impl<'a> ItemSemanticTranslator<'a> {
                 outbound: Arc::new(outbound),
             },
             custom_codecs: Arc::new(custom_codecs),
-            pinned_publication_id: None,
-        })
+            pinned_publication_id: AtomicU64::new(0),
+        };
+        if let Ok(pub_id) = translator.live_publication_id() {
+            translator
+                .pinned_publication_id
+                .store(pub_id, Ordering::Release);
+        }
+        Ok(translator)
     }
 
     /// Construct a translator backed by an immutable [`PublishedContentSnapshot`].
@@ -2003,7 +2014,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             limits,
             backing: TranslationBacking::Snapshot(snapshot),
             custom_codecs: Arc::new(custom_codecs),
-            pinned_publication_id: None,
+            pinned_publication_id: AtomicU64::new(snapshot.publication_id()),
         })
     }
 
@@ -2040,7 +2051,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             limits: self.limits,
             backing,
             custom_codecs: Arc::clone(&self.custom_codecs),
-            pinned_publication_id: Some(expected_publication_id),
+            pinned_publication_id: AtomicU64::new(expected_publication_id),
         }
     }
 
@@ -2124,8 +2135,34 @@ impl<'a> ItemSemanticTranslator<'a> {
                         }
                     }
                 }
+                let pinned = self.pinned_publication_id.load(Ordering::Acquire);
+                if pinned != 0 && expected != pinned {
+                    return Err(Error::State(
+                        "item translator active publication does not match pinned publication",
+                    ));
+                }
                 Ok(expected)
             }
+        }
+    }
+
+    fn resolve_pinned_publication(&self) -> Result<u64> {
+        let pinned = self.pinned_publication_id.load(Ordering::Acquire);
+        if pinned != 0 {
+            return Ok(pinned);
+        }
+        let live = self.live_publication_id()?;
+        match self.pinned_publication_id.compare_exchange(
+            0,
+            live,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(live),
+            Err(existing) if existing == live => Ok(existing),
+            Err(_) => Err(Error::State(
+                "item translator publication changed concurrently during initial pin",
+            )),
         }
     }
 
@@ -2151,14 +2188,20 @@ impl<'a> ItemSemanticTranslator<'a> {
                 ));
             }
         };
-        Ok(Self {
+        let translator = Self {
             epoch,
             lifetime,
             limits: self.limits,
             backing,
             custom_codecs: self.custom_codecs.clone(),
-            pinned_publication_id: None,
-        })
+            pinned_publication_id: AtomicU64::new(0),
+        };
+        if let Ok(pub_id) = translator.live_publication_id() {
+            translator
+                .pinned_publication_id
+                .store(pub_id, Ordering::Release);
+        }
+        Ok(translator)
     }
 
     /// Rebind any translator to a new [`PublishedContentSnapshot`], reusing
@@ -4311,21 +4354,18 @@ impl<'a> ItemSemanticTranslator<'a> {
 impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
     fn translate_inbound(&self, registry: &str, server_id: i32) -> Result<LocalRegistryRef> {
         let reg_id = Id::parse(registry)?;
-        let expected_pub = self.pinned_publication_id;
+        let expected_pub = self.resolve_pinned_publication()?;
         match &self.backing {
             TranslationBacking::Endpoints { inbound, .. } => {
                 let handle = inbound
                     .get(&reg_id)
                     .ok_or_else(|| Error::Missing(format!("inbound endpoint {reg_id}")))?;
-                let entry = match expected_pub {
-                    Some(pub_id) => handle.translate_inbound_for_publication(
-                        self.epoch,
-                        &self.lifetime,
-                        pub_id,
-                        server_id,
-                    )?,
-                    None => handle.translate_inbound(self.epoch, &self.lifetime, server_id)?,
-                };
+                let entry = handle.translate_inbound_for_publication(
+                    self.epoch,
+                    &self.lifetime,
+                    expected_pub,
+                    server_id,
+                )?;
                 Ok(LocalRegistryRef::from_entry(&entry))
             }
             TranslationBacking::Snapshot(snapshot) => {
@@ -4335,12 +4375,10 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State("snapshot epoch or lifetime mismatch"));
                 }
-                if let Some(pub_id) = expected_pub {
-                    if snapshot.publication_id() != pub_id {
-                        return Err(Error::State(
-                            "item translator snapshot publication mismatch",
-                        ));
-                    }
+                if snapshot.publication_id() != expected_pub {
+                    return Err(Error::State(
+                        "item translator snapshot publication mismatch",
+                    ));
                 }
                 let entry = snapshot.translate_inbound(&reg_id, server_id)?;
                 Ok(LocalRegistryRef::from_entry(entry))
@@ -4350,23 +4388,18 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
 
     fn translate_outbound(&self, registry: &str, local: &LocalRegistryRef) -> Result<i32> {
         let reg_id = Id::parse(registry)?;
-        let expected_pub = self.pinned_publication_id;
+        let expected_pub = self.resolve_pinned_publication()?;
         let entry = match &self.backing {
             TranslationBacking::Endpoints { outbound, .. } => {
                 let handle = outbound
                     .get(&reg_id)
                     .ok_or_else(|| Error::Missing(format!("outbound endpoint {reg_id}")))?;
-                match expected_pub {
-                    Some(pub_id) => handle.translate_outbound_for_publication(
-                        self.epoch,
-                        &self.lifetime,
-                        pub_id,
-                        local.local_id,
-                    )?,
-                    None => {
-                        handle.translate_outbound(self.epoch, &self.lifetime, local.local_id)?
-                    }
-                }
+                handle.translate_outbound_for_publication(
+                    self.epoch,
+                    &self.lifetime,
+                    expected_pub,
+                    local.local_id,
+                )?
             }
             TranslationBacking::Snapshot(snapshot) => {
                 if snapshot.is_revoked() {
@@ -4375,12 +4408,10 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State("snapshot epoch or lifetime mismatch"));
                 }
-                if let Some(pub_id) = expected_pub {
-                    if snapshot.publication_id() != pub_id {
-                        return Err(Error::State(
-                            "item translator snapshot publication mismatch",
-                        ));
-                    }
+                if snapshot.publication_id() != expected_pub {
+                    return Err(Error::State(
+                        "item translator snapshot publication mismatch",
+                    ));
                 }
                 snapshot
                     .translate_outbound(&reg_id, local.local_id)?

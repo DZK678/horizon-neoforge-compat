@@ -979,6 +979,15 @@ pub trait ContentPacketPathConsumer {
     /// cannot silently compile without implementing an explicit verification
     /// contract.
     fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()>;
+
+    /// Internal marker distinguishing crate-provided host endpoints from custom
+    /// consumer wrappers so [`ContentTransactionHost::commit_atomically`] can
+    /// run all custom `verify_finalized` callbacks before performing final
+    /// built-in endpoint health checks immediately prior to publication.
+    #[doc(hidden)]
+    fn is_builtin_endpoint(&self) -> bool {
+        false
+    }
 }
 
 /// Concrete transactional in-memory packet-path endpoint implementing
@@ -1350,6 +1359,10 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
             ));
         }
         Ok(())
+    }
+
+    fn is_builtin_endpoint(&self) -> bool {
+        true
     }
 }
 
@@ -2080,19 +2093,31 @@ impl RegistrySyncHost for ContentTransactionHost {
             }
         }
         if finalize_panic.is_none() {
-            for path in &finalize_paths {
-                if let Some(consumer) = self.consumers.get(path) {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        consumer.verify_finalized(batch_epoch, publication_id)
-                    })) {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            finalize_err = Some(err);
-                            break;
+            // Run custom consumer `verify_finalized` callbacks first, then
+            // verify all built-in host endpoints last so a custom callback
+            // cannot poison or invalidate a shared built-in endpoint after it
+            // has already been verified.
+            for builtin_pass in [false, true] {
+                if finalize_panic.is_some() || finalize_err.is_some() {
+                    break;
+                }
+                for path in &finalize_paths {
+                    if let Some(consumer) = self.consumers.get(path) {
+                        if consumer.is_builtin_endpoint() != builtin_pass {
+                            continue;
                         }
-                        Err(payload) => {
-                            finalize_panic = Some(payload);
-                            break;
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            consumer.verify_finalized(batch_epoch, publication_id)
+                        })) {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                finalize_err = Some(err);
+                                break;
+                            }
+                            Err(payload) => {
+                                finalize_panic = Some(payload);
+                                break;
+                            }
                         }
                     }
                 }

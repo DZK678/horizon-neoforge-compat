@@ -1354,6 +1354,10 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
             .endpoint(self.slot)
             .verify_finalized(epoch, publication_id)
     }
+
+    fn is_builtin_endpoint(&self) -> bool {
+        true
+    }
 }
 
 /// Decoded / semantic representation of MC 1.21.1 `ClientboundAddEntityPacket`.

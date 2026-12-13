@@ -1436,6 +1436,10 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
         guard.verify_finalized(epoch, publication_id)
     }
+
+    fn is_builtin_endpoint(&self) -> bool {
+        true
+    }
 }
 
 /// Canonical [`PacketPath`] helpers for Step 23 core domains.
@@ -3682,6 +3686,34 @@ impl<'a> RecipesTagsTranslator<'a> {
             .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+        if let Some(origin) = &pkt.decoded_origin {
+            if origin.translator_id != self.translator_id || origin.publication_id != pub_id {
+                return Err(Error::State(
+                    "decoded UpdateRecipesPacket does not belong to this active translator publication",
+                ));
+            }
+            if outbound_membership != origin.decoded_membership {
+                return Err(Error::State(
+                    "decoded UpdateRecipesPacket was modified after decode; construct a new UpdateRecipesPacket to author an outbound recipe set",
+                ));
+            }
+            let matches_latest_inbound = matches!(
+                &state.latest_update,
+                Some(LatestRecipeUpdate::Inbound {
+                    seq,
+                    publication_id,
+                    membership,
+                }) if *seq == origin.update_seq
+                    && *publication_id == pub_id
+                    && membership == &outbound_membership
+            );
+            if !matches_latest_inbound {
+                return Err(Error::State(
+                    "decoded UpdateRecipesPacket has been superseded by a newer recipe update",
+                ));
+            }
+            return Ok(wire);
+        }
         let matches_active_index =
             state
                 .active_membership
@@ -3693,21 +3725,10 @@ impl<'a> RecipesTagsTranslator<'a> {
             state.active_generation = None;
             state.active_membership = None;
         }
-        let preserves_inbound = pkt.decoded_origin.is_some()
-            && matches!(
-                &state.latest_update,
-                Some(LatestRecipeUpdate::Inbound {
-                    publication_id,
-                    membership,
-                    ..
-                }) if *publication_id == pub_id && membership == &outbound_membership
-            );
-        if !preserves_inbound {
-            state.latest_update = Some(LatestRecipeUpdate::Outbound {
-                publication_id: pub_id,
-                membership: outbound_membership,
-            });
-        }
+        state.latest_update = Some(LatestRecipeUpdate::Outbound {
+            publication_id: pub_id,
+            membership: outbound_membership,
+        });
         Ok(wire)
     }
 

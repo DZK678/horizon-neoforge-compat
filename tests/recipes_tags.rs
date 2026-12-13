@@ -2954,9 +2954,10 @@ fn translator_pins_first_publication_and_rejects_same_epoch_replacement_host_wit
         Err(Error::State(_))
     ));
 
-    // Explicitly rebinding creates a fresh translator pinned to host2's publication.
+    // Explicitly rebinding both item and recipes/tags translators creates fresh translators pinned to host2's publication.
+    let item_tx2 = item_tx.rebind_epoch(1, h.lifetime.clone()).unwrap();
     let rt_tx2 = rt_tx
-        .rebind_epoch(1, h.lifetime.clone(), &item_tx, None)
+        .rebind_epoch(1, h.lifetime.clone(), &item_tx2, None)
         .unwrap();
     let wire_pub2 = rt_tx2.encode_outbound_open_screen(&open).unwrap();
     assert_ne!(wire_pub1, wire_pub2);
@@ -4600,12 +4601,13 @@ fn merchant_item_cost_lookups_stay_pinned_across_same_label_publication_swap() {
         "outbound second ItemCost must reject a same-label publication swap triggered during result encoding"
     );
 
-    // Bind a fresh translator to publication B, encode under B, then arm a swap to C during inbound result decode
+    // Bind fresh item + recipes/tags translators to publication B, encode under B, then arm a swap to C during inbound result decode
+    let item_tx_b = item_tx.rebind_epoch(1, lifetime.clone()).unwrap();
     let rt_tx_b = RecipesTagsTranslator::from_endpoints(
         1,
         lifetime.clone(),
         RecipesTagsLimits::default(),
-        &item_tx,
+        &item_tx_b,
         None,
         rt_handles,
         RecipesTagsCustomCodecs::new(),
@@ -6321,10 +6323,12 @@ fn finalize_flag_consumer_passes_while_omitted_finalize_restores_shared_incumben
         },
     );
     let batch_b = host_b.validate_content(2, &snaps_b).unwrap();
-    assert!(matches!(
+    assert_eq!(
         host_b.commit_atomically(2, batch_b),
-        Err(Error::State(_))
-    ));
+        Err(Error::State(
+            "packet path endpoint did not complete finalize_commit cleanly"
+        ))
+    );
     assert_eq!(host_b.state(), ContentTransactionState::Poisoned);
 
     // Host A remains Published AND both shared item and block endpoints MUST
@@ -6989,10 +6993,10 @@ fn competing_stage_during_verify_finalized_preserves_incumbent_backups() {
     let batch_b = host_b.validate_content(2, &make_snaps(20, true)).unwrap();
     host_a.commit_atomically(1, batch_a).unwrap();
     assert_eq!(host_a.state(), ContentTransactionState::Published);
-    assert!(matches!(
+    assert_eq!(
         host_b.commit_atomically(2, batch_b),
-        Err(Error::State(_))
-    ));
+        Err(Error::State("simulated Host B verify_finalized failure"))
+    );
     assert!(host_c_slot.borrow().is_none(), "Host C must have executed");
 
     // 4. Host B's rollback MUST have restored Host A's incumbent epoch 1 tables
@@ -7230,38 +7234,446 @@ fn overlapping_replacements_out_of_order_rollback_restores_incumbent_item_and_bl
     let tbl_item_c = cap_item_c.lock().unwrap().take().unwrap();
     let tbl_blk_c = cap_blk_c.lock().unwrap().take().unwrap();
 
-    // 1. B stages, activates, and finalizes on shared Item + Block endpoints (still unfinalized).
-    shared_item_in.stage(2, &tbl_item_b).unwrap();
-    shared_item_in.activate(2).unwrap();
-    shared_item_in.finalize_commit(2);
-    shared_blk_in.stage(2, &tbl_blk_b).unwrap();
-    shared_blk_in.activate(2).unwrap();
-    shared_blk_in.finalize_commit(2);
+    // Exercise BOTH states for C:
+    //   (a) finalize_c = false: C is only activated (backup in `rollback_backup`)
+    //   (b) finalize_c = true:  C has also run `finalize_commit(3)` (backup in `finalized_rollback_backups`)
+    for finalize_c in [false, true] {
+        // 1. B stages, activates, and finalizes on shared Item + Block endpoints (still unfinalized).
+        shared_item_in.stage(2, &tbl_item_b).unwrap();
+        shared_item_in.activate(2).unwrap();
+        shared_item_in.finalize_commit(2);
+        shared_blk_in.stage(2, &tbl_blk_b).unwrap();
+        shared_blk_in.activate(2).unwrap();
+        shared_blk_in.finalize_commit(2);
 
-    // 2. While B is still unfinalized, C stages and activates on top of B.
-    shared_item_in.stage(3, &tbl_item_c).unwrap();
-    shared_item_in.activate(3).unwrap();
-    shared_blk_in.stage(3, &tbl_blk_c).unwrap();
-    shared_blk_in.activate(3).unwrap();
+        // 2. While B is still unfinalized, C stages and activates on top of B.
+        shared_item_in.stage(3, &tbl_item_c).unwrap();
+        shared_item_in.activate(3).unwrap();
+        shared_blk_in.stage(3, &tbl_blk_c).unwrap();
+        shared_blk_in.activate(3).unwrap();
+        if finalize_c {
+            shared_item_in.finalize_commit(3);
+            shared_blk_in.finalize_commit(3);
+        }
 
-    // 3. B rolls back FIRST while C is active (must leave C active and splice A into C's backup).
-    shared_item_in.rollback_publication(2, tbl_item_b.publication_id());
-    shared_blk_in.rollback_publication(2, tbl_blk_b.publication_id());
-    assert_eq!(shared_item_in.active_epoch(), Some(3));
-    assert_eq!(shared_blk_in.active_epoch(), Some(3));
+        // 3. B rolls back FIRST while C is active (must leave C active and splice A into C's backup).
+        shared_item_in.rollback_publication(2, tbl_item_b.publication_id());
+        shared_blk_in.rollback_publication(2, tbl_blk_b.publication_id());
+        assert_eq!(shared_item_in.active_epoch(), Some(3));
+        assert_eq!(shared_blk_in.active_epoch(), Some(3));
 
-    // 4. C rolls back SECOND (must restore incumbent A, NOT unfinalized B!).
-    shared_item_in.rollback_publication(3, tbl_item_c.publication_id());
-    shared_blk_in.rollback_publication(3, tbl_blk_c.publication_id());
+        // 4. C rolls back SECOND (must restore incumbent A, NOT unfinalized B!).
+        shared_item_in.rollback_publication(3, tbl_item_c.publication_id());
+        shared_blk_in.rollback_publication(3, tbl_blk_c.publication_id());
 
+        assert_eq!(
+            shared_item_in
+                .translate_inbound(1, &lifetime, 10)
+                .expect("incumbent Host A item table must be restored after out-of-order rollback")
+                .id,
+            id("minecraft:stone")
+        );
+        assert!(shared_blk_in
+            .with_consumer(|c| c.translate_state_inbound(1, &lifetime, 0))
+            .is_ok());
+    }
+}
+
+#[test]
+fn custom_verify_finalized_poisoning_shared_block_lock_fails_commit() {
+    use horizon_neoforge_compat::blocks::{
+        BlockCatalog, BlockDefinition, BlockPathConsumer, ServerBlockStateLayout,
+        ServerStateLayout, SharedBlockPathConsumer,
+    };
+    use horizon_neoforge_compat::content_transaction::{
+        AliasPolicy, ContentEntrySpec, ContentLifetime, ContentPacketPathConsumer,
+        ContentTransactionHost, ContentTransactionLimits, ContentTransactionState, PacketDirection,
+        PacketPath, PacketPathEndpoint, PublishedRegistryTable, SupportedContentInventory,
+        SupportedRegistrySpec,
+    };
+    use horizon_neoforge_compat::registry::Snapshot;
+
+    let lifetime = ContentLifetime::baseline(1, "verify-finalized-poison-block").unwrap();
+    let stone_def = BlockDefinition::simple("minecraft:stone", 1, 0, false).unwrap();
+    let fp = stone_def.semantic_fingerprint();
+    let catalog = BlockCatalog::new(vec![stone_def]).unwrap();
+    let server_layout = BTreeMap::from([(
+        id("minecraft:stone"),
+        ServerBlockStateLayout::contiguous_same_order(0).unwrap(),
+    )]);
+
+    let blk_in = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Inbound,
+        "aaa:poison_blk_in",
+    )
+    .unwrap();
+    let blk_out = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "aaa:poison_blk_out",
+    )
+    .unwrap();
+    // RecipeType sorts AFTER Block in BTreeSet<PacketPath>.
+    let gate_in = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Inbound,
+        "zzz:poison_gate_in",
+    )
+    .unwrap();
+    let gate_out = PacketPath::new(
+        ContentDomain::RecipeType,
+        PacketDirection::Outbound,
+        "zzz:poison_gate_out",
+    )
+    .unwrap();
+
+    let shared_blk_in = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_in.clone(),
+            catalog.clone(),
+            ServerStateLayout::Explicit(server_layout.clone()),
+        )
+        .unwrap(),
+    );
+    let shared_blk_out = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(
+            blk_out.clone(),
+            catalog,
+            ServerStateLayout::Explicit(server_layout),
+        )
+        .unwrap(),
+    );
+
+    struct PoisonBlockOnVerifyFinalized {
+        inner: PacketPathEndpoint,
+        target: SharedBlockPathConsumer,
+    }
+    impl ContentPacketPathConsumer for PoisonBlockOnVerifyFinalized {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            // Catch a panic inside SharedBlockPathConsumer::with_consumer so the
+            // mutex becomes poisoned while this custom callback still returns Ok(()).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = self.target.with_consumer(|_| -> Result<()> {
+                    panic!("deliberately poison shared block consumer lock");
+                });
+            }));
+            self.inner.verify_finalized(epoch, publication_id)
+        }
+    }
+
+    let inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![
+            SupportedRegistrySpec::new(
+                ContentDomain::Block,
+                true,
+                vec![blk_in, blk_out],
+                vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "blk").unwrap()],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                ContentDomain::RecipeType,
+                true,
+                vec![gate_in.clone(), gate_out.clone()],
+                vec![ContentEntrySpec::both_ways("minecraft:crafting", 1, fp, "rt").unwrap()],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let mut host = ContentTransactionHost::new(
+        inv,
+        vec![
+            Box::new(shared_blk_in.clone()),
+            Box::new(shared_blk_out),
+            Box::new(PoisonBlockOnVerifyFinalized {
+                inner: PacketPathEndpoint::new(gate_in),
+                target: shared_blk_in.clone(),
+            }),
+            Box::new(PacketPathEndpoint::new(gate_out)),
+        ],
+    )
+    .unwrap();
+
+    let snaps = BTreeMap::from([
+        (
+            id("minecraft:block"),
+            Snapshot {
+                registry: id("minecraft:block"),
+                ids: BTreeMap::from([(0, id("minecraft:stone"))]),
+                aliases: BTreeMap::new(),
+            },
+        ),
+        (
+            id("minecraft:recipe_type"),
+            Snapshot {
+                registry: id("minecraft:recipe_type"),
+                ids: BTreeMap::from([(0, id("minecraft:crafting"))]),
+                aliases: BTreeMap::new(),
+            },
+        ),
+    ]);
+    let batch = host.validate_content(1, &snaps).unwrap();
+    let err = host.commit_atomically(1, batch).expect_err(
+        "commit must reject publication when custom verify_finalized poisons a built-in endpoint",
+    );
+    assert_eq!(err, Error::State("shared block consumer lock poisoned"));
+    assert_eq!(host.state(), ContentTransactionState::Poisoned);
+}
+
+#[test]
+fn stale_decoded_update_recipes_cannot_be_forwarded_outbound() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let pkt_a = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:recipe_a"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let pkt_b = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:recipe_b"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+
+    let wire_a = rt_tx.encode_outbound_update_recipes(&pkt_a).unwrap();
+    let wire_b = rt_tx.encode_outbound_update_recipes(&pkt_b).unwrap();
+
+    let decoded_a = rt_tx.decode_inbound_update_recipes(&wire_a).unwrap();
+    let decoded_b = rt_tx.decode_inbound_update_recipes(&wire_b).unwrap();
+    let idx_b = rt_tx.build_recipe_index(&decoded_b).unwrap();
+
+    // Attempting to forward the superseded decoded packet A must fail closed
+    // without overwriting inbound tracking or invalidating index B.
+    let err = rt_tx
+        .encode_outbound_update_recipes(&decoded_a)
+        .expect_err("stale decoded UpdateRecipesPacket must be rejected");
+    assert!(matches!(err, Error::State(_)));
+
+    // Index B remains valid and usable, and forwarding the latest decoded_b still succeeds.
+    assert!(rt_tx.encode_outbound_update_recipes(&decoded_b).is_ok());
+    let place = PlaceRecipePacket {
+        container_id: 1,
+        recipe_id: id("minecraft:recipe_b"),
+        shift_down: false,
+    };
+    let wire = rt_tx.encode_outbound_place_recipe(&place, &idx_b).unwrap();
+    let rt_place = rt_tx.decode_inbound_place_recipe(&wire, &idx_b).unwrap();
+    assert_eq!(rt_place, place);
+}
+
+#[test]
+fn standalone_item_translator_pins_publication_across_same_epoch_handoff() {
+    use horizon_neoforge_compat::content_transaction::{
+        AliasPolicy, ContentEntrySpec, ContentLifetime, ContentTransactionHost,
+        ContentTransactionLimits, PacketDirection, PacketPath, SupportedContentInventory,
+        SupportedRegistrySpec,
+    };
+    use horizon_neoforge_compat::items::{
+        CustomComponentRegistry, ItemCodecLimits, ItemEndpointHandle, ItemRegistryLookup,
+        ItemSemanticTranslator,
+    };
+    use horizon_neoforge_compat::registry::Snapshot;
+
+    let lifetime = ContentLifetime::baseline(1, "standalone-item-pin").unwrap();
+    let item_in = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Inbound,
+        "item_pin:item_in",
+    )
+    .unwrap();
+    let item_out = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Outbound,
+        "item_pin:item_out",
+    )
+    .unwrap();
+    let comp_in = PacketPath::new(
+        ContentDomain::DataComponentType,
+        PacketDirection::Inbound,
+        "item_pin:comp_in",
+    )
+    .unwrap();
+    let comp_out = PacketPath::new(
+        ContentDomain::DataComponentType,
+        PacketDirection::Outbound,
+        "item_pin:comp_out",
+    )
+    .unwrap();
+
+    let h_item_in = ItemEndpointHandle::new(item_in.clone());
+    let h_item_out = ItemEndpointHandle::new(item_out.clone());
+    let h_comp_in = ItemEndpointHandle::new(comp_in.clone());
+    let h_comp_out = ItemEndpointHandle::new(comp_out.clone());
+
+    let make_inv = || {
+        SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            vec![
+                SupportedRegistrySpec::new(
+                    ContentDomain::Item,
+                    true,
+                    vec![item_in.clone(), item_out.clone()],
+                    vec![
+                        ContentEntrySpec::both_ways("minecraft:stone", 1, 101, "item").unwrap(),
+                        ContentEntrySpec::both_ways("minecraft:dirt", 2, 102, "item").unwrap(),
+                    ],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+                SupportedRegistrySpec::new(
+                    ContentDomain::DataComponentType,
+                    true,
+                    vec![comp_in.clone(), comp_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:damage", 1, 201, "comp").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+
+    let mut host1 = ContentTransactionHost::new(
+        make_inv(),
+        vec![
+            Box::new(h_item_in.clone()),
+            Box::new(h_item_out.clone()),
+            Box::new(h_comp_in.clone()),
+            Box::new(h_comp_out.clone()),
+        ],
+    )
+    .unwrap();
+    let snaps1 = BTreeMap::from([
+        (
+            id("minecraft:item"),
+            Snapshot {
+                registry: id("minecraft:item"),
+                ids: BTreeMap::from([(10, id("minecraft:stone")), (20, id("minecraft:dirt"))]),
+                aliases: BTreeMap::new(),
+            },
+        ),
+        (
+            id("minecraft:data_component_type"),
+            Snapshot {
+                registry: id("minecraft:data_component_type"),
+                ids: BTreeMap::from([(1, id("minecraft:damage"))]),
+                aliases: BTreeMap::new(),
+            },
+        ),
+    ]);
+    let b1 = host1.validate_content(1, &snaps1).unwrap();
+    host1.commit_atomically(1, b1).unwrap();
+
+    // Standalone ItemSemanticTranslator pinned to Host 1's publication at (epoch 1, lifetime).
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        ItemCodecLimits::default(),
+        vec![h_item_in, h_item_out, h_comp_in, h_comp_out],
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
     assert_eq!(
-        shared_item_in
-            .translate_inbound(1, &lifetime, 10)
-            .expect("incumbent Host A item table must be restored after out-of-order rollback")
-            .id,
+        item_tx.translate_inbound("minecraft:item", 10).unwrap().id,
         id("minecraft:stone")
     );
-    assert!(shared_blk_in
-        .with_consumer(|c| c.translate_state_inbound(1, &lifetime, 0))
-        .is_ok());
+
+    // Close Host 1 and hand off consumers to Host 2 under the SAME (epoch 1, lifetime)
+    // with swapped wire IDs (10 -> minecraft:dirt).
+    let consumers = host1.into_consumers().unwrap();
+    let mut host2 = ContentTransactionHost::new(make_inv(), consumers).unwrap();
+    let snaps2 = BTreeMap::from([
+        (
+            id("minecraft:item"),
+            Snapshot {
+                registry: id("minecraft:item"),
+                ids: BTreeMap::from([(10, id("minecraft:dirt")), (20, id("minecraft:stone"))]),
+                aliases: BTreeMap::new(),
+            },
+        ),
+        (
+            id("minecraft:data_component_type"),
+            Snapshot {
+                registry: id("minecraft:data_component_type"),
+                ids: BTreeMap::from([(1, id("minecraft:damage"))]),
+                aliases: BTreeMap::new(),
+            },
+        ),
+    ]);
+    let b2 = host2.validate_content(1, &snaps2).unwrap();
+    host2.commit_atomically(1, b2).unwrap();
+
+    // Retained standalone ItemSemanticTranslator MUST fail closed instead of
+    // silently reading Host 2's remapped wire ID 10 -> minecraft:dirt.
+    assert!(matches!(
+        item_tx.translate_inbound("minecraft:item", 10),
+        Err(Error::State(_))
+    ));
+
+    // Explicit rebind_epoch adopts Host 2's publication cleanly.
+    let item_tx2 = item_tx.rebind_epoch(1, lifetime).unwrap();
+    assert_eq!(
+        item_tx2.translate_inbound("minecraft:item", 10).unwrap().id,
+        id("minecraft:dirt")
+    );
 }

@@ -3731,6 +3731,10 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         }
         Ok(())
     }
+
+    fn is_builtin_endpoint(&self) -> bool {
+        true
+    }
 }
 
 /// Thread-safe shared handle around [`BlockPathConsumer`] so one handle can be
@@ -3847,5 +3851,9 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
             .lock()
             .map_err(|_| Error::State("shared block consumer lock poisoned"))?;
         guard.verify_finalized(epoch, publication_id)
+    }
+
+    fn is_builtin_endpoint(&self) -> bool {
+        true
     }
 }
