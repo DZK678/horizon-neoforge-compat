@@ -10,6 +10,7 @@ pub mod entities;
 pub mod extensible_enums;
 pub mod extension;
 pub mod feature_flags;
+pub mod items;
 pub mod loader;
 pub mod modded;
 pub mod negotiation;
