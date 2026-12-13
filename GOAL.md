@@ -3,8 +3,8 @@
 Read this before `NEXT_AGENT.md`, `AGENTS.md`, `README.md`, or `docs/HANDOFF.md`.
 Where those disagree with this file, this file wins. Older checkpoints are
 history. This file changes the goal only. It does not make the client able to
-join, and it awards no tracker points. **62/100. CANNOT JOIN.** Steps 12–18
-are done. Step 19 (`content-transaction`) is next.
+join, and it awards no tracker points. **66/100. CANNOT JOIN.** Steps 12–19
+are done. Steps 20–22 and 24 (`items`, `blocks`, `entities`, `resource-semantics`, parallel) and Step 25 (`launcher`, Alone) are next.
 
 ## What to build
 
@@ -46,8 +46,8 @@ Step 13 (Java split) is done. Fabric payloads through Sinytra
 and Simple Voice Chat's UDP voice path are outside this plug. Defer only
 custom `IConfigurationTask` handlers.
 
-62/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
-Steps 1–6 and 8–18 do not mean the rest is close. Do not add another no-point
+66/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
+Steps 1–6 and 8–19 do not mean the rest is close. Do not add another no-point
 owner regression, timer, or opted-out codec unless it is the current step.
 
 **Server rule.** A step marked **No server** is unit tests, a scripted peer,
@@ -70,7 +70,7 @@ Hosted GitHub Actions is not a Minecraft server.
 
 **One connection agent.** Steps 9–12, 18, 25, and 26–29 touch the owner, the
 loader, or the Horizon patch. Those are **Alone** and not parallel with each
-other. Steps 9–12 and 18 are done; the next **Alone** connection step is 25 (`launcher`) (and Step 19 `content-transaction` is the next **Alone** step).
+other. Steps 9–12, 18, and 19 are done; the next **Alone** connection step is 25 (`launcher`).
 
 **Done as local or test-profile work (not tracker-complete):**
 
@@ -110,9 +110,8 @@ other. Steps 9–12 and 18 are done; the next **Alone** connection step is 25 (`
     Do not redo it.
 18. **`task-order` (2).** Done (hosted run 48981374910). **No server.**
     Do not redo it.
-19. **`content-transaction` (4).** **No server. Strong. Alone.** After 9.
-    Can start beside 10–12 only in new content files, not in the owner.
-    Both ways or refused, with rollback. A decoded chunk is not this.
+19. **`content-transaction` (4).** Done (hosted run 49037604786). **No server.**
+    Do not redo it.
 20. **`items` (4).** **No server. Strong. Parallel with 21, 22, 24** after
     19, in item files only. **Weak ok** to add fixture vectors after the
     codec and the refusal rules exist.
