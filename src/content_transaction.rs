@@ -1017,6 +1017,51 @@ impl PacketPathEndpoint {
         self.staged.is_some()
     }
 
+    fn splice_predecessor_epoch(
+        &mut self,
+        epoch: u64,
+        mut replacement: Option<PublishedRegistryTable>,
+    ) {
+        if let Some((_, _, _, previous)) = self.rollback_backup.as_mut() {
+            if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                *previous = replacement.take();
+                return;
+            }
+        }
+        for (_, _, _, previous) in &mut self.finalized_rollback_backups {
+            if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                *previous = replacement.take();
+                return;
+            }
+        }
+    }
+
+    fn splice_predecessor_publication(
+        &mut self,
+        epoch: u64,
+        publication_id: u64,
+        mut replacement: Option<PublishedRegistryTable>,
+    ) {
+        if let Some((_, _, _, previous)) = self.rollback_backup.as_mut() {
+            if previous
+                .as_ref()
+                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+            {
+                *previous = replacement.take();
+                return;
+            }
+        }
+        for (_, _, _, previous) in &mut self.finalized_rollback_backups {
+            if previous
+                .as_ref()
+                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+            {
+                *previous = replacement.take();
+                return;
+            }
+        }
+    }
+
     /// Translate an inbound server numeric ID on an `Inbound` endpoint for the
     /// exact active epoch and lifetime.
     pub fn translate_inbound(
@@ -1107,7 +1152,11 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         }
         if let Some((backup_epoch, backup_pub, flag, previous)) = self.rollback_backup.take() {
             if backup_epoch == epoch {
-                self.active = previous;
+                if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                    self.active = previous;
+                } else {
+                    self.splice_predecessor_epoch(epoch, previous);
+                }
                 return;
             }
             // Preserve unrelated backup if epoch does not match.
@@ -1121,6 +1170,8 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
             let (_, _, _, previous) = self.finalized_rollback_backups.remove(pos);
             if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
                 self.active = previous;
+            } else {
+                self.splice_predecessor_epoch(epoch, previous);
             }
             return;
         }
@@ -1139,7 +1190,15 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         }
         if let Some((backup_epoch, backup_pub, flag, previous)) = self.rollback_backup.take() {
             if backup_epoch == epoch && backup_pub == publication_id {
-                self.active = previous;
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
+                {
+                    self.active = previous;
+                } else {
+                    self.splice_predecessor_publication(epoch, publication_id, previous);
+                }
                 return;
             }
             // Preserve unrelated backup if epoch or publication_id does not match.
@@ -1159,6 +1218,8 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
                 .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
             {
                 self.active = previous;
+            } else {
+                self.splice_predecessor_publication(epoch, publication_id, previous);
             }
             return;
         }
