@@ -1360,6 +1360,7 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
     }
 
     fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         let mut guard = self
             .inner
             .lock()
@@ -1368,6 +1369,7 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
     }
 
     fn activate(&mut self, epoch: u64) -> Result<()> {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         let mut guard = self
             .inner
             .lock()
@@ -1376,30 +1378,35 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
     }
 
     fn rollback(&mut self, epoch: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.rollback(epoch);
         }
     }
 
     fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.rollback_publication(epoch, publication_id);
         }
     }
 
     fn finalize_commit(&mut self, epoch: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.finalize_commit(epoch);
         }
     }
 
     fn revoke_epoch(&mut self, epoch: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.revoke_epoch(epoch);
         }
     }
 
     fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.revoke_publication(epoch, publication_id);
         }
@@ -3644,9 +3651,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                 .iter()
                 .map(|h| (h.id.clone(), h.serializer.clone()))
                 .collect();
-            Ok((pub_id, recipes, decoded_membership))
+            let decoded_recipes = recipes.clone();
+            Ok((pub_id, recipes, decoded_recipes, decoded_membership))
         })
-        .and_then(|(pub_id, recipes, decoded_membership)| {
+        .and_then(|(pub_id, recipes, decoded_recipes, decoded_membership)| {
             // Apply state only after `with_packet_publication` has passed its
             // final active-publication verification; no fallible checks follow
             // the state write.
@@ -3660,9 +3668,8 @@ impl<'a> RecipesTagsTranslator<'a> {
             state.latest_update = Some(LatestRecipeUpdate::Inbound {
                 seq: update_seq,
                 publication_id: pub_id,
-                membership: decoded_membership.clone(),
+                membership: decoded_membership,
             });
-            let decoded_recipes = recipes.clone();
             Ok(UpdateRecipesPacket {
                 recipes,
                 decoded_origin: Some(DecodedRecipeOrigin {
@@ -3682,6 +3689,18 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// fails or is interrupted, the caller must halt dependent recipe traffic
     /// and re-establish a known common recipe set (or restart the session).
     pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
+        if let Some(origin) = &pkt.decoded_origin {
+            if origin.translator_id != self.translator_id {
+                return Err(Error::State(
+                    "decoded UpdateRecipesPacket does not belong to this active translator publication",
+                ));
+            }
+            if pkt.recipes != origin.decoded_recipes {
+                return Err(Error::State(
+                    "decoded UpdateRecipesPacket was modified after decode; construct a new UpdateRecipesPacket to author an outbound recipe set",
+                ));
+            }
+        }
         let (pub_id, wire, outbound_membership) = self.encode_outbound_update_recipes_inner(pkt)?;
         let mut state = self
             .recipe_index_state
@@ -3691,11 +3710,6 @@ impl<'a> RecipesTagsTranslator<'a> {
             if origin.translator_id != self.translator_id || origin.publication_id != pub_id {
                 return Err(Error::State(
                     "decoded UpdateRecipesPacket does not belong to this active translator publication",
-                ));
-            }
-            if pkt.recipes != origin.decoded_recipes {
-                return Err(Error::State(
-                    "decoded UpdateRecipesPacket was modified after decode; construct a new UpdateRecipesPacket to author an outbound recipe set",
                 ));
             }
             let matches_latest_inbound = matches!(

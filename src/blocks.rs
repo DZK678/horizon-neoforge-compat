@@ -3776,6 +3776,7 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
     }
 
     fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         let mut guard = self
             .inner
             .lock()
@@ -3784,6 +3785,7 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
     }
 
     fn activate(&mut self, epoch: u64) -> Result<()> {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         let mut guard = self
             .inner
             .lock()
@@ -3792,30 +3794,35 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
     }
 
     fn rollback(&mut self, epoch: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.rollback(epoch);
         }
     }
 
     fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.rollback_publication(epoch, publication_id);
         }
     }
 
     fn finalize_commit(&mut self, epoch: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.finalize_commit(epoch);
         }
     }
 
     fn revoke_epoch(&mut self, epoch: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.revoke_epoch(epoch);
         }
     }
 
     fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+        let _pub_gate = crate::content_transaction::lock_commit_publication_gate();
         if let Ok(mut guard) = self.inner.lock() {
             guard.revoke_publication(epoch, publication_id);
         }

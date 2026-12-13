@@ -7894,10 +7894,12 @@ fn panicking_or_flipping_is_builtin_endpoint_preserves_rollback_and_verify_once(
 
     // Part 2: A non-deterministic `is_builtin_endpoint()` that flips every call
     // MUST still have `verify_finalized` invoked exactly once.
+    let classifier_calls = std::sync::Arc::new(AtomicUsize::new(0));
     let verify_calls = std::sync::Arc::new(AtomicUsize::new(0));
     struct FlippingClassifier {
         inner: PacketPathEndpoint,
         flip: AtomicBool,
+        classifier_calls: std::sync::Arc<AtomicUsize>,
         verify_calls: std::sync::Arc<AtomicUsize>,
     }
     impl ContentPacketPathConsumer for FlippingClassifier {
@@ -7936,6 +7938,7 @@ fn panicking_or_flipping_is_builtin_endpoint_preserves_rollback_and_verify_once(
             self.inner.verify_finalized(epoch, publication_id)
         }
         fn is_builtin_endpoint(&self) -> bool {
+            self.classifier_calls.fetch_add(1, Ordering::SeqCst);
             !self.flip.fetch_xor(true, Ordering::SeqCst)
         }
     }
@@ -7948,6 +7951,7 @@ fn panicking_or_flipping_is_builtin_endpoint_preserves_rollback_and_verify_once(
             Box::new(FlippingClassifier {
                 inner: PacketPathEndpoint::new(gate_in),
                 flip: AtomicBool::new(false),
+                classifier_calls: std::sync::Arc::clone(&classifier_calls),
                 verify_calls: std::sync::Arc::clone(&verify_calls),
             }),
             Box::new(PacketPathEndpoint::new(gate_out)),
@@ -7956,5 +7960,98 @@ fn panicking_or_flipping_is_builtin_endpoint_preserves_rollback_and_verify_once(
     .unwrap();
     let batch_c = host_c.validate_content(3, &make_snaps(30, true)).unwrap();
     host_c.commit_atomically(3, batch_c).unwrap();
+    assert_eq!(classifier_calls.load(Ordering::SeqCst), 1);
     assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn edited_decoded_update_recipes_rejected_before_custom_codec_runs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingCustomCodec {
+        serializer_id: Id,
+        encode_calls: Arc<AtomicUsize>,
+    }
+
+    impl CustomRecipeSerializerCodec for CountingCustomCodec {
+        fn serializer_id(&self) -> &Id {
+            &self.serializer_id
+        }
+
+        fn decode_inbound(
+            &self,
+            r: &mut ComponentWireReader<'_>,
+            _ctx: &mut RecipesTagsCustomContext<'_, '_>,
+        ) -> Result<CustomRecipeValue> {
+            let len = r.read_varint()? as usize;
+            let bytes = r.read_bytes(len)?.to_vec();
+            CustomRecipeValue::new(bytes)
+        }
+
+        fn encode_outbound(
+            &self,
+            value: &CustomRecipeValue,
+            w: &mut ComponentWireWriter,
+            _ctx: &mut RecipesTagsCustomContext<'_, '_>,
+        ) -> Result<()> {
+            self.encode_calls.fetch_add(1, Ordering::SeqCst);
+            w.write_varint(value.as_bytes().len() as i32)?;
+            for &b in value.as_bytes() {
+                w.write_u8(b)?;
+            }
+            Ok(())
+        }
+    }
+
+    let encode_calls = Arc::new(AtomicUsize::new(0));
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let mut codecs = RecipesTagsCustomCodecs::new();
+    codecs
+        .register_recipe(Box::new(CountingCustomCodec {
+            serializer_id: id("create:milling"),
+            encode_calls: Arc::clone(&encode_calls),
+        }))
+        .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        codecs,
+    )
+    .unwrap();
+
+    let authored = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("create:milling_test"),
+        serializer: lref("create:milling", 200),
+        body: RecipeBody::Custom(CustomRecipeValue::new(vec![1, 2, 3]).unwrap()),
+    }]);
+    let wire = rt_tx.encode_outbound_update_recipes(&authored).unwrap();
+    assert_eq!(encode_calls.load(Ordering::SeqCst), 1);
+
+    let mut decoded = rt_tx.decode_inbound_update_recipes(&wire).unwrap();
+    decoded.recipes[0].body = RecipeBody::Custom(CustomRecipeValue::new(vec![9, 9, 9]).unwrap());
+
+    let err = rt_tx.encode_outbound_update_recipes(&decoded).unwrap_err();
+    assert!(
+        matches!(err, Error::State(_)),
+        "expected State error rejecting edited decoded packet, got {err:?}"
+    );
+    assert_eq!(
+        encode_calls.load(Ordering::SeqCst),
+        1,
+        "custom recipe codec must not run when rejecting an edited decoded packet"
+    );
 }

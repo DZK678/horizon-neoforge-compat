@@ -43,6 +43,14 @@ use std::sync::Arc;
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PUBLICATION_ID: AtomicU64 = AtomicU64::new(1);
 
+static COMMIT_PUBLICATION_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn lock_commit_publication_gate() -> std::sync::MutexGuard<'static, ()> {
+    COMMIT_PUBLICATION_GATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Maximum byte length of a host content profile identifier.
 pub const MAX_PROFILE_ID_BYTES: usize = 128;
 /// Maximum byte length of a semantic audit tag on a supported content entry.
@@ -1648,8 +1656,12 @@ impl ContentTransactionHost {
     ///
     /// Callers transferring shared endpoint handles (such as direct
     /// [`crate::items::ItemEndpointHandle`] readers) to a replacement host must
-    /// either advance `(epoch, lifetime)`, use publication-pinned translators or
-    /// `*_for_publication` lookups, or retire prior direct readers and queued
+    /// ensure any retained [`crate::items::ItemSemanticTranslator`] is already
+    /// pinned to the prior host's publication before the successor host commits
+    /// (an unpinned translator would otherwise pin the successor publication on
+    /// its first lookup and apply it to queued work). If that guarantee cannot
+    /// be made—or when using direct handle lookups without `*_for_publication`—
+    /// advance `(epoch, lifetime)` or retire prior readers and their queued
     /// work before committing the successor host.
     pub fn into_consumers(mut self) -> Result<Vec<Box<dyn ContentPacketPathConsumer>>> {
         let revoked_cleanly = self.close_checked();
@@ -2115,11 +2127,10 @@ impl RegistrySyncHost for ContentTransactionHost {
                 }
             }
         }
+        // Pass 1: verify custom consumers before acquiring the built-in
+        // publication gate so custom callbacks cannot deadlock re-entrant hosts.
         if finalize_panic.is_none() {
-            for path in custom_verify_paths
-                .iter()
-                .chain(builtin_verify_paths.iter())
-            {
+            for path in &custom_verify_paths {
                 if let Some(consumer) = self.consumers.get(path) {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         consumer.verify_finalized(batch_epoch, publication_id)
@@ -2135,6 +2146,36 @@ impl RegistrySyncHost for ContentTransactionHost {
                         }
                     }
                 }
+            }
+        }
+        // Pass 2: hold the built-in publication gate across built-in
+        // `verify_finalized` and `finalized.store(true, Ordering::Release)` so
+        // no concurrent host can mutate a shared built-in endpoint between
+        // verification and publication visibility.
+        if finalize_panic.is_none() && finalize_err.is_none() {
+            let _pub_gate = lock_commit_publication_gate();
+            for path in &builtin_verify_paths {
+                if let Some(consumer) = self.consumers.get(path) {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        consumer.verify_finalized(batch_epoch, publication_id)
+                    })) {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            finalize_err = Some(err);
+                            break;
+                        }
+                        Err(payload) => {
+                            finalize_panic = Some(payload);
+                            break;
+                        }
+                    }
+                }
+            }
+            if finalize_panic.is_none() && finalize_err.is_none() {
+                // Only expose the committed tables to concurrent readers once
+                // every consumer has completed `finalize_commit` and
+                // `verify_finalized` cleanly.
+                finalized.store(true, Ordering::Release);
             }
         }
         if let Some(payload) = finalize_panic {
@@ -2164,9 +2205,6 @@ impl RegistrySyncHost for ContentTransactionHost {
             self.failure.get_or_insert(err.clone());
             return Err(err);
         }
-        // Only expose the committed tables to concurrent readers once every
-        // consumer has completed `finalize_commit` and `verify_finalized` cleanly.
-        finalized.store(true, Ordering::Release);
         if let Some(old) = self.active_snapshot.replace(PublishedContentSnapshot {
             publication_id,
             revoked: Arc::new(AtomicBool::new(false)),
