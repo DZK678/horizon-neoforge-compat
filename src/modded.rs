@@ -267,6 +267,6 @@ pub fn reject_setup_failure(bytes: &[u8]) -> Result<()> {
         r.id()?;
     }
     Err(Error::UnsupportedTask(format!(
-        "{FAILURE_CHANNEL}: terminal setup failure; NBT Component decoding not implemented"
+        "{FAILURE_CHANNEL}: terminal setup failure; use SetupFailure::decode for diagnostics"
     )))
 }

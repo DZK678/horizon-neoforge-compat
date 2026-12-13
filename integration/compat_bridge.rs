@@ -37,30 +37,39 @@ impl Factory for CompatFactory {
             return Err(Failure("inventory_mismatch"));
         }
         let registrations = (self.registrations)();
-        // The direction the host registered (with real handlers) for the
-        // configuration split channel, if any. Default registrations have none.
-        let split = registrations
-            .iter()
-            .find(|r| r.phase == Phase::Configuration && r.id.as_str() == SPLIT_CHANNEL)
-            .map(|r| r.direction);
+        let (config_split, play_split) = split_directions(&registrations);
         let loader = Loader::new("1.21.1", 767, "21.1.248", registrations)
             .map_err(|_| Failure("invalid_compatibility_registrations"))?;
-        Ok(Box::new(CompatBridge(Some(loader), split)))
+        Ok(Box::new(CompatBridge {
+            loader: Some(loader),
+            config_split,
+            play_split,
+        }))
     }
 }
-struct CompatBridge(Option<Loader>, Option<Direction>);
-impl Bridge for CompatBridge {
-    /// Granted only while the server's selected setup accepted the host's own
-    /// handler-backed configuration split registration in this live epoch.
-    /// Failure, close and reset clear the loader's accepted set.
-    fn split_grant(&self) -> SplitGrant {
-        let (Some(loader), Some(direction)) = (self.0.as_ref(), self.1) else {
+fn split_directions(registrations: &[Registration]) -> (Option<Direction>, Option<Direction>) {
+    let find = |phase| {
+        registrations
+            .iter()
+            .find(|r| r.phase == phase && r.id.as_str() == SPLIT_CHANNEL)
+            .map(|r| r.direction)
+    };
+    (find(Phase::Configuration), find(Phase::Play))
+}
+struct CompatBridge {
+    loader: Option<Loader>,
+    config_split: Option<Direction>,
+    play_split: Option<Direction>,
+}
+impl CompatBridge {
+    fn phase_split_grant(&self, phase: Phase, direction: Option<Direction>) -> SplitGrant {
+        let (Some(loader), Some(direction)) = (self.loader.as_ref(), direction) else {
             return SplitGrant::None;
         };
         let Ok(id) = Id::parse(SPLIT_CHANNEL) else {
             return SplitGrant::None;
         };
-        if !loader.accepted().contains(&(Phase::Configuration, id)) {
+        if !loader.accepted().contains(&(phase, id)) {
             return SplitGrant::None;
         }
         match direction {
@@ -69,9 +78,22 @@ impl Bridge for CompatBridge {
             Direction::Bidirectional => SplitGrant::Bidirectional,
         }
     }
+}
+impl Bridge for CompatBridge {
+    /// Granted only while the server's selected setup accepted the host's own
+    /// handler-backed configuration split registration in this live epoch.
+    /// Failure, close and reset clear the loader's accepted set.
+    fn split_grant(&self) -> SplitGrant {
+        self.phase_split_grant(Phase::Configuration, self.config_split)
+    }
+    /// Granted only while the server's selected setup accepted the host's own
+    /// handler-backed play split registration in this live epoch.
+    fn play_split_grant(&self) -> SplitGrant {
+        self.phase_split_grant(Phase::Play, self.play_split)
+    }
     fn receive(&mut self, channel: &str, body: &[u8]) -> Result<Vec<Reply>> {
         let loader = self
-            .0
+            .loader
             .as_mut()
             .ok_or(Failure("closed_compatibility_epoch"))?;
         loader
@@ -87,14 +109,14 @@ impl Bridge for CompatBridge {
             .map_err(|_| Failure("compatibility_payload_rejected"))
     }
     fn finish(&mut self) -> Result<()> {
-        self.0
+        self.loader
             .as_mut()
             .ok_or(Failure("closed_compatibility_epoch"))?
             .finish_configuration()
             .map_err(|_| Failure("compatibility_tasks_or_content_incomplete"))
     }
     fn reset(&mut self) {
-        if let Some(mut loader) = self.0.take() {
+        if let Some(mut loader) = self.loader.take() {
             loader.close();
         }
     }
@@ -119,22 +141,33 @@ impl Factory for TestPlayFactory {
         }
         let split = self.split_direction;
         let registrations = split.map_or_else(Vec::new, |direction| {
-            vec![Registration {
-                phase: Phase::Configuration,
-                id: Id::parse(SPLIT_CHANNEL).expect("constant split id"),
-                version: "1".into(),
-                direction,
-                optional: true,
-                max_body: MAX_BODY,
-                receive: Some(validate_split_body),
-                validate_send: Some(validate_split_body),
-            }]
+            let receive = (direction != Direction::Serverbound)
+                .then_some(validate_split_body as fn(&[u8]) -> horizon_neoforge_compat::Result<()>);
+            let validate_send = (direction != Direction::Clientbound)
+                .then_some(validate_split_body as fn(&[u8]) -> horizon_neoforge_compat::Result<()>);
+            [Phase::Configuration, Phase::Play]
+                .into_iter()
+                .map(|phase| Registration {
+                    phase,
+                    id: Id::parse(SPLIT_CHANNEL).expect("constant split id"),
+                    version: "1".into(),
+                    direction,
+                    optional: true,
+                    max_body: MAX_BODY,
+                    receive,
+                    validate_send,
+                })
+                .collect()
         });
         let loader =
             Loader::new_test_profile_stock_configuration("1.21.1", 767, "21.1.248", registrations)
                 .map_err(|_| Failure("invalid_compatibility_registrations"))?;
         Ok(Box::new(TestPlayBridge {
-            inner: CompatBridge(Some(loader), split),
+            inner: CompatBridge {
+                loader: Some(loader),
+                config_split: split,
+                play_split: split,
+            },
             plug: None,
             activated: None,
         }))
@@ -159,12 +192,18 @@ impl Bridge for TestPlayBridge {
     fn split_grant(&self) -> SplitGrant {
         self.inner.split_grant()
     }
+    fn play_split_grant(&self) -> SplitGrant {
+        self.inner.play_split_grant()
+    }
     fn receive(&mut self, channel: &str, body: &[u8]) -> Result<Vec<Reply>> {
         self.inner.receive(channel, body)
     }
     fn finish(&mut self) -> Result<()> {
-        let CompatBridge(loader, _) = &mut self.inner;
-        let loader = loader.as_mut().ok_or(Failure("closed_compatibility_epoch"))?;
+        let loader = self
+            .inner
+            .loader
+            .as_mut()
+            .ok_or(Failure("closed_compatibility_epoch"))?;
         loader
             .finish_test_profile_configuration()
             .map_err(|_| Failure("compatibility_tasks_or_content_incomplete"))?;
@@ -218,7 +257,11 @@ impl Factory for TestPlugFactory {
         )
         .map_err(|_| Failure("invalid_compatibility_registrations"))?;
         Ok(Box::new(TestPlayBridge {
-            inner: CompatBridge(Some(loader), None),
+            inner: CompatBridge {
+                loader: Some(loader),
+                config_split: None,
+                play_split: None,
+            },
             plug: Some((plug, self.route.clone())),
             activated: None,
         }))

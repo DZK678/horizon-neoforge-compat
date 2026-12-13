@@ -1,7 +1,9 @@
 use horizon_neoforge_compat::{
     codec::{Id, Phase},
-    component::{Component, Content, NbtSource, MAX_COMPONENT_DEPTH, MAX_COMPONENT_NODES},
-    setup_failure::{DiagnosticContext, NbtData, SetupFailure},
+    component::{
+        Component, Content, NbtSource, TranslatableArg, MAX_COMPONENT_DEPTH, MAX_COMPONENT_NODES,
+    },
+    setup_failure::{DiagnosticContext, NbtData, NbtString, SetupFailure},
     Error,
 };
 
@@ -116,6 +118,14 @@ fn translate_keeps_key_fallback_and_with_arguments() {
     assert_eq!(key.modified_utf8(), b"neoforge.network.negotiation.failed");
     assert_eq!(fallback.unwrap().modified_utf8(), b"fallback text");
     assert_eq!(with.len(), 2);
+    assert!(matches!(
+        &with[0],
+        TranslatableArg::Component(Component::Literal(t)) if t.modified_utf8() == b"one"
+    ));
+    assert!(matches!(
+        &with[1],
+        TranslatableArg::Component(Component::Literal(t)) if t.modified_utf8() == b"two"
+    ));
     assert_eq!(style, Default::default());
     assert!(extra.is_empty());
 }
@@ -291,11 +301,12 @@ fn wrong_field_types_are_rejected() {
 
 #[test]
 fn nested_list_values_are_bounded() {
-    let mut node = NbtData::List {
-        element_type: 0,
-        values: Vec::new(),
-    };
-    for _ in 0..(MAX_COMPONENT_DEPTH + 2) {
+    let leaf = NbtData::String(match raw(string(b"leaf")) {
+        NbtData::String(s) => s,
+        _ => unreachable!(),
+    });
+    let mut node = leaf.clone();
+    for _ in 0..(MAX_COMPONENT_DEPTH + 1) {
         node = NbtData::List {
             element_type: 9,
             values: vec![node],
@@ -307,13 +318,8 @@ fn nested_list_values_are_bounded() {
     ));
 
     let flat = NbtData::List {
-        element_type: 9,
-        values: (0..MAX_COMPONENT_NODES)
-            .map(|_| NbtData::List {
-                element_type: 0,
-                values: Vec::new(),
-            })
-            .collect(),
+        element_type: 8,
+        values: (0..MAX_COMPONENT_NODES).map(|_| leaf.clone()).collect(),
     };
     assert!(matches!(
         Component::decode(&flat),
@@ -331,4 +337,212 @@ fn failure_context_is_configuration_failure_channel() {
     );
     let explicit = DiagnosticContext::failure(Id::parse("version").unwrap());
     assert_eq!(explicit.channel().as_str(), "minecraft:version");
+}
+
+#[test]
+fn empty_root_and_extra_lists_are_rejected() {
+    let empty_root = NbtData::List {
+        element_type: 0,
+        values: Vec::new(),
+    };
+    assert!(matches!(
+        Component::decode(&empty_root),
+        Err(Error::Invalid("component empty list"))
+    ));
+    let empty_extra = compound(&[(b"text", string(b"hi")), (b"extra", list(0, &[]))]);
+    assert!(matches!(
+        Component::decode(&raw(empty_extra)),
+        Err(Error::Invalid("component empty list"))
+    ));
+}
+
+#[test]
+fn nbtops_heterogeneous_list_wrapper_unwraps() {
+    let wrapped_string = compound(&[(b"", string(b"foo"))]);
+    let styled = compound(&[(b"text", string(b"bar")), (b"bold", byte(1))]);
+    let heterogeneous = list(10, &[wrapped_string[1..].to_vec(), styled[1..].to_vec()]);
+    let Component::Siblings(items) = component(heterogeneous) else {
+        panic!("expected siblings");
+    };
+    assert_eq!(items.len(), 2);
+    assert!(matches!(&items[0], Component::Literal(s) if s.modified_utf8() == b"foo"));
+    assert!(matches!(
+        &items[1],
+        Component::Object {
+            content: Content::Text(s),
+            style,
+            ..
+        } if s.modified_utf8() == b"bar" && style.bold == Some(true)
+    ));
+}
+
+#[test]
+fn translatable_with_accepts_primitives_and_empty_list() {
+    let int_tag = |v: i32| {
+        let mut out = vec![3];
+        out.extend(v.to_be_bytes());
+        out
+    };
+    let long_tag = |v: i64| {
+        let mut out = vec![4];
+        out.extend(v.to_be_bytes());
+        out
+    };
+    let double_tag = |v: f64| {
+        let mut out = vec![6];
+        out.extend(v.to_be_bytes());
+        out
+    };
+    let mixed = list(
+        10,
+        &[
+            compound(&[(b"", byte(1))])[1..].to_vec(),
+            compound(&[(b"", int_tag(42))])[1..].to_vec(),
+            compound(&[(b"", long_tag(-7))])[1..].to_vec(),
+            compound(&[(b"", double_tag(3.5))])[1..].to_vec(),
+            compound(&[(b"", string(b"ok"))])[1..].to_vec(),
+        ],
+    );
+    let tag = compound(&[(b"translate", string(b"demo.key")), (b"with", mixed)]);
+    let Component::Object {
+        content: Content::Translatable { with, .. },
+        ..
+    } = component(tag)
+    else {
+        panic!("expected translatable");
+    };
+    assert_eq!(with.len(), 5);
+    assert_eq!(with[0], TranslatableArg::Byte(1));
+    assert_eq!(with[1], TranslatableArg::Int(42));
+    assert_eq!(with[2], TranslatableArg::Long(-7));
+    assert_eq!(with[3], TranslatableArg::DoubleBits(3.5f64.to_bits()));
+    assert!(matches!(
+        &with[4],
+        TranslatableArg::Component(Component::Literal(s)) if s.modified_utf8() == b"ok"
+    ));
+
+    let empty_with = compound(&[
+        (b"translate", string(b"demo.empty")),
+        (b"with", list(0, &[])),
+    ]);
+    let Component::Object {
+        content: Content::Translatable { with, .. },
+        ..
+    } = component(empty_with)
+    else {
+        panic!("expected translatable");
+    };
+    assert!(with.is_empty());
+}
+
+#[test]
+fn typed_discriminator_and_nbt_source_are_validated() {
+    let typed = compound(&[(b"type", string(b"text")), (b"text", string(b"hello"))]);
+    let Component::Object {
+        content: Content::Text(s),
+        style,
+        ..
+    } = component(typed)
+    else {
+        panic!("expected text");
+    };
+    assert_eq!(s.modified_utf8(), b"hello");
+    assert!(style.opaque.is_empty());
+
+    let mismatch = compound(&[(b"type", string(b"score")), (b"text", string(b"hello"))]);
+    assert!(matches!(
+        Component::decode(&raw(mismatch)),
+        Err(Error::Invalid("component type mismatch"))
+    ));
+
+    let bad_type = compound(&[(b"type", byte(1)), (b"text", string(b"hello"))]);
+    assert!(matches!(
+        Component::decode(&raw(bad_type)),
+        Err(Error::Invalid("component string"))
+    ));
+
+    let nbt_ok = compound(&[
+        (b"type", string(b"nbt")),
+        (b"source", string(b"block")),
+        (b"nbt", string(b"Items[0]")),
+        (b"block", string(b"0 64 0")),
+    ]);
+    let Component::Object {
+        content: Content::Nbt { source, .. },
+        style,
+        ..
+    } = component(nbt_ok)
+    else {
+        panic!("expected nbt");
+    };
+    assert!(matches!(source, NbtSource::Block(_)));
+    assert!(style.opaque.is_empty());
+
+    let nbt_mismatch = compound(&[
+        (b"nbt", string(b"Items[0]")),
+        (b"source", string(b"entity")),
+        (b"block", string(b"0 64 0")),
+    ]);
+    assert!(matches!(
+        Component::decode(&raw(nbt_mismatch)),
+        Err(Error::Invalid("component nbt source mismatch"))
+    ));
+}
+
+#[test]
+fn direct_api_rejects_duplicate_keys_and_unknown_score_fields() {
+    let nbt_str = |b: &[u8]| -> NbtString {
+        match raw(string(b)) {
+            NbtData::String(s) => s,
+            _ => unreachable!(),
+        }
+    };
+    let dup = NbtData::Compound(vec![
+        (nbt_str(b"text"), NbtData::String(nbt_str(b"a"))),
+        (nbt_str(b"text"), NbtData::String(nbt_str(b"b"))),
+    ]);
+    assert!(matches!(
+        Component::decode(&dup),
+        Err(Error::Invalid("duplicate component key"))
+    ));
+
+    let bad_score = compound(&[(
+        b"score",
+        compound(&[
+            (b"name", string(b"@p")),
+            (b"objective", string(b"obj")),
+            (b"extra_field", string(b"x")),
+        ]),
+    )]);
+    assert!(matches!(
+        Component::decode(&raw(bad_score)),
+        Err(Error::Invalid("component score field"))
+    ));
+}
+
+#[test]
+fn executed_java_component_vectors_populate_components() {
+    fn hex(s: &str) -> Vec<u8> {
+        s.as_bytes()
+            .chunks_exact(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
+    }
+    let empty = SetupFailure::decode(&hex("00")).unwrap();
+    assert!(empty.components().is_empty());
+
+    let demo = Id::parse("demo:bad").unwrap();
+    for encoded in [
+        "010864656d6f3a626164080003626164",
+        "010864656d6f3a6261640a08000474657874000362616400",
+        "010864656d6f3a62616409080000000200036f6e65000374776f",
+        "010864656d6f3a626164080002c080",
+        "010864656d6f3a626164080003eda080",
+    ] {
+        let failure = SetupFailure::decode(&hex(encoded)).unwrap();
+        assert!(
+            failure.component(&demo).is_some(),
+            "missing component for {encoded}"
+        );
+    }
 }

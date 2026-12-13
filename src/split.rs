@@ -200,9 +200,9 @@ pub enum OutboundPacket<'a> {
     Split(Vec<Vec<u8>>),
 }
 
-/// Concrete bounded encoder for configuration originals, not an enabled channel
-/// or a host writer. Construct per host protocol/flow/size-limit epoch. The host
-/// supplies the original-packet threshold from its real compression/framing
+/// Concrete bounded encoder for configuration and play originals, not an enabled
+/// channel or a host writer. Construct per host protocol/flow/size-limit epoch.
+/// The host supplies the original-packet threshold from its real compression/framing
 /// path; no guessed compressor constants or default transport profile are used.
 #[derive(Debug)]
 pub struct OutboundSplitter {
@@ -215,8 +215,14 @@ impl OutboundSplitter {
         protocol: crate::modded::ConnectionProtocol,
         packet_limit: usize,
     ) -> Result<Self> {
-        if protocol != crate::modded::ConnectionProtocol::Configuration {
-            return Err(Error::State("outbound split requires configuration"));
+        if !matches!(
+            protocol,
+            crate::modded::ConnectionProtocol::Configuration
+                | crate::modded::ConnectionProtocol::Play
+        ) {
+            return Err(Error::State(
+                "outbound split requires configuration or play",
+            ));
         }
         if !(SPLIT_ENVELOPE_RESERVATION + 1..=MAX_PACKET_BYTES).contains(&packet_limit) {
             return Err(Error::Limit("split packet threshold"));

@@ -1,15 +1,17 @@
 //! Bounded, non-rendering **Component semantics** decoded from the already-bounded
-//! setup-failure NBT. This is a strict local subset of MC 1.21.1's legacy (pre-typed)
-//! Component grammar. Decoding NEVER renders text, executes click/hover events,
-//! resolves selectors or NBT paths, fetches URLs or interpolates into markup/logs.
-//! Fields this subset does not certify (notably `clickEvent`/`hoverEvent` and any
-//! unrecognized key) are preserved as bounded, opaque NBT and are never interpreted.
-//! Raw strings keep their exact Java modified-UTF-8 bytes and UTF-16 units
-//! ([`NbtString`]); callers MUST apply their own escaping before any display.
+//! setup-failure NBT. This is a strict local subset of MC 1.21.1's typed
+//! `ComponentSerialization` NBT grammar. Decoding NEVER renders text, executes
+//! click/hover events, resolves selectors or NBT paths, fetches URLs or
+//! interpolates into markup/logs. Fields this subset does not certify (notably
+//! `clickEvent`/`hoverEvent` and any unrecognized key) are preserved as bounded,
+//! opaque NBT and are never interpreted. Raw strings keep their exact Java
+//! modified-UTF-8 bytes and UTF-16 units ([`NbtString`]); callers MUST apply
+//! their own escaping before any display.
 use crate::{
     setup_failure::{NbtData, NbtString},
     Error, Result,
 };
+use std::collections::BTreeSet;
 
 /// Local recursion bound for the decoded Component tree; the root counts as one.
 pub const MAX_COMPONENT_DEPTH: usize = 64;
@@ -20,8 +22,9 @@ pub const MAX_COMPONENT_NODES: usize = 8_192;
 /// compound; zero or multiple is ambiguous and rejected.
 const CONTENT_KEYS: [&str; 6] = ["text", "translate", "score", "selector", "keybind", "nbt"];
 
-/// A structurally decoded Component. Content variants are the legacy MC 1.21.1
-/// shapes; unknown/uncertified style data is retained opaquely, never executed.
+/// A structurally decoded Component. Content variants are the MC 1.21.1
+/// `ComponentSerialization` shapes; unknown/uncertified style data is retained
+/// opaquely, never executed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Component {
     /// A bare string (a literal text component with an empty style).
@@ -36,6 +39,20 @@ pub enum Component {
     },
 }
 
+/// An argument in a `translatable` component's `with` list.
+/// MC 1.21.1 `TranslatableContents.ARG_CODEC` permits primitive numbers/booleans
+/// as well as nested Components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TranslatableArg {
+    Component(Component),
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    FloatBits(u32),
+    DoubleBits(u64),
+}
+
 /// The single recognized content variant of a compound component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
@@ -45,7 +62,7 @@ pub enum Content {
     Translatable {
         key: NbtString,
         fallback: Option<NbtString>,
-        with: Vec<Component>,
+        with: Vec<TranslatableArg>,
     },
     /// `{"score": {"name": <string>, "objective": <string>}}`
     Score {
@@ -110,20 +127,32 @@ impl Component {
         match value {
             NbtData::String(text) => Ok(Component::Literal(text.clone())),
             NbtData::List { values, .. } => {
+                if values.is_empty() {
+                    return Err(Error::Invalid("component empty list"));
+                }
                 let mut siblings = Vec::new();
                 for value in values {
                     siblings.push(Self::decode_with(value, depth + 1, budget)?);
                 }
                 Ok(Component::Siblings(siblings))
             }
-            NbtData::Compound(entries) => Self::object(entries, depth, budget),
+            NbtData::Compound(entries) => {
+                if is_nbt_ops_wrapper(entries) {
+                    return Self::decode_with(&entries[0].1, depth + 1, budget);
+                }
+                Self::object(entries, depth, budget)
+            }
             _ => Err(Error::Invalid("component root kind")),
         }
     }
 
     fn object(entries: &[(NbtString, NbtData)], depth: usize, budget: &mut Budget) -> Result<Self> {
+        let mut seen_keys = BTreeSet::new();
         let mut content_name: Option<&'static str> = None;
         for (key, _) in entries {
+            if !seen_keys.insert(key.utf16()) {
+                return Err(Error::Invalid("duplicate component key"));
+            }
             for name in CONTENT_KEYS {
                 if key_is(key, name) {
                     if content_name.is_some() {
@@ -136,6 +165,11 @@ impl Component {
         let Some(content_name) = content_name else {
             return Err(Error::Invalid("component without content"));
         };
+        if let Some(kind) = find_opt(entries, "type") {
+            if !key_is(string(kind)?, content_name) {
+                return Err(Error::Invalid("component type mismatch"));
+            }
+        }
         let consumed = consumed_keys(content_name);
         // The content fields live beside the style/extra fields on the same
         // compound, so decode content once from the whole entry slice.
@@ -176,7 +210,7 @@ impl Content {
                     None => None,
                 };
                 let with = match find_opt(entries, "with") {
-                    Some(value) => decode_children(value, depth, budget)?,
+                    Some(value) => decode_translatable_args(value, depth, budget)?,
                     None => Vec::new(),
                 };
                 Ok(Content::Translatable {
@@ -189,6 +223,15 @@ impl Content {
                 let NbtData::Compound(score) = find(entries, "score")? else {
                     return Err(Error::Invalid("component score object"));
                 };
+                let mut seen = BTreeSet::new();
+                for (key, _) in score {
+                    if !seen.insert(key.utf16()) {
+                        return Err(Error::Invalid("duplicate component key"));
+                    }
+                    if !key_is(key, "name") && !key_is(key, "objective") {
+                        return Err(Error::Invalid("component score field"));
+                    }
+                }
                 Ok(Content::Score {
                     name: string(find(score, "name")?)?.clone(),
                     objective: string(find(score, "objective")?)?.clone(),
@@ -209,7 +252,7 @@ impl Content {
                     None => false,
                 };
                 let separator = decode_separator(entries, depth, budget)?;
-                let mut source: Option<NbtSource> = None;
+                let mut source: Option<(&'static str, NbtSource)> = None;
                 for (key, build) in [
                     ("block", NbtSource::Block as fn(NbtString) -> NbtSource),
                     ("entity", NbtSource::Entity),
@@ -219,12 +262,17 @@ impl Content {
                         if source.is_some() {
                             return Err(Error::Invalid("component nbt source ambiguity"));
                         }
-                        source = Some(build(string(value)?.clone()));
+                        source = Some((key, build(string(value)?.clone())));
                     }
                 }
-                let Some(source) = source else {
+                let Some((source_key, source)) = source else {
                     return Err(Error::Invalid("component nbt source"));
                 };
+                if let Some(declared_source) = find_opt(entries, "source") {
+                    if !key_is(string(declared_source)?, source_key) {
+                        return Err(Error::Invalid("component nbt source mismatch"));
+                    }
+                }
                 Ok(Content::Nbt {
                     path,
                     interpret,
@@ -279,11 +327,14 @@ fn decode_separator(
     }
 }
 
-/// Decode a `with`/`extra` value that must be a list of components.
+/// Decode a non-empty `extra` list of child components.
 fn decode_children(value: &NbtData, depth: usize, budget: &mut Budget) -> Result<Vec<Component>> {
     let NbtData::List { values, .. } = value else {
         return Err(Error::Invalid("component child list"));
     };
+    if values.is_empty() {
+        return Err(Error::Invalid("component empty list"));
+    }
     let mut children = Vec::new();
     for value in values {
         children.push(Component::decode_with(value, depth + 1, budget)?);
@@ -291,19 +342,85 @@ fn decode_children(value: &NbtData, depth: usize, budget: &mut Budget) -> Result
     Ok(children)
 }
 
+/// Decode a `translatable` `with` list; may be empty and may mix primitives
+/// (booleans/numbers) with nested Components.
+fn decode_translatable_args(
+    value: &NbtData,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<Vec<TranslatableArg>> {
+    let NbtData::List { values, .. } = value else {
+        return Err(Error::Invalid("component child list"));
+    };
+    let mut args = Vec::new();
+    for value in values {
+        args.push(decode_translatable_arg(value, depth + 1, budget)?);
+    }
+    Ok(args)
+}
+
+fn decode_translatable_arg(
+    value: &NbtData,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<TranslatableArg> {
+    if depth > MAX_COMPONENT_DEPTH {
+        return Err(Error::Limit("component depth"));
+    }
+    match value {
+        NbtData::Byte(v) => {
+            budget.node()?;
+            Ok(TranslatableArg::Byte(*v))
+        }
+        NbtData::Short(v) => {
+            budget.node()?;
+            Ok(TranslatableArg::Short(*v))
+        }
+        NbtData::Int(v) => {
+            budget.node()?;
+            Ok(TranslatableArg::Int(*v))
+        }
+        NbtData::Long(v) => {
+            budget.node()?;
+            Ok(TranslatableArg::Long(*v))
+        }
+        NbtData::FloatBits(v) => {
+            budget.node()?;
+            Ok(TranslatableArg::FloatBits(*v))
+        }
+        NbtData::DoubleBits(v) => {
+            budget.node()?;
+            Ok(TranslatableArg::DoubleBits(*v))
+        }
+        NbtData::Compound(entries) if is_nbt_ops_wrapper(entries) => {
+            budget.node()?;
+            decode_translatable_arg(&entries[0].1, depth + 1, budget)
+        }
+        _ => Ok(TranslatableArg::Component(Component::decode_with(
+            value, depth, budget,
+        )?)),
+    }
+}
+
+fn is_nbt_ops_wrapper(entries: &[(NbtString, NbtData)]) -> bool {
+    entries.len() == 1 && entries[0].0.modified_utf8().is_empty()
+}
+
 /// The keys consumed by each content variant; everything else on a compound is
 /// either `extra` or a style/opaque field.
 fn consumed_keys(name: &str) -> &'static [&'static str] {
     match name {
-        "text" => &["text"],
-        "translate" => &["translate", "fallback", "with"],
-        "score" => &["score"],
-        "selector" => &["selector", "separator"],
-        "keybind" => &["keybind"],
+        "text" => &["type", "text"],
+        "translate" => &["type", "translate", "fallback", "with"],
+        "score" => &["type", "score"],
+        "selector" => &["type", "selector", "separator"],
+        "keybind" => &["type", "keybind"],
         "nbt" => &[
+            "type",
             "nbt",
             "interpret",
             "separator",
+            "source",
             "block",
             "entity",
             "storage",

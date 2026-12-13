@@ -1074,7 +1074,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +                        return Err(Reason::plain(format!("configuration/finish: {error}")));
 +                    }
 +                    if let Some(explicit) = explicit {
-+                        explicit.set_split_grant(owner.split_grant());
++                        explicit.set_split_grant(owner.play_split_grant());
 +                    }
 +                    // Only a unit-test build with a test-only-play profile gets
 +                    // here (GOAL.md step 3): it continues into the vanilla finish
@@ -1113,7 +1113,7 @@ diff --git a/crates/horizon-client/src/net/early_configuration.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/early_configuration.rs
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,730 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine-owned, explicitly selected configuration endpoint. No global registration,
 +//! Horizon negotiation, play delivery, or implicit permission from channel lists.
@@ -1180,6 +1180,12 @@ new file mode 100644
 +    /// return [`SplitGrant::None`] before negotiation and once unregistered,
 +    /// revoked or failed. The owner re-reads it after every bridge call.
 +    fn split_grant(&self) -> SplitGrant {
++        SplitGrant::None
++    }
++    /// The CURRENT negotiated play-phase grant for `neoforge:split`
++    /// (server-relative direction), backed by this epoch's real selected setup.
++    /// Separate from [`Bridge::split_grant`] (configuration phase).
++    fn play_split_grant(&self) -> SplitGrant {
 +        SplitGrant::None
 +    }
 +    /// Must check negotiation, required handlers, tasks, and atomically applied maps.
@@ -1765,12 +1771,19 @@ new file mode 100644
 +                .split_handler()
 +                .is_some_and(|handler| handler.splitter().is_some())
 +    }
-+    /// The bridge's current negotiated split grant; none once the epoch failed.
++    /// The bridge's current negotiated configuration split grant; none once the epoch failed.
 +    pub(crate) fn split_grant(&self) -> SplitGrant {
 +        if self.failed {
 +            return SplitGrant::None;
 +        }
 +        self.bridge.split_grant()
++    }
++    /// The bridge's current negotiated play split grant; none once the epoch failed.
++    pub(crate) fn play_split_grant(&self) -> SplitGrant {
++        if self.failed {
++            return SplitGrant::None;
++        }
++        self.bridge.play_split_grant()
 +    }
 +    pub(crate) fn host_ready(&self) -> bool {
 +        self.host.ready()
@@ -2398,7 +2411,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner.rs b/crates/horizon-cli
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner.rs
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,868 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Partial ordered early-configuration owner, not a connection-wide actor.
 +//!
@@ -2935,12 +2948,20 @@ new file mode 100644
 +        result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))
 +    }
 +
-+    /// The final negotiated setup grant to carry into the following play phase.
++    /// The final negotiated configuration setup grant.
 +    /// A failed endpoint never authorizes either direction.
 +    pub(crate) fn split_grant(&self) -> super::early_configuration::SplitGrant {
 +        self.endpoint
 +            .as_ref()
 +            .map_or(super::early_configuration::SplitGrant::None, Endpoint::split_grant)
++    }
++
++    /// The final negotiated play setup grant to carry into the following play phase.
++    /// A failed endpoint never authorizes either direction.
++    pub(crate) fn play_split_grant(&self) -> super::early_configuration::SplitGrant {
++        self.endpoint
++            .as_ref()
++            .map_or(super::early_configuration::SplitGrant::None, Endpoint::play_split_grant)
 +    }
 +
 +    /// Terminal teardown: poison the epoch, drop partial assembly and reset the

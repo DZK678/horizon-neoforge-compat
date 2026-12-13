@@ -295,24 +295,22 @@ fn outbound_rejects_empty_truncated_negative_and_overflow_ids_even_unsplit() {
 }
 
 #[test]
-fn outbound_configuration_only_and_invalid_thresholds_refuse() {
+fn outbound_configuration_or_play_only_and_invalid_thresholds_refuse() {
     for flow in [Flow::Clientbound, Flow::Serverbound] {
         for protocol in [
             ConnectionProtocol::Handshaking,
-            ConnectionProtocol::Play,
             ConnectionProtocol::Status,
             ConnectionProtocol::Login,
         ] {
             assert!(OutboundSplitter::new(flow, protocol, 30).is_err());
         }
-        for limit in (0..=26).chain([MAX_PACKET_BYTES + 1, usize::MAX]) {
-            assert!(OutboundSplitter::new(flow, ConnectionProtocol::Configuration, limit).is_err());
+        for protocol in [ConnectionProtocol::Configuration, ConnectionProtocol::Play] {
+            for limit in (0..=26).chain([MAX_PACKET_BYTES + 1, usize::MAX]) {
+                assert!(OutboundSplitter::new(flow, protocol, limit).is_err());
+            }
+            assert!(OutboundSplitter::new(flow, protocol, 27).is_ok());
+            assert!(OutboundSplitter::new(flow, protocol, MAX_PACKET_BYTES).is_ok());
         }
-        assert!(OutboundSplitter::new(flow, ConnectionProtocol::Configuration, 27).is_ok());
-        assert!(
-            OutboundSplitter::new(flow, ConnectionProtocol::Configuration, MAX_PACKET_BYTES)
-                .is_ok()
-        );
     }
 }
 

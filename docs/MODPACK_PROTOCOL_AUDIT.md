@@ -15,7 +15,7 @@ This document records the protocol requirements of the target 128-mod NeoForge 1
 Mapped to the steps in `GOAL.md` and `COMPATIBILITY_PROGRESS.md`:
 
 1. **Play-phase `CustomPacketPayload` transport & split routing** (`GOAL.md` Steps 9–12: `owner` play half → `split-authority` → `transport-budgets` → `transport-runtime`)
-   - Required by all 32 networked mods in the pack (Create, Farmer's Delight, Sophisticated Core/Backpacks, JEI, Simple Voice Chat, Architectury, Balm, etc.), which exchange `CustomPacketPayload` messages in **play**.
+   - Required by all 34 networked mods in the pack (Create, Farmer's Delight, Sophisticated Core/Backpacks, JEI, Simple Voice Chat, Architectury, Balm, etc.), which exchange `CustomPacketPayload` messages in **play**.
 2. **Stock NeoForge 21.1.248 configuration tasks** (`GOAL.md` Steps 14–18: `config-files`, `data-maps`, `enums`, `host-flags`, `task-order`)
    - Required to complete NeoForge configuration and enter play, and used by config/data-driven mods (e.g., Configurable, SuperMartijn642's Config Lib, TerraBlender, content mods).
 3. **Bidirectional semantic content compatibility** (`GOAL.md` Steps 19–24: `content-transaction`, `items`, `blocks`, `entities`, `recipes-tags`, `resource-semantics`)
@@ -35,18 +35,18 @@ Mapped to the steps in `GOAL.md` and `COMPATIBILITY_PROGRESS.md`:
 - **38 `Client only` mods** (e.g., Bobby, Controlling, Entity Culling, EMF/ETF, ImmediatelyFast, Flashback, Better ModList).
 - **15 `Server only; also works in singleplayer` mods** (e.g., Armor Stand Editor, AudioPlayer, Axes Are Weapons, Deeper Oceans, Flat EXP Costs).
 
-### B. Mods with Custom Network Payloads (32 mods)
+### B. Mods with Custom Network Payloads (34 mods)
 
 1. **NeoForge `RegisterPayloadHandlersEvent` / `PayloadRegistrar` (`CustomPacketPayload` in Play)**
    - **Both required (15):** Farmer's Delight, Tax Free Levels, Architectury API, Reconnectible Chains, Crawl, Create: Enchantment Industry, Knight Lib, Server password without /login, Sophisticated Backpacks, Sophisticated Backpacks Create Integration, Sophisticated Core, Sophisticated Inventory Interactions, SuperMartijn642's Core Lib, Tide 2, Trade Cycling.
    - **Client or server; both preferred (8):** Platform, Puzzles Lib, AppleSkin, Configurable, Just Enough Items (JEI), ModernFix, SuperMartijn642's Config Lib, Simple Voice Chat.
    - **Client required; server optional (4):** Female Gender Mod, Emotecraft, Geckolib, Shulker Box Tooltip.
-2. **Other `CustomPacketPayload` / Play-channel wrappers (5 mods)**
+2. **Other `CustomPacketPayload` / Play-channel wrappers (7 mods)**
    - **Create** & **Vanilla Backport**: `CustomPacketPayload`.
    - **Sable**: `CustomPacketPayload` + `SimpleChannel`.
    - **OmniCrossbow** & **TxniLib**: Fabric-style `ClientPlayNetworking` / `ServerPlayNetworking` (via Sinytra Connector / Forgified Fabric API).
    - **Balm** & **KleeSlabs** (`Server required; client optional`): `BalmNetworking` (`CustomPacketPayload`).
 
-### C. Content / Registry / Library Mods Without Custom Packet Handlers Detected (43 mods)
+### C. Content / Registry / Library Mods Without Custom Packet Handlers Detected (41 mods)
 - **Content mods (`Both required` / `Unknown`):** Additional Lanterns, Anvil Never Too Expensive, Barched, Barched Extra Spears, Basic Weapons, Chisel Reborn, Chunk Loaders, Clockwork, Create Aeronautics, Create: Dragons Plus, Create: Enchantable Machinery, Double Slabs, End Remastered, Macaw's Paintings, More Armor Trims, More Music Discs, Pottery, Scarecrows' Territory, Tool Trims, Too Many Paintings!, TerraBlender, Dungeons and Taverns.
 - **Libraries / Config / Performance (`Both required` / `both preferred` / `same functionality on either` / `Client required; server optional` / `Server required; client optional`):** Cloth Config API, Cryonic Config, YACL, MidnightLib, Deimos, FerriteCore, Lithium, Kotlin for Forge, Sinytra Connector, Connector Extras, Forgified Fabric API, JamLib, Chunky, Neruina, spark, Elytra Trims, Xaero's Minimap, Xaero's World Map, Quad.
