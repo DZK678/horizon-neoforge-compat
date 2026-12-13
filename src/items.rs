@@ -38,6 +38,7 @@ use crate::{
     },
     Error, Result,
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -271,6 +272,64 @@ impl ItemEndpointHandle {
             .cloned()
     }
 
+    pub(crate) fn translate_inbound_for_publication(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        expected_publication_id: u64,
+        server_id: i32,
+    ) -> Result<TranslatedEntry> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        let active = guard.active_table().ok_or(Error::State(
+            "item translator endpoint is not active or has been revoked",
+        ))?;
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "item translator endpoint epoch/lifetime mismatch or unfinalized",
+            ));
+        }
+        if active.publication_id() != expected_publication_id {
+            return Err(Error::State(
+                "item translator endpoint publication changed mid-packet",
+            ));
+        }
+        guard
+            .translate_inbound(expected_epoch, expected_lifetime, server_id)
+            .cloned()
+    }
+
+    pub(crate) fn translate_outbound_for_publication(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        expected_publication_id: u64,
+        local_id: u32,
+    ) -> Result<TranslatedEntry> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        let active = guard.active_table().ok_or(Error::State(
+            "item translator endpoint is not active or has been revoked",
+        ))?;
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "item translator endpoint epoch/lifetime mismatch or unfinalized",
+            ));
+        }
+        if active.publication_id() != expected_publication_id {
+            return Err(Error::State(
+                "item translator endpoint publication changed mid-packet",
+            ));
+        }
+        guard
+            .translate_outbound(expected_epoch, expected_lifetime, local_id)
+            .cloned()
+    }
+
     pub(crate) fn active_publication_id(
         &self,
         expected_epoch: u64,
@@ -285,7 +344,7 @@ impl ItemEndpointHandle {
         ))?;
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
             return Err(Error::State(
-                "item translator endpoint epoch/lifetime mismatch",
+                "item translator endpoint epoch/lifetime mismatch or unfinalized",
             ));
         }
         Ok(active.publication_id())
@@ -1906,6 +1965,25 @@ impl<'a> ItemSemanticTranslator<'a> {
     /// Verify that this item translator is currently backed by a single active
     /// content publication matching `(self.epoch, &self.lifetime)` and return
     /// its opaque `publication_id`.
+    /// Run `f` while pinning every item/component/cross-registry lookup on this
+    /// thread to `expected_publication_id`, verified under each endpoint's mutex.
+    pub(crate) fn with_publication_scope<T>(
+        &self,
+        expected_publication_id: u64,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        struct ScopeGuard(Option<u64>);
+        impl Drop for ScopeGuard {
+            fn drop(&mut self) {
+                EXPECTED_ITEM_PUBLICATION.with(|cell| cell.set(self.0));
+            }
+        }
+        let prev =
+            EXPECTED_ITEM_PUBLICATION.with(|cell| cell.replace(Some(expected_publication_id)));
+        let _guard = ScopeGuard(prev);
+        f()
+    }
+
     pub(crate) fn live_publication_id(&self) -> Result<u64> {
         match &self.backing {
             TranslationBacking::Snapshot(snapshot) => {
@@ -4113,20 +4191,40 @@ impl<'a> ItemSemanticTranslator<'a> {
     }
 }
 
+thread_local! {
+    static EXPECTED_ITEM_PUBLICATION: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
 impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
     fn translate_inbound(&self, registry: &str, server_id: i32) -> Result<LocalRegistryRef> {
         let reg_id = Id::parse(registry)?;
+        let expected_pub = EXPECTED_ITEM_PUBLICATION.with(Cell::get);
         match &self.backing {
             TranslationBacking::Endpoints { inbound, .. } => {
                 let handle = inbound
                     .get(&reg_id)
                     .ok_or_else(|| Error::Missing(format!("inbound endpoint {reg_id}")))?;
-                let entry = handle.translate_inbound(self.epoch, &self.lifetime, server_id)?;
+                let entry = match expected_pub {
+                    Some(pub_id) => handle.translate_inbound_for_publication(
+                        self.epoch,
+                        &self.lifetime,
+                        pub_id,
+                        server_id,
+                    )?,
+                    None => handle.translate_inbound(self.epoch, &self.lifetime, server_id)?,
+                };
                 Ok(LocalRegistryRef::from_entry(&entry))
             }
             TranslationBacking::Snapshot(snapshot) => {
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State("snapshot epoch or lifetime mismatch"));
+                }
+                if let Some(pub_id) = expected_pub {
+                    if snapshot.publication_id() != pub_id {
+                        return Err(Error::State(
+                            "item translator snapshot publication mismatch",
+                        ));
+                    }
                 }
                 let entry = snapshot.translate_inbound(&reg_id, server_id)?;
                 Ok(LocalRegistryRef::from_entry(entry))
@@ -4136,16 +4234,34 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
 
     fn translate_outbound(&self, registry: &str, local: &LocalRegistryRef) -> Result<i32> {
         let reg_id = Id::parse(registry)?;
+        let expected_pub = EXPECTED_ITEM_PUBLICATION.with(Cell::get);
         let entry = match &self.backing {
             TranslationBacking::Endpoints { outbound, .. } => {
                 let handle = outbound
                     .get(&reg_id)
                     .ok_or_else(|| Error::Missing(format!("outbound endpoint {reg_id}")))?;
-                handle.translate_outbound(self.epoch, &self.lifetime, local.local_id)?
+                match expected_pub {
+                    Some(pub_id) => handle.translate_outbound_for_publication(
+                        self.epoch,
+                        &self.lifetime,
+                        pub_id,
+                        local.local_id,
+                    )?,
+                    None => {
+                        handle.translate_outbound(self.epoch, &self.lifetime, local.local_id)?
+                    }
+                }
             }
             TranslationBacking::Snapshot(snapshot) => {
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State("snapshot epoch or lifetime mismatch"));
+                }
+                if let Some(pub_id) = expected_pub {
+                    if snapshot.publication_id() != pub_id {
+                        return Err(Error::State(
+                            "item translator snapshot publication mismatch",
+                        ));
+                    }
                 }
                 snapshot
                     .translate_outbound(&reg_id, local.local_id)?

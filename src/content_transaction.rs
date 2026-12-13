@@ -37,7 +37,8 @@ use crate::{
     Error, Result, MINECRAFT, NEOFORGE, PROTOCOL,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PUBLICATION_ID: AtomicU64 = AtomicU64::new(1);
@@ -693,9 +694,10 @@ pub struct TranslatedEntry {
 /// Backed by [`RegistryMap`] for numeric bijection and augmented with canonical
 /// entry identifiers, verified aliases, semantic fingerprints, and bound packet
 /// paths. Unknown server or local IDs always fail closed (no vanilla fallback).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PublishedRegistryTable {
     publication_id: u64,
+    finalized: Arc<AtomicBool>,
     epoch: u64,
     lifetime: ContentLifetime,
     domain: ContentDomain,
@@ -706,6 +708,24 @@ pub struct PublishedRegistryTable {
     aliases: BTreeMap<Id, Id>,
     packet_paths: BTreeSet<PacketPath>,
 }
+
+impl PartialEq for PublishedRegistryTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.publication_id == other.publication_id
+            && self.is_finalized() == other.is_finalized()
+            && self.epoch == other.epoch
+            && self.lifetime == other.lifetime
+            && self.domain == other.domain
+            && self.registry == other.registry
+            && self.map == other.map
+            && self.by_local == other.by_local
+            && self.by_name == other.by_name
+            && self.aliases == other.aliases
+            && self.packet_paths == other.packet_paths
+    }
+}
+
+impl Eq for PublishedRegistryTable {}
 
 impl PublishedRegistryTable {
     /// Translate an inbound (server -> client) numeric ID into the verified
@@ -781,7 +801,11 @@ impl PublishedRegistryTable {
     }
 
     pub fn is_valid_for(&self, epoch: u64, lifetime: &ContentLifetime) -> bool {
-        self.epoch == epoch && &self.lifetime == lifetime
+        self.epoch == epoch && &self.lifetime == lifetime && self.is_finalized()
+    }
+
+    pub(crate) fn is_finalized(&self) -> bool {
+        self.finalized.load(Ordering::Acquire)
     }
 
     pub(crate) fn publication_id(&self) -> u64 {
@@ -1049,6 +1073,7 @@ pub enum ContentTransactionState {
 pub struct PreparedContentBatch {
     host_id: u64,
     publication_id: u64,
+    finalized: Arc<AtomicBool>,
     epoch: u64,
     lifetime: ContentLifetime,
     tables: BTreeMap<Id, PublishedRegistryTable>,
@@ -1277,22 +1302,42 @@ impl ContentTransactionHost {
     /// Cleanly revoke any active epoch across all bound consumers and prevent
     /// reuse of this host instance.
     pub fn close(&mut self) {
+        let _ = self.close_checked();
+    }
+
+    fn close_checked(&mut self) -> bool {
+        let mut revoked_cleanly = true;
         if let Some(snap) = self.active_snapshot.take() {
             let epoch = snap.epoch();
-            self.revoke_consumers_for_paths(epoch, snap.bound_paths());
+            revoked_cleanly = self.revoke_consumers_for_paths(epoch, snap.bound_paths());
             self.revoked_epochs.insert(epoch);
         }
         if self.state != ContentTransactionState::Poisoned {
             self.state = ContentTransactionState::Revoked;
         }
+        revoked_cleanly
     }
 
     /// Close this host (revoking any active epoch across all bound consumers)
     /// and transfer single-owner control of the bound consumers to the caller
     /// for reuse in a subsequent configuration transaction.
-    pub fn into_consumers(mut self) -> Vec<Box<dyn ContentPacketPathConsumer>> {
-        self.close();
-        std::mem::take(&mut self.consumers).into_values().collect()
+    ///
+    /// Fails closed if any consumer panicked during revocation or retains
+    /// active/staged state after teardown.
+    pub fn into_consumers(mut self) -> Result<Vec<Box<dyn ContentPacketPathConsumer>>> {
+        let revoked_cleanly = self.close_checked();
+        let consumers: Vec<Box<dyn ContentPacketPathConsumer>> =
+            std::mem::take(&mut self.consumers).into_values().collect();
+        if !revoked_cleanly
+            || consumers
+                .iter()
+                .any(|c| c.active_epoch().is_some() || c.has_staged())
+        {
+            return Err(Error::State(
+                "consumer cleanup failed during host handoff; consumers retain active or staged state",
+            ));
+        }
+        Ok(consumers)
     }
 
     /// Revoke a specific epoch at most once across consumers bound for that epoch.
@@ -1326,14 +1371,20 @@ impl ContentTransactionHost {
         }
     }
 
-    fn revoke_consumers_for_paths(&mut self, epoch: u64, paths: &BTreeSet<PacketPath>) {
+    fn revoke_consumers_for_paths(&mut self, epoch: u64, paths: &BTreeSet<PacketPath>) -> bool {
+        let mut all_clean = true;
         for path in paths {
             if let Some(consumer) = self.consumers.get_mut(path) {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     consumer.revoke_epoch(epoch);
-                }));
+                }))
+                .is_err()
+                {
+                    all_clean = false;
+                }
             }
         }
+        all_clean
     }
 
     fn known_inventory_checked(&self) -> Result<&SupportedContentInventory> {
@@ -1401,6 +1452,7 @@ impl RegistrySyncHost for ContentTransactionHost {
         //    dependency closure validation.
         let mut synced_entries: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
         let publication_id = NEXT_PUBLICATION_ID.fetch_add(1, Ordering::Relaxed);
+        let finalized = Arc::new(AtomicBool::new(false));
         let mut tables = BTreeMap::new();
         let mut bindings = Vec::new();
         let mut total_entries: usize = 0;
@@ -1510,6 +1562,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                 reg_key.clone(),
                 PublishedRegistryTable {
                     publication_id,
+                    finalized: Arc::clone(&finalized),
                     epoch,
                     lifetime: inventory.lifetime().clone(),
                     domain: spec.domain.clone(),
@@ -1550,6 +1603,7 @@ impl RegistrySyncHost for ContentTransactionHost {
         Ok(PreparedContentBatch {
             host_id: self.host_id,
             publication_id,
+            finalized,
             epoch,
             lifetime: inventory.lifetime().clone(),
             tables,
@@ -1589,6 +1643,7 @@ impl RegistrySyncHost for ContentTransactionHost {
         let PreparedContentBatch {
             host_id: _,
             publication_id,
+            finalized,
             epoch: batch_epoch,
             lifetime,
             tables,
@@ -1641,14 +1696,6 @@ impl RegistrySyncHost for ContentTransactionHost {
         let bound_paths: BTreeSet<PacketPath> =
             bindings.into_iter().map(|(path, _)| path).collect();
         let finalize_paths = bound_paths.clone();
-        guard.host.active_snapshot = Some(PublishedContentSnapshot {
-            publication_id,
-            epoch: batch_epoch,
-            lifetime,
-            tables,
-            bound_paths,
-        });
-        guard.host.state = ContentTransactionState::Published;
         guard.disarm();
         let mut finalize_panic: Option<Box<dyn std::any::Any + Send>> = None;
         for path in &finalize_paths {
@@ -1663,11 +1710,22 @@ impl RegistrySyncHost for ContentTransactionHost {
         }
         if let Some(payload) = finalize_panic {
             self.active_snapshot = None;
-            self.revoke_consumers_for_paths(batch_epoch, &finalize_paths);
+            let _ = self.revoke_consumers_for_paths(batch_epoch, &finalize_paths);
             self.revoked_epochs.insert(batch_epoch);
             self.state = ContentTransactionState::Poisoned;
             std::panic::resume_unwind(payload);
         }
+        // Only expose the committed tables to concurrent readers once every
+        // consumer has completed `finalize_commit` without unwinding.
+        finalized.store(true, Ordering::Release);
+        self.active_snapshot = Some(PublishedContentSnapshot {
+            publication_id,
+            epoch: batch_epoch,
+            lifetime,
+            tables,
+            bound_paths,
+        });
+        self.state = ContentTransactionState::Published;
         Ok(())
     }
 

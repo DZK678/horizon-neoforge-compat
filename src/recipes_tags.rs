@@ -1220,10 +1220,100 @@ impl RecipesTagsEndpointReader {
         ))?;
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
             return Err(Error::State(
-                "recipes/tags endpoint epoch/lifetime mismatch",
+                "recipes/tags endpoint epoch/lifetime mismatch or unfinalized",
             ));
         }
         Ok(active.publication_id())
+    }
+
+    /// Return `Ok(Some(pub_id))` when this endpoint has an active, finalized
+    /// table matching `(expected_epoch, expected_lifetime)`, `Ok(None)` when
+    /// no table is active (e.g. an optional registry omitted by the server),
+    /// and `Err` if the endpoint holds an active table that does not match or
+    /// is not yet finalized.
+    pub(crate) fn active_publication_id_if_active(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+    ) -> Result<Option<u64>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
+        let Some(active) = guard.active_table() else {
+            return Ok(None);
+        };
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "recipes/tags endpoint epoch/lifetime mismatch or unfinalized",
+            ));
+        }
+        Ok(Some(active.publication_id()))
+    }
+
+    pub(crate) fn translate_inbound_for_publication(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        expected_publication_id: u64,
+        server_id: i32,
+    ) -> Result<LocalRegistryRef> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
+        let active = guard.active_table().ok_or(Error::State(
+            "recipes/tags endpoint is not active or has been revoked",
+        ))?;
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "recipes/tags endpoint epoch/lifetime mismatch or unfinalized",
+            ));
+        }
+        if active.publication_id() != expected_publication_id {
+            return Err(Error::State(
+                "recipes/tags endpoint publication changed mid-packet",
+            ));
+        }
+        let translated = guard.translate_inbound(expected_epoch, expected_lifetime, server_id)?;
+        Ok(LocalRegistryRef {
+            id: translated.id.clone(),
+            local_id: translated.local_id,
+        })
+    }
+
+    pub(crate) fn translate_outbound_for_publication(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        expected_publication_id: u64,
+        local: &LocalRegistryRef,
+    ) -> Result<i32> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
+        let active = guard.active_table().ok_or(Error::State(
+            "recipes/tags endpoint is not active or has been revoked",
+        ))?;
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "recipes/tags endpoint epoch/lifetime mismatch or unfinalized",
+            ));
+        }
+        if active.publication_id() != expected_publication_id {
+            return Err(Error::State(
+                "recipes/tags endpoint publication changed mid-packet",
+            ));
+        }
+        let translated =
+            guard.translate_outbound(expected_epoch, expected_lifetime, local.local_id)?;
+        if translated.id != local.id {
+            return Err(Error::Invalid(
+                "local registry ref id does not match published local_id",
+            ));
+        }
+        Ok(translated.server_id)
     }
 
     pub fn translate_inbound(
@@ -2025,6 +2115,7 @@ pub struct AwardStatsPacket {
 /// particle codecs, sharing the active item/NBT budgets and registry tables.
 pub struct RecipesTagsCustomContext<'a, 't> {
     translator: &'a RecipesTagsTranslator<'t>,
+    publication_id: u64,
     stack_budget: &'a mut StackBudget,
     nbt_budget: &'a mut NbtBudget,
 }
@@ -2035,11 +2126,13 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
     }
 
     pub fn translate_inbound(&self, registry: &str, server_id: i32) -> Result<LocalRegistryRef> {
-        self.translator.translate_inbound(registry, server_id)
+        self.translator
+            .translate_inbound(registry, server_id, self.publication_id)
     }
 
     pub fn translate_outbound(&self, registry: &str, local: &LocalRegistryRef) -> Result<i32> {
-        self.translator.translate_outbound(registry, local)
+        self.translator
+            .translate_outbound(registry, local, self.publication_id)
     }
 
     pub fn decode_non_empty_item_stack(
@@ -2069,8 +2162,12 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
     }
 
     pub fn decode_ingredient(&mut self, r: &mut ComponentWireReader<'_>) -> Result<Ingredient> {
-        self.translator
-            .decode_ingredient(r, self.stack_budget, self.nbt_budget)
+        self.translator.decode_ingredient(
+            r,
+            self.stack_budget,
+            self.nbt_budget,
+            self.publication_id,
+        )
     }
 
     pub fn encode_ingredient(
@@ -2078,8 +2175,13 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
         ingredient: &Ingredient,
         w: &mut ComponentWireWriter,
     ) -> Result<()> {
-        self.translator
-            .encode_ingredient(ingredient, w, self.stack_budget, self.nbt_budget)
+        self.translator.encode_ingredient(
+            ingredient,
+            w,
+            self.stack_budget,
+            self.nbt_budget,
+            self.publication_id,
+        )
     }
 
     pub fn decode_nbt_value(&mut self, r: &mut ComponentWireReader<'_>) -> Result<ItemNbt> {
@@ -2272,6 +2374,18 @@ enum ParticleDispatch {
 /// Bidirectional semantic translator for Step 23 (`recipes-tags`) wired into
 /// Step 19's [`crate::content_transaction::ContentTransactionHost`], Step 20's
 /// [`ItemSemanticTranslator`], and optionally Step 21's [`BlockStateTable`].
+const CORE_REQUIRED_REGISTRIES: [&str; 3] = [
+    REGISTRY_RECIPE_TYPE,
+    REGISTRY_RECIPE_SERIALIZER,
+    REGISTRY_MENU,
+];
+
+#[derive(Debug, Default)]
+struct RecipeIndexState {
+    active_generation: Option<u64>,
+    latest_decoded_recipes: Option<BTreeMap<Id, LocalRegistryRef>>,
+}
+
 pub struct RecipesTagsTranslator<'a> {
     translator_id: u64,
     epoch: u64,
@@ -2281,7 +2395,8 @@ pub struct RecipesTagsTranslator<'a> {
     block_states: Option<&'a BlockStateTable>,
     backing: TranslatorBacking<'a>,
     custom_codecs: RecipesTagsCustomCodecs,
-    active_recipe_generation: Mutex<Option<u64>>,
+    bound_publication_id: Mutex<Option<u64>>,
+    recipe_index_state: Mutex<RecipeIndexState>,
 }
 
 impl<'a> RecipesTagsTranslator<'a> {
@@ -2370,9 +2485,10 @@ impl<'a> RecipesTagsTranslator<'a> {
             block_states,
             backing: TranslatorBacking::Endpoints { inbound, outbound },
             custom_codecs,
-            active_recipe_generation: Mutex::new(None),
+            bound_publication_id: Mutex::new(None),
+            recipe_index_state: Mutex::new(RecipeIndexState::default()),
         };
-        if translator.all_endpoints_active() {
+        if translator.core_endpoints_active() {
             translator.verify_active_publication()?;
         }
         Ok(translator)
@@ -2429,7 +2545,8 @@ impl<'a> RecipesTagsTranslator<'a> {
             block_states,
             backing: TranslatorBacking::Snapshot(snapshot),
             custom_codecs,
-            active_recipe_generation: Mutex::new(None),
+            bound_publication_id: Mutex::new(None),
+            recipe_index_state: Mutex::new(RecipeIndexState::default()),
         };
         translator.verify_active_publication()?;
         Ok(translator)
@@ -2487,9 +2604,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                         outbound: outbound.clone(),
                     },
                     custom_codecs: self.custom_codecs.clone(),
-                    active_recipe_generation: Mutex::new(None),
+                    bound_publication_id: Mutex::new(None),
+                    recipe_index_state: Mutex::new(RecipeIndexState::default()),
                 };
-                if translator.all_endpoints_active() {
+                if translator.core_endpoints_active() {
                     translator.verify_active_publication()?;
                 }
                 Ok(translator)
@@ -2520,19 +2638,29 @@ impl<'a> RecipesTagsTranslator<'a> {
         )
     }
 
-    fn all_endpoints_active(&self) -> bool {
+    fn core_endpoints_active(&self) -> bool {
         match &self.backing {
-            TranslatorBacking::Endpoints { inbound, outbound } => inbound
-                .values()
-                .chain(outbound.values())
-                .all(|reader| reader.active_epoch().is_some()),
+            TranslatorBacking::Endpoints { inbound, outbound } => {
+                CORE_REQUIRED_REGISTRIES.iter().all(|req| {
+                    Id::parse(req).is_ok_and(|id| {
+                        inbound.get(&id).is_some_and(|r| r.active_epoch().is_some())
+                            && outbound
+                                .get(&id)
+                                .is_some_and(|r| r.active_epoch().is_some())
+                    })
+                })
+            }
             TranslatorBacking::Snapshot(_) => true,
         }
     }
 
     /// Verify that this translator, its `ItemSemanticTranslator`, its optional
-    /// `BlockStateTable`, and every bound endpoint/snapshot currently share a
-    /// single active content publication matching `(self.epoch, &self.lifetime)`.
+    /// `BlockStateTable`, all required core endpoints, and any active optional
+    /// endpoints (or snapshot) currently share a single finalized content
+    /// publication matching `(self.epoch, &self.lifetime)`, and pin this
+    /// translator instance to its first observed `publication_id` so a
+    /// replacement host reusing `(epoch, lifetime)` still requires an explicit
+    /// rebind.
     fn verify_active_publication(&self) -> Result<u64> {
         let item_pub = self.item_translator.live_publication_id()?;
         if let Some(bs) = self.block_states {
@@ -2549,12 +2677,43 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
         match &self.backing {
             TranslatorBacking::Endpoints { inbound, outbound } => {
-                for reader in inbound.values().chain(outbound.values()) {
-                    let pub_id = reader.active_publication_id(self.epoch, &self.lifetime)?;
-                    if pub_id != item_pub {
-                        return Err(Error::State(
-                            "recipes/tags endpoint publication does not match item translator publication",
-                        ));
+                for (reg_id, in_reader) in inbound {
+                    let out_reader = outbound.get(reg_id).ok_or_else(|| {
+                        Error::Missing(format!("unbound outbound registry {reg_id}"))
+                    })?;
+                    let is_core = CORE_REQUIRED_REGISTRIES.contains(&reg_id.as_str());
+                    if is_core {
+                        let in_pub = in_reader.active_publication_id(self.epoch, &self.lifetime)?;
+                        let out_pub =
+                            out_reader.active_publication_id(self.epoch, &self.lifetime)?;
+                        if in_pub != item_pub || out_pub != item_pub {
+                            return Err(Error::State(
+                                "recipes/tags core endpoint publication does not match item translator publication",
+                            ));
+                        }
+                    } else {
+                        let in_pub = in_reader
+                            .active_publication_id_if_active(self.epoch, &self.lifetime)?;
+                        let out_pub = out_reader
+                            .active_publication_id_if_active(self.epoch, &self.lifetime)?;
+                        match (in_pub, out_pub) {
+                            (Some(ip), Some(op)) => {
+                                if ip != item_pub || op != item_pub {
+                                    return Err(Error::State(
+                                        "recipes/tags optional endpoint publication does not match item translator publication",
+                                    ));
+                                }
+                            }
+                            (None, None) => {
+                                // Optional registry omitted by server sync: allowed for unrelated
+                                // packets, while any packet referencing this registry still fails closed.
+                            }
+                            _ => {
+                                return Err(Error::State(
+                                    "recipes/tags optional endpoint is active in only one direction",
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -2571,12 +2730,32 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
             }
         }
+        let mut bound = self
+            .bound_publication_id
+            .lock()
+            .map_err(|_| Error::State("bound publication mutex poisoned"))?;
+        match *bound {
+            Some(pinned) if pinned != item_pub => {
+                return Err(Error::State(
+                    "recipes/tags translator is pinned to a different content publication; rebind required",
+                ));
+            }
+            None => {
+                *bound = Some(item_pub);
+            }
+            Some(_) => {}
+        }
         Ok(item_pub)
     }
 
-    fn ensure_registry_bound(&self, registry: &str) -> Result<()> {
+    fn with_packet_publication<T>(&self, f: impl FnOnce(u64) -> Result<T>) -> Result<T> {
+        let pub_id = self.verify_active_publication()?;
+        self.item_translator
+            .with_publication_scope(pub_id, || f(pub_id))
+    }
+
+    fn ensure_registry_bound(&self, registry: &str, expected_pub_id: u64) -> Result<()> {
         let reg_id = Id::parse(registry)?;
-        self.verify_active_publication()?;
         match &self.backing {
             TranslatorBacking::Endpoints { inbound, outbound } => {
                 let in_reader = inbound
@@ -2587,31 +2766,46 @@ impl<'a> RecipesTagsTranslator<'a> {
                     .ok_or_else(|| Error::Missing(format!("unbound registry {reg_id}")))?;
                 let in_pub = in_reader.active_publication_id(self.epoch, &self.lifetime)?;
                 let out_pub = out_reader.active_publication_id(self.epoch, &self.lifetime)?;
-                if in_pub != out_pub {
+                if in_pub != expected_pub_id || out_pub != expected_pub_id {
                     return Err(Error::State(
-                        "inbound and outbound endpoints do not share a common publication",
+                        "registry endpoint publication does not match packet publication",
                     ));
                 }
                 Ok(())
             }
             TranslatorBacking::Snapshot(snapshot) => {
+                if snapshot.publication_id() != expected_pub_id {
+                    return Err(Error::State("recipes/tags snapshot publication mismatch"));
+                }
                 snapshot.table(&reg_id)?;
                 Ok(())
             }
         }
     }
 
-    fn translate_inbound(&self, registry: &str, server_id: i32) -> Result<LocalRegistryRef> {
+    fn translate_inbound(
+        &self,
+        registry: &str,
+        server_id: i32,
+        expected_pub_id: u64,
+    ) -> Result<LocalRegistryRef> {
         let reg_id = Id::parse(registry)?;
-        self.verify_active_publication()?;
         match &self.backing {
             TranslatorBacking::Endpoints { inbound, .. } => {
                 let handle = inbound
                     .get(&reg_id)
                     .ok_or_else(|| Error::Missing(format!("unbound inbound registry {reg_id}")))?;
-                handle.translate_inbound(self.epoch, &self.lifetime, server_id)
+                handle.translate_inbound_for_publication(
+                    self.epoch,
+                    &self.lifetime,
+                    expected_pub_id,
+                    server_id,
+                )
             }
             TranslatorBacking::Snapshot(snapshot) => {
+                if snapshot.publication_id() != expected_pub_id {
+                    return Err(Error::State("recipes/tags snapshot publication mismatch"));
+                }
                 let table = snapshot.table(&reg_id)?;
                 let entry = table.translate_inbound(server_id)?;
                 Ok(LocalRegistryRef {
@@ -2622,17 +2816,29 @@ impl<'a> RecipesTagsTranslator<'a> {
         }
     }
 
-    fn translate_outbound(&self, registry: &str, local: &LocalRegistryRef) -> Result<i32> {
+    fn translate_outbound(
+        &self,
+        registry: &str,
+        local: &LocalRegistryRef,
+        expected_pub_id: u64,
+    ) -> Result<i32> {
         let reg_id = Id::parse(registry)?;
-        self.verify_active_publication()?;
         match &self.backing {
             TranslatorBacking::Endpoints { outbound, .. } => {
                 let handle = outbound
                     .get(&reg_id)
                     .ok_or_else(|| Error::Missing(format!("unbound outbound registry {reg_id}")))?;
-                handle.translate_outbound(self.epoch, &self.lifetime, local)
+                handle.translate_outbound_for_publication(
+                    self.epoch,
+                    &self.lifetime,
+                    expected_pub_id,
+                    local,
+                )
             }
             TranslatorBacking::Snapshot(snapshot) => {
+                if snapshot.publication_id() != expected_pub_id {
+                    return Err(Error::State("recipes/tags snapshot publication mismatch"));
+                }
                 let table = snapshot.table(&reg_id)?;
                 let entry = table.translate_outbound(local.local_id)?;
                 if entry.id != local.id {
@@ -2647,6 +2853,10 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Build a publication-bound [`RecipeIndex`] for `pkt` and record it as this
     /// translator's active recipe-set generation, superseding any earlier index.
+    ///
+    /// Once an inbound [`UpdateRecipesPacket`] has been decoded on this
+    /// translator, only a packet matching the latest decoded inbound recipe set
+    /// may be indexed (re-indexing an older decoded packet is rejected).
     pub fn build_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
         let publication_id = self.verify_active_publication()?;
         let mut recipes = BTreeMap::new();
@@ -2658,12 +2868,19 @@ impl<'a> RecipesTagsTranslator<'a> {
                 return Err(Error::Duplicate(format!("recipe {}", holder.id)));
             }
         }
-        let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let mut active = self
-            .active_recipe_generation
+        let mut state = self
+            .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        *active = Some(generation);
+        if let Some(expected) = &state.latest_decoded_recipes {
+            if &recipes != expected {
+                return Err(Error::State(
+                    "recipe packet does not match the latest decoded inbound recipe set",
+                ));
+            }
+        }
+        let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
+        state.active_generation = Some(generation);
         Ok(RecipeIndex {
             translator_id: self.translator_id,
             publication_id,
@@ -2685,11 +2902,11 @@ impl<'a> RecipesTagsTranslator<'a> {
                 "recipe index does not belong to this active translator publication",
             ));
         }
-        let active = self
-            .active_recipe_generation
+        let state = self
+            .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        if *active != Some(index.generation) {
+        if state.active_generation != Some(index.generation) {
             return Err(Error::State(
                 "recipe index has been superseded by a newer recipe publication",
             ));
@@ -2726,99 +2943,102 @@ impl<'a> RecipesTagsTranslator<'a> {
         phase: Phase,
         bytes: &[u8],
     ) -> Result<UpdateTagsPacket> {
-        self.verify_active_publication()?;
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let reg_count = r.read_count(self.limits.max_tag_registries)?;
-        let mut registries = Vec::with_capacity(reg_count);
-        let mut seen_registries = BTreeSet::new();
-        let mut total_entries = 0usize;
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let reg_count = r.read_count(self.limits.max_tag_registries)?;
+            let mut registries = Vec::with_capacity(reg_count);
+            let mut seen_registries = BTreeSet::new();
+            let mut total_entries = 0usize;
 
-        for _ in 0..reg_count {
-            let registry = r.read_id()?;
-            if !seen_registries.insert(registry.clone()) {
-                return Err(Error::Duplicate(format!("tag registry {registry}")));
-            }
-            self.ensure_registry_bound(registry.as_str())?;
-            let tag_count = r.read_count(self.limits.max_tags_per_registry)?;
-            let mut tags = Vec::with_capacity(tag_count);
-            let mut seen_tags = BTreeSet::new();
+            for _ in 0..reg_count {
+                let registry = r.read_id()?;
+                if !seen_registries.insert(registry.clone()) {
+                    return Err(Error::Duplicate(format!("tag registry {registry}")));
+                }
+                self.ensure_registry_bound(registry.as_str(), pub_id)?;
+                let tag_count = r.read_count(self.limits.max_tags_per_registry)?;
+                let mut tags = Vec::with_capacity(tag_count);
+                let mut seen_tags = BTreeSet::new();
 
-            for _ in 0..tag_count {
-                let tag = r.read_id()?;
-                if !seen_tags.insert(tag.clone()) {
-                    return Err(Error::Duplicate(format!("tag {tag} in {registry}")));
-                }
-                let entry_count = r.read_count(self.limits.max_entries_per_tag)?;
-                total_entries = total_entries
-                    .checked_add(entry_count)
-                    .filter(|n| *n <= self.limits.max_total_tag_entries)
-                    .ok_or(Error::Limit("total tag entries"))?;
-                let mut entries = Vec::with_capacity(entry_count);
-                let mut seen_ids = BTreeSet::new();
-                for _ in 0..entry_count {
-                    let server_id = r.read_varint()?;
-                    if server_id < 0 {
-                        return Err(Error::Invalid("negative tag numeric id"));
+                for _ in 0..tag_count {
+                    let tag = r.read_id()?;
+                    if !seen_tags.insert(tag.clone()) {
+                        return Err(Error::Duplicate(format!("tag {tag} in {registry}")));
                     }
-                    if !seen_ids.insert(server_id) {
-                        return Err(Error::Duplicate(format!(
-                            "tag entry {server_id} in {registry}#{tag}"
-                        )));
+                    let entry_count = r.read_count(self.limits.max_entries_per_tag)?;
+                    total_entries = total_entries
+                        .checked_add(entry_count)
+                        .filter(|n| *n <= self.limits.max_total_tag_entries)
+                        .ok_or(Error::Limit("total tag entries"))?;
+                    let mut entries = Vec::with_capacity(entry_count);
+                    let mut seen_ids = BTreeSet::new();
+                    for _ in 0..entry_count {
+                        let server_id = r.read_varint()?;
+                        if server_id < 0 {
+                            return Err(Error::Invalid("negative tag numeric id"));
+                        }
+                        if !seen_ids.insert(server_id) {
+                            return Err(Error::Duplicate(format!(
+                                "tag entry {server_id} in {registry}#{tag}"
+                            )));
+                        }
+                        let local = self.translate_inbound(registry.as_str(), server_id, pub_id)?;
+                        entries.push(local);
                     }
-                    let local = self.translate_inbound(registry.as_str(), server_id)?;
-                    entries.push(local);
+                    tags.push(TagEntry { tag, entries });
                 }
-                tags.push(TagEntry { tag, entries });
+                registries.push(TagRegistryEntries { registry, tags });
             }
-            registries.push(TagRegistryEntries { registry, tags });
-        }
-        r.finish()?;
-        Ok(UpdateTagsPacket { phase, registries })
+            r.finish()?;
+            Ok(UpdateTagsPacket { phase, registries })
+        })
     }
 
     /// Encode a local [`UpdateTagsPacket`] into outbound wire bytes using server numeric IDs.
     pub fn encode_outbound_update_tags(&self, pkt: &UpdateTagsPacket) -> Result<Vec<u8>> {
-        self.verify_active_publication()?;
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        w.write_count(pkt.registries.len(), self.limits.max_tag_registries)?;
-        let mut seen_registries = BTreeSet::new();
-        let mut total_entries = 0usize;
+        self.with_packet_publication(|pub_id| {
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            w.write_count(pkt.registries.len(), self.limits.max_tag_registries)?;
+            let mut seen_registries = BTreeSet::new();
+            let mut total_entries = 0usize;
 
-        for reg in &pkt.registries {
-            if !seen_registries.insert(reg.registry.clone()) {
-                return Err(Error::Duplicate(format!("tag registry {}", reg.registry)));
-            }
-            self.ensure_registry_bound(reg.registry.as_str())?;
-            w.write_id(&reg.registry)?;
-            w.write_count(reg.tags.len(), self.limits.max_tags_per_registry)?;
-            let mut seen_tags = BTreeSet::new();
-            for tag_entry in &reg.tags {
-                if !seen_tags.insert(tag_entry.tag.clone()) {
-                    return Err(Error::Duplicate(format!(
-                        "tag {} in {}",
-                        tag_entry.tag, reg.registry
-                    )));
+            for reg in &pkt.registries {
+                if !seen_registries.insert(reg.registry.clone()) {
+                    return Err(Error::Duplicate(format!("tag registry {}", reg.registry)));
                 }
-                w.write_id(&tag_entry.tag)?;
-                w.write_count(tag_entry.entries.len(), self.limits.max_entries_per_tag)?;
-                total_entries = total_entries
-                    .checked_add(tag_entry.entries.len())
-                    .filter(|n| *n <= self.limits.max_total_tag_entries)
-                    .ok_or(Error::Limit("total tag entries"))?;
-                let mut seen_local = BTreeSet::new();
-                for local in &tag_entry.entries {
-                    if !seen_local.insert(local.local_id) {
+                self.ensure_registry_bound(reg.registry.as_str(), pub_id)?;
+                w.write_id(&reg.registry)?;
+                w.write_count(reg.tags.len(), self.limits.max_tags_per_registry)?;
+                let mut seen_tags = BTreeSet::new();
+                for tag_entry in &reg.tags {
+                    if !seen_tags.insert(tag_entry.tag.clone()) {
                         return Err(Error::Duplicate(format!(
-                            "tag entry {} in {}#{}",
-                            local.local_id, reg.registry, tag_entry.tag
+                            "tag {} in {}",
+                            tag_entry.tag, reg.registry
                         )));
                     }
-                    let server_id = self.translate_outbound(reg.registry.as_str(), local)?;
-                    w.write_varint(server_id)?;
+                    w.write_id(&tag_entry.tag)?;
+                    w.write_count(tag_entry.entries.len(), self.limits.max_entries_per_tag)?;
+                    total_entries = total_entries
+                        .checked_add(tag_entry.entries.len())
+                        .filter(|n| *n <= self.limits.max_total_tag_entries)
+                        .ok_or(Error::Limit("total tag entries"))?;
+                    let mut seen_local = BTreeSet::new();
+                    for local in &tag_entry.entries {
+                        if !seen_local.insert(local.local_id) {
+                            return Err(Error::Duplicate(format!(
+                                "tag entry {} in {}#{}",
+                                local.local_id, reg.registry, tag_entry.tag
+                            )));
+                        }
+                        let server_id =
+                            self.translate_outbound(reg.registry.as_str(), local, pub_id)?;
+                        w.write_varint(server_id)?;
+                    }
                 }
             }
-        }
-        Ok(w.finish())
+            Ok(w.finish())
+        })
     }
 
     // ------------------------------------------------------------------------
@@ -2830,14 +3050,18 @@ impl<'a> RecipesTagsTranslator<'a> {
         r: &mut ComponentWireReader<'_>,
         stack_budget: &mut StackBudget,
         nbt_budget: &mut NbtBudget,
+        pub_id: u64,
     ) -> Result<Ingredient> {
         let marker = r.read_varint()?;
         if marker == -1 {
             // NeoForge 21.1.248 custom ingredient wire format:
             // VarInt(-1) + VarInt(neoforge:ingredient_serializer id) + custom payload
             let serializer_server_id = r.read_varint()?;
-            let serializer =
-                self.translate_inbound(REGISTRY_INGREDIENT_SERIALIZER, serializer_server_id)?;
+            let serializer = self.translate_inbound(
+                REGISTRY_INGREDIENT_SERIALIZER,
+                serializer_server_id,
+                pub_id,
+            )?;
             let codec = self
                 .custom_codecs
                 .ingredients
@@ -2850,6 +3074,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 })?;
             let mut ctx = RecipesTagsCustomContext {
                 translator: self,
+                publication_id: pub_id,
                 stack_budget,
                 nbt_budget,
             };
@@ -2885,6 +3110,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         w: &mut ComponentWireWriter,
         stack_budget: &mut StackBudget,
         nbt_budget: &mut NbtBudget,
+        pub_id: u64,
     ) -> Result<()> {
         match ingredient {
             Ingredient::Vanilla(items) => {
@@ -2918,11 +3144,12 @@ impl<'a> RecipesTagsTranslator<'a> {
                         ))
                     })?;
                 let server_id =
-                    self.translate_outbound(REGISTRY_INGREDIENT_SERIALIZER, serializer)?;
+                    self.translate_outbound(REGISTRY_INGREDIENT_SERIALIZER, serializer, pub_id)?;
                 w.write_varint(-1)?;
                 w.write_varint(server_id)?;
                 let mut ctx = RecipesTagsCustomContext {
                     translator: self,
+                    publication_id: pub_id,
                     stack_budget,
                     nbt_budget,
                 };
@@ -2934,54 +3161,290 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// Decode and semantically translate an inbound `ClientboundUpdateRecipesPacket`
     /// (`minecraft:update_recipes`).
     pub fn decode_inbound_update_recipes(&self, bytes: &[u8]) -> Result<UpdateRecipesPacket> {
-        self.verify_active_publication()?;
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let mut stack_budget = StackBudget::with_max_stacks(
-            self.item_translator.limits().max_nesting_depth,
-            self.limits.max_recipe_packet_stacks,
-        );
-        let mut nbt_budget = NbtBudget::default();
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let mut stack_budget = StackBudget::with_max_stacks(
+                self.item_translator.limits().max_nesting_depth,
+                self.limits.max_recipe_packet_stacks,
+            );
+            let mut nbt_budget = NbtBudget::default();
 
-        let count = r.read_count(self.limits.max_recipes)?;
-        let mut recipes = Vec::with_capacity(count);
-        let mut seen_ids = BTreeSet::new();
+            let count = r.read_count(self.limits.max_recipes)?;
+            let mut recipes = Vec::with_capacity(count);
+            let mut seen_ids = BTreeSet::new();
 
-        for _ in 0..count {
-            let id = r.read_id()?;
-            if !seen_ids.insert(id.clone()) {
-                return Err(Error::Duplicate(format!("recipe {id}")));
-            }
-            let serializer_server_id = r.read_varint()?;
-            let serializer =
-                self.translate_inbound(REGISTRY_RECIPE_SERIALIZER, serializer_server_id)?;
+            for _ in 0..count {
+                let id = r.read_id()?;
+                if !seen_ids.insert(id.clone()) {
+                    return Err(Error::Duplicate(format!("recipe {id}")));
+                }
+                let serializer_server_id = r.read_varint()?;
+                let serializer = self.translate_inbound(
+                    REGISTRY_RECIPE_SERIALIZER,
+                    serializer_server_id,
+                    pub_id,
+                )?;
 
-            let body = match serializer.id.as_str() {
-                "minecraft:crafting_shaped" => {
-                    let group = r.read_string(self.limits.max_recipe_string_bytes)?;
-                    let category = CraftingBookCategory::from_wire(r.read_varint()?)?;
-                    let width = r.read_count(self.limits.max_crafting_grid_dim)?;
-                    let height = r.read_count(self.limits.max_crafting_grid_dim)?;
-                    if width == 0 || height == 0 {
-                        return Err(Error::Invalid("shaped recipe dimension must be positive"));
+                let body = match serializer.id.as_str() {
+                    "minecraft:crafting_shaped" => {
+                        let group = r.read_string(self.limits.max_recipe_string_bytes)?;
+                        let category = CraftingBookCategory::from_wire(r.read_varint()?)?;
+                        let width = r.read_count(self.limits.max_crafting_grid_dim)?;
+                        let height = r.read_count(self.limits.max_crafting_grid_dim)?;
+                        if width == 0 || height == 0 {
+                            return Err(Error::Invalid("shaped recipe dimension must be positive"));
+                        }
+                        let total = width
+                            .checked_mul(height)
+                            .ok_or(Error::Limit("shaped recipe grid"))?;
+                        let mut ingredients = Vec::with_capacity(total);
+                        for _ in 0..total {
+                            ingredients.push(self.decode_ingredient(
+                                &mut r,
+                                &mut stack_budget,
+                                &mut nbt_budget,
+                                pub_id,
+                            )?);
+                        }
+                        let result = self.item_translator.decode_non_empty_stack(
+                            &mut r,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
+                        let show_notification = r.read_bool()?;
+                        RecipeBody::CraftingShaped {
+                            group,
+                            category,
+                            width,
+                            height,
+                            ingredients,
+                            result,
+                            show_notification,
+                        }
                     }
-                    let total = width
-                        .checked_mul(height)
-                        .ok_or(Error::Limit("shaped recipe grid"))?;
-                    let mut ingredients = Vec::with_capacity(total);
-                    for _ in 0..total {
-                        ingredients.push(self.decode_ingredient(
+                    "minecraft:crafting_shapeless" => {
+                        let group = r.read_string(self.limits.max_recipe_string_bytes)?;
+                        let category = CraftingBookCategory::from_wire(r.read_varint()?)?;
+                        let ing_count = r.read_count(self.limits.max_shapeless_ingredients)?;
+                        if ing_count == 0 {
+                            return Err(Error::Invalid(
+                                "shapeless recipe must have at least one ingredient",
+                            ));
+                        }
+                        let mut ingredients = Vec::with_capacity(ing_count);
+                        for _ in 0..ing_count {
+                            ingredients.push(self.decode_ingredient(
+                                &mut r,
+                                &mut stack_budget,
+                                &mut nbt_budget,
+                                pub_id,
+                            )?);
+                        }
+                        let result = self.item_translator.decode_non_empty_stack(
+                            &mut r,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
+                        RecipeBody::CraftingShapeless {
+                            group,
+                            category,
+                            ingredients,
+                            result,
+                        }
+                    }
+                    s if CookingRecipeKind::from_serializer_id(s).is_some() => {
+                        let kind = CookingRecipeKind::from_serializer_id(s)
+                            .ok_or(Error::Invalid("cooking serializer"))?;
+                        let group = r.read_string(self.limits.max_recipe_string_bytes)?;
+                        let category = CookingBookCategory::from_wire(r.read_varint()?)?;
+                        let ingredient = self.decode_ingredient(
                             &mut r,
                             &mut stack_budget,
                             &mut nbt_budget,
-                        )?);
+                            pub_id,
+                        )?;
+                        let result = self.item_translator.decode_non_empty_stack(
+                            &mut r,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
+                        let experience_bits = r.read_f32_finite()?;
+                        if f32::from_bits(experience_bits) < 0.0 {
+                            return Err(Error::Invalid("negative cooking experience"));
+                        }
+                        let cooking_time = r.read_varint()?;
+                        if cooking_time < 0 {
+                            return Err(Error::Invalid("negative cooking time"));
+                        }
+                        RecipeBody::Cooking {
+                            kind,
+                            group,
+                            category,
+                            ingredient,
+                            result,
+                            experience_bits,
+                            cooking_time,
+                        }
                     }
-                    let result = self.item_translator.decode_non_empty_stack(
-                        &mut r,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
-                    let show_notification = r.read_bool()?;
+                    "minecraft:stonecutting" => {
+                        let group = r.read_string(self.limits.max_recipe_string_bytes)?;
+                        let ingredient = self.decode_ingredient(
+                            &mut r,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        let result = self.item_translator.decode_non_empty_stack(
+                            &mut r,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
+                        RecipeBody::Stonecutting {
+                            group,
+                            ingredient,
+                            result,
+                        }
+                    }
+                    "minecraft:smithing_transform" => {
+                        let template = self.decode_ingredient(
+                            &mut r,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        let base = self.decode_ingredient(
+                            &mut r,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        let addition = self.decode_ingredient(
+                            &mut r,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        let result = self.item_translator.decode_non_empty_stack(
+                            &mut r,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
+                        RecipeBody::SmithingTransform {
+                            template,
+                            base,
+                            addition,
+                            result,
+                        }
+                    }
+                    "minecraft:smithing_trim" => {
+                        let template = self.decode_ingredient(
+                            &mut r,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        let base = self.decode_ingredient(
+                            &mut r,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        let addition = self.decode_ingredient(
+                            &mut r,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        RecipeBody::SmithingTrim {
+                            template,
+                            base,
+                            addition,
+                        }
+                    }
+                    s if is_builtin_special_crafting_serializer(s) => {
+                        let category = CraftingBookCategory::from_wire(r.read_varint()?)?;
+                        RecipeBody::SpecialCrafting { category }
+                    }
+                    _ => {
+                        let codec =
+                            self.custom_codecs
+                                .recipes
+                                .get(&serializer.id)
+                                .ok_or_else(|| {
+                                    Error::UnsupportedTask(format!(
+                                        "unregistered recipe serializer {}",
+                                        serializer.id
+                                    ))
+                                })?;
+                        let mut ctx = RecipesTagsCustomContext {
+                            translator: self,
+                            publication_id: pub_id,
+                            stack_budget: &mut stack_budget,
+                            nbt_budget: &mut nbt_budget,
+                        };
+                        let val = codec.decode_inbound(&mut r, &mut ctx)?;
+                        if val.as_bytes().len() > self.limits.max_custom_recipe_bytes {
+                            return Err(Error::Limit("custom recipe payload"));
+                        }
+                        RecipeBody::Custom(val)
+                    }
+                };
+
+                recipes.push(RecipeHolder {
+                    id,
+                    serializer,
+                    body,
+                });
+            }
+
+            r.finish()?;
+            // Decoding a new inbound recipe set invalidates any previously issued RecipeIndex
+            // and records the latest decoded recipe set so older packets cannot be re-indexed.
+            let decoded_map: BTreeMap<Id, LocalRegistryRef> = recipes
+                .iter()
+                .map(|h| (h.id.clone(), h.serializer.clone()))
+                .collect();
+            let mut state = self
+                .recipe_index_state
+                .lock()
+                .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+            state.active_generation = None;
+            state.latest_decoded_recipes = Some(decoded_map);
+            Ok(UpdateRecipesPacket { recipes })
+        })
+    }
+
+    /// Encode a local [`UpdateRecipesPacket`] into outbound wire bytes.
+    pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
+        self.with_packet_publication(|pub_id| {
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            let mut stack_budget = StackBudget::with_max_stacks(
+                self.item_translator.limits().max_nesting_depth,
+                self.limits.max_recipe_packet_stacks,
+            );
+            let mut nbt_budget = NbtBudget::default();
+
+            w.write_count(pkt.recipes.len(), self.limits.max_recipes)?;
+            let mut seen_ids = BTreeSet::new();
+
+            for holder in &pkt.recipes {
+                if !seen_ids.insert(holder.id.clone()) {
+                    return Err(Error::Duplicate(format!("recipe {}", holder.id)));
+                }
+                w.write_id(&holder.id)?;
+                let serializer_server_id = self.translate_outbound(
+                    REGISTRY_RECIPE_SERIALIZER,
+                    &holder.serializer,
+                    pub_id,
+                )?;
+                w.write_varint(serializer_server_id)?;
+
+                match &holder.body {
                     RecipeBody::CraftingShaped {
                         group,
                         category,
@@ -2990,58 +3453,79 @@ impl<'a> RecipesTagsTranslator<'a> {
                         ingredients,
                         result,
                         show_notification,
-                    }
-                }
-                "minecraft:crafting_shapeless" => {
-                    let group = r.read_string(self.limits.max_recipe_string_bytes)?;
-                    let category = CraftingBookCategory::from_wire(r.read_varint()?)?;
-                    let ing_count = r.read_count(self.limits.max_shapeless_ingredients)?;
-                    if ing_count == 0 {
-                        return Err(Error::Invalid(
-                            "shapeless recipe must have at least one ingredient",
-                        ));
-                    }
-                    let mut ingredients = Vec::with_capacity(ing_count);
-                    for _ in 0..ing_count {
-                        ingredients.push(self.decode_ingredient(
-                            &mut r,
+                    } => {
+                        if holder.serializer.id.as_str() != "minecraft:crafting_shaped" {
+                            return Err(Error::Invalid("serializer mismatch for CraftingShaped"));
+                        }
+                        if *width == 0
+                            || *height == 0
+                            || *width > self.limits.max_crafting_grid_dim
+                            || *height > self.limits.max_crafting_grid_dim
+                        {
+                            return Err(Error::Invalid("shaped recipe grid dimensions"));
+                        }
+                        if width.checked_mul(*height) != Some(ingredients.len()) {
+                            return Err(Error::Invalid(
+                                "shaped recipe ingredient count must equal width * height",
+                            ));
+                        }
+                        w.write_string(group, self.limits.max_recipe_string_bytes)?;
+                        w.write_varint(category.to_wire())?;
+                        w.write_count(*width, self.limits.max_crafting_grid_dim)?;
+                        w.write_count(*height, self.limits.max_crafting_grid_dim)?;
+                        for ing in ingredients {
+                            self.encode_ingredient(
+                                ing,
+                                &mut w,
+                                &mut stack_budget,
+                                &mut nbt_budget,
+                                pub_id,
+                            )?;
+                        }
+                        self.item_translator.encode_non_empty_stack(
+                            result,
+                            &mut w,
+                            1,
                             &mut stack_budget,
                             &mut nbt_budget,
-                        )?);
+                        )?;
+                        w.write_bool(*show_notification)?;
                     }
-                    let result = self.item_translator.decode_non_empty_stack(
-                        &mut r,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
                     RecipeBody::CraftingShapeless {
                         group,
                         category,
                         ingredients,
                         result,
-                    }
-                }
-                s if CookingRecipeKind::from_serializer_id(s).is_some() => {
-                    let kind = CookingRecipeKind::from_serializer_id(s)
-                        .ok_or(Error::Invalid("cooking serializer"))?;
-                    let group = r.read_string(self.limits.max_recipe_string_bytes)?;
-                    let category = CookingBookCategory::from_wire(r.read_varint()?)?;
-                    let ingredient =
-                        self.decode_ingredient(&mut r, &mut stack_budget, &mut nbt_budget)?;
-                    let result = self.item_translator.decode_non_empty_stack(
-                        &mut r,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
-                    let experience_bits = r.read_f32_finite()?;
-                    if f32::from_bits(experience_bits) < 0.0 {
-                        return Err(Error::Invalid("negative cooking experience"));
-                    }
-                    let cooking_time = r.read_varint()?;
-                    if cooking_time < 0 {
-                        return Err(Error::Invalid("negative cooking time"));
+                    } => {
+                        if holder.serializer.id.as_str() != "minecraft:crafting_shapeless" {
+                            return Err(Error::Invalid(
+                                "serializer mismatch for CraftingShapeless",
+                            ));
+                        }
+                        if ingredients.is_empty() {
+                            return Err(Error::Invalid(
+                                "shapeless recipe must have at least one ingredient",
+                            ));
+                        }
+                        w.write_string(group, self.limits.max_recipe_string_bytes)?;
+                        w.write_varint(category.to_wire())?;
+                        w.write_count(ingredients.len(), self.limits.max_shapeless_ingredients)?;
+                        for ing in ingredients {
+                            self.encode_ingredient(
+                                ing,
+                                &mut w,
+                                &mut stack_budget,
+                                &mut nbt_budget,
+                                pub_id,
+                            )?;
+                        }
+                        self.item_translator.encode_non_empty_stack(
+                            result,
+                            &mut w,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
                     }
                     RecipeBody::Cooking {
                         kind,
@@ -3051,311 +3535,167 @@ impl<'a> RecipesTagsTranslator<'a> {
                         result,
                         experience_bits,
                         cooking_time,
+                    } => {
+                        if holder.serializer.id.as_str() != kind.serializer_id() {
+                            return Err(Error::Invalid("serializer mismatch for Cooking recipe"));
+                        }
+                        let exp = f32::from_bits(*experience_bits);
+                        if !exp.is_finite() || exp < 0.0 {
+                            return Err(Error::Invalid("cooking experience must be finite >= 0"));
+                        }
+                        if *cooking_time < 0 {
+                            return Err(Error::Invalid("negative cooking time"));
+                        }
+                        w.write_string(group, self.limits.max_recipe_string_bytes)?;
+                        w.write_varint(category.to_wire())?;
+                        self.encode_ingredient(
+                            ingredient,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        self.item_translator.encode_non_empty_stack(
+                            result,
+                            &mut w,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
+                        w.write_f32_finite(*experience_bits)?;
+                        w.write_varint(*cooking_time)?;
                     }
-                }
-                "minecraft:stonecutting" => {
-                    let group = r.read_string(self.limits.max_recipe_string_bytes)?;
-                    let ingredient =
-                        self.decode_ingredient(&mut r, &mut stack_budget, &mut nbt_budget)?;
-                    let result = self.item_translator.decode_non_empty_stack(
-                        &mut r,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
                     RecipeBody::Stonecutting {
                         group,
                         ingredient,
                         result,
+                    } => {
+                        if holder.serializer.id.as_str() != "minecraft:stonecutting" {
+                            return Err(Error::Invalid("serializer mismatch for Stonecutting"));
+                        }
+                        w.write_string(group, self.limits.max_recipe_string_bytes)?;
+                        self.encode_ingredient(
+                            ingredient,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        self.item_translator.encode_non_empty_stack(
+                            result,
+                            &mut w,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
                     }
-                }
-                "minecraft:smithing_transform" => {
-                    let template =
-                        self.decode_ingredient(&mut r, &mut stack_budget, &mut nbt_budget)?;
-                    let base =
-                        self.decode_ingredient(&mut r, &mut stack_budget, &mut nbt_budget)?;
-                    let addition =
-                        self.decode_ingredient(&mut r, &mut stack_budget, &mut nbt_budget)?;
-                    let result = self.item_translator.decode_non_empty_stack(
-                        &mut r,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
                     RecipeBody::SmithingTransform {
                         template,
                         base,
                         addition,
                         result,
+                    } => {
+                        if holder.serializer.id.as_str() != "minecraft:smithing_transform" {
+                            return Err(Error::Invalid(
+                                "serializer mismatch for SmithingTransform",
+                            ));
+                        }
+                        self.encode_ingredient(
+                            template,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        self.encode_ingredient(
+                            base,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        self.encode_ingredient(
+                            addition,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        self.item_translator.encode_non_empty_stack(
+                            result,
+                            &mut w,
+                            1,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                        )?;
                     }
-                }
-                "minecraft:smithing_trim" => {
-                    let template =
-                        self.decode_ingredient(&mut r, &mut stack_budget, &mut nbt_budget)?;
-                    let base =
-                        self.decode_ingredient(&mut r, &mut stack_budget, &mut nbt_budget)?;
-                    let addition =
-                        self.decode_ingredient(&mut r, &mut stack_budget, &mut nbt_budget)?;
                     RecipeBody::SmithingTrim {
                         template,
                         base,
                         addition,
+                    } => {
+                        if holder.serializer.id.as_str() != "minecraft:smithing_trim" {
+                            return Err(Error::Invalid("serializer mismatch for SmithingTrim"));
+                        }
+                        self.encode_ingredient(
+                            template,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        self.encode_ingredient(
+                            base,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
+                        self.encode_ingredient(
+                            addition,
+                            &mut w,
+                            &mut stack_budget,
+                            &mut nbt_budget,
+                            pub_id,
+                        )?;
                     }
-                }
-                s if is_builtin_special_crafting_serializer(s) => {
-                    let category = CraftingBookCategory::from_wire(r.read_varint()?)?;
-                    RecipeBody::SpecialCrafting { category }
-                }
-                _ => {
-                    let codec =
-                        self.custom_codecs
+                    RecipeBody::SpecialCrafting { category } => {
+                        if !is_builtin_special_crafting_serializer(holder.serializer.id.as_str()) {
+                            return Err(Error::Invalid("serializer mismatch for SpecialCrafting"));
+                        }
+                        w.write_varint(category.to_wire())?;
+                    }
+                    RecipeBody::Custom(val) => {
+                        if is_builtin_recipe_serializer(holder.serializer.id.as_str()) {
+                            return Err(Error::Invalid(
+                                "built-in recipe serializer cannot use Custom body",
+                            ));
+                        }
+                        if val.as_bytes().len() > self.limits.max_custom_recipe_bytes {
+                            return Err(Error::Limit("custom recipe payload"));
+                        }
+                        let codec = self
+                            .custom_codecs
                             .recipes
-                            .get(&serializer.id)
+                            .get(&holder.serializer.id)
                             .ok_or_else(|| {
                                 Error::UnsupportedTask(format!(
                                     "unregistered recipe serializer {}",
-                                    serializer.id
+                                    holder.serializer.id
                                 ))
                             })?;
-                    let mut ctx = RecipesTagsCustomContext {
-                        translator: self,
-                        stack_budget: &mut stack_budget,
-                        nbt_budget: &mut nbt_budget,
-                    };
-                    let val = codec.decode_inbound(&mut r, &mut ctx)?;
-                    if val.as_bytes().len() > self.limits.max_custom_recipe_bytes {
-                        return Err(Error::Limit("custom recipe payload"));
+                        let mut ctx = RecipesTagsCustomContext {
+                            translator: self,
+                            publication_id: pub_id,
+                            stack_budget: &mut stack_budget,
+                            nbt_budget: &mut nbt_budget,
+                        };
+                        codec.encode_outbound(val, &mut w, &mut ctx)?;
                     }
-                    RecipeBody::Custom(val)
-                }
-            };
-
-            recipes.push(RecipeHolder {
-                id,
-                serializer,
-                body,
-            });
-        }
-
-        r.finish()?;
-        // Decoding a new inbound recipe set invalidates any previously issued RecipeIndex
-        // until the caller indexes the new packet via `build_recipe_index`.
-        let mut active = self
-            .active_recipe_generation
-            .lock()
-            .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        *active = None;
-        Ok(UpdateRecipesPacket { recipes })
-    }
-
-    /// Encode a local [`UpdateRecipesPacket`] into outbound wire bytes.
-    pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
-        self.verify_active_publication()?;
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        let mut stack_budget = StackBudget::with_max_stacks(
-            self.item_translator.limits().max_nesting_depth,
-            self.limits.max_recipe_packet_stacks,
-        );
-        let mut nbt_budget = NbtBudget::default();
-
-        w.write_count(pkt.recipes.len(), self.limits.max_recipes)?;
-        let mut seen_ids = BTreeSet::new();
-
-        for holder in &pkt.recipes {
-            if !seen_ids.insert(holder.id.clone()) {
-                return Err(Error::Duplicate(format!("recipe {}", holder.id)));
-            }
-            w.write_id(&holder.id)?;
-            let serializer_server_id =
-                self.translate_outbound(REGISTRY_RECIPE_SERIALIZER, &holder.serializer)?;
-            w.write_varint(serializer_server_id)?;
-
-            match &holder.body {
-                RecipeBody::CraftingShaped {
-                    group,
-                    category,
-                    width,
-                    height,
-                    ingredients,
-                    result,
-                    show_notification,
-                } => {
-                    if holder.serializer.id.as_str() != "minecraft:crafting_shaped" {
-                        return Err(Error::Invalid("serializer mismatch for CraftingShaped"));
-                    }
-                    if *width == 0
-                        || *height == 0
-                        || *width > self.limits.max_crafting_grid_dim
-                        || *height > self.limits.max_crafting_grid_dim
-                    {
-                        return Err(Error::Invalid("shaped recipe grid dimensions"));
-                    }
-                    if width.checked_mul(*height) != Some(ingredients.len()) {
-                        return Err(Error::Invalid(
-                            "shaped recipe ingredient count must equal width * height",
-                        ));
-                    }
-                    w.write_string(group, self.limits.max_recipe_string_bytes)?;
-                    w.write_varint(category.to_wire())?;
-                    w.write_count(*width, self.limits.max_crafting_grid_dim)?;
-                    w.write_count(*height, self.limits.max_crafting_grid_dim)?;
-                    for ing in ingredients {
-                        self.encode_ingredient(ing, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    }
-                    self.item_translator.encode_non_empty_stack(
-                        result,
-                        &mut w,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
-                    w.write_bool(*show_notification)?;
-                }
-                RecipeBody::CraftingShapeless {
-                    group,
-                    category,
-                    ingredients,
-                    result,
-                } => {
-                    if holder.serializer.id.as_str() != "minecraft:crafting_shapeless" {
-                        return Err(Error::Invalid("serializer mismatch for CraftingShapeless"));
-                    }
-                    if ingredients.is_empty() {
-                        return Err(Error::Invalid(
-                            "shapeless recipe must have at least one ingredient",
-                        ));
-                    }
-                    w.write_string(group, self.limits.max_recipe_string_bytes)?;
-                    w.write_varint(category.to_wire())?;
-                    w.write_count(ingredients.len(), self.limits.max_shapeless_ingredients)?;
-                    for ing in ingredients {
-                        self.encode_ingredient(ing, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    }
-                    self.item_translator.encode_non_empty_stack(
-                        result,
-                        &mut w,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
-                }
-                RecipeBody::Cooking {
-                    kind,
-                    group,
-                    category,
-                    ingredient,
-                    result,
-                    experience_bits,
-                    cooking_time,
-                } => {
-                    if holder.serializer.id.as_str() != kind.serializer_id() {
-                        return Err(Error::Invalid("serializer mismatch for Cooking recipe"));
-                    }
-                    let exp = f32::from_bits(*experience_bits);
-                    if !exp.is_finite() || exp < 0.0 {
-                        return Err(Error::Invalid("cooking experience must be finite >= 0"));
-                    }
-                    if *cooking_time < 0 {
-                        return Err(Error::Invalid("negative cooking time"));
-                    }
-                    w.write_string(group, self.limits.max_recipe_string_bytes)?;
-                    w.write_varint(category.to_wire())?;
-                    self.encode_ingredient(ingredient, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    self.item_translator.encode_non_empty_stack(
-                        result,
-                        &mut w,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
-                    w.write_f32_finite(*experience_bits)?;
-                    w.write_varint(*cooking_time)?;
-                }
-                RecipeBody::Stonecutting {
-                    group,
-                    ingredient,
-                    result,
-                } => {
-                    if holder.serializer.id.as_str() != "minecraft:stonecutting" {
-                        return Err(Error::Invalid("serializer mismatch for Stonecutting"));
-                    }
-                    w.write_string(group, self.limits.max_recipe_string_bytes)?;
-                    self.encode_ingredient(ingredient, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    self.item_translator.encode_non_empty_stack(
-                        result,
-                        &mut w,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
-                }
-                RecipeBody::SmithingTransform {
-                    template,
-                    base,
-                    addition,
-                    result,
-                } => {
-                    if holder.serializer.id.as_str() != "minecraft:smithing_transform" {
-                        return Err(Error::Invalid("serializer mismatch for SmithingTransform"));
-                    }
-                    self.encode_ingredient(template, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    self.encode_ingredient(base, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    self.encode_ingredient(addition, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    self.item_translator.encode_non_empty_stack(
-                        result,
-                        &mut w,
-                        1,
-                        &mut stack_budget,
-                        &mut nbt_budget,
-                    )?;
-                }
-                RecipeBody::SmithingTrim {
-                    template,
-                    base,
-                    addition,
-                } => {
-                    if holder.serializer.id.as_str() != "minecraft:smithing_trim" {
-                        return Err(Error::Invalid("serializer mismatch for SmithingTrim"));
-                    }
-                    self.encode_ingredient(template, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    self.encode_ingredient(base, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                    self.encode_ingredient(addition, &mut w, &mut stack_budget, &mut nbt_budget)?;
-                }
-                RecipeBody::SpecialCrafting { category } => {
-                    if !is_builtin_special_crafting_serializer(holder.serializer.id.as_str()) {
-                        return Err(Error::Invalid("serializer mismatch for SpecialCrafting"));
-                    }
-                    w.write_varint(category.to_wire())?;
-                }
-                RecipeBody::Custom(val) => {
-                    if is_builtin_recipe_serializer(holder.serializer.id.as_str()) {
-                        return Err(Error::Invalid(
-                            "built-in recipe serializer cannot use Custom body",
-                        ));
-                    }
-                    if val.as_bytes().len() > self.limits.max_custom_recipe_bytes {
-                        return Err(Error::Limit("custom recipe payload"));
-                    }
-                    let codec = self
-                        .custom_codecs
-                        .recipes
-                        .get(&holder.serializer.id)
-                        .ok_or_else(|| {
-                            Error::UnsupportedTask(format!(
-                                "unregistered recipe serializer {}",
-                                holder.serializer.id
-                            ))
-                        })?;
-                    let mut ctx = RecipesTagsCustomContext {
-                        translator: self,
-                        stack_budget: &mut stack_budget,
-                        nbt_budget: &mut nbt_budget,
-                    };
-                    codec.encode_outbound(val, &mut w, &mut ctx)?;
                 }
             }
-        }
-        Ok(w.finish())
+            Ok(w.finish())
+        })
     }
 
     /// Decode `ClientboundPlaceGhostRecipePacket` and verify `recipe_id` exists in `index`.
@@ -3609,31 +3949,35 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundOpenScreenPacket` (`minecraft:open_screen`).
     pub fn decode_inbound_open_screen(&self, bytes: &[u8]) -> Result<OpenScreenPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let mut nbt_budget = NbtBudget::default();
-        let container_id = r.read_varint()?;
-        let menu_server_id = r.read_varint()?;
-        let menu_type = self.translate_inbound(REGISTRY_MENU, menu_server_id)?;
-        let title = decode_nbt_value(&mut r, &mut nbt_budget)?;
-        title.validate_text_component_envelope()?;
-        r.finish()?;
-        Ok(OpenScreenPacket {
-            container_id,
-            menu_type,
-            title,
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let mut nbt_budget = NbtBudget::default();
+            let container_id = r.read_varint()?;
+            let menu_server_id = r.read_varint()?;
+            let menu_type = self.translate_inbound(REGISTRY_MENU, menu_server_id, pub_id)?;
+            let title = decode_nbt_value(&mut r, &mut nbt_budget)?;
+            title.validate_text_component_envelope()?;
+            r.finish()?;
+            Ok(OpenScreenPacket {
+                container_id,
+                menu_type,
+                title,
+            })
         })
     }
 
     /// Encode `ClientboundOpenScreenPacket` (`minecraft:open_screen`).
     pub fn encode_outbound_open_screen(&self, pkt: &OpenScreenPacket) -> Result<Vec<u8>> {
-        pkt.title.validate_text_component_envelope()?;
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        let mut nbt_budget = NbtBudget::default();
-        let menu_server_id = self.translate_outbound(REGISTRY_MENU, &pkt.menu_type)?;
-        w.write_varint(pkt.container_id)?;
-        w.write_varint(menu_server_id)?;
-        encode_nbt_value(&pkt.title, &mut w, &mut nbt_budget)?;
-        Ok(w.finish())
+        self.with_packet_publication(|pub_id| {
+            pkt.title.validate_text_component_envelope()?;
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            let mut nbt_budget = NbtBudget::default();
+            let menu_server_id = self.translate_outbound(REGISTRY_MENU, &pkt.menu_type, pub_id)?;
+            w.write_varint(pkt.container_id)?;
+            w.write_varint(menu_server_id)?;
+            encode_nbt_value(&pkt.title, &mut w, &mut nbt_budget)?;
+            Ok(w.finish())
+        })
     }
 
     /// Decode NeoForge 21.1.248 extended open-screen payload (`neoforge:advanced_open_screen`).
@@ -3641,39 +3985,42 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         bytes: &[u8],
     ) -> Result<ExtendedOpenScreenPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let mut stack_budget = StackBudget::new(self.item_translator.limits());
-        let mut nbt_budget = NbtBudget::default();
-        let container_id = r.read_varint()?;
-        let menu_server_id = r.read_varint()?;
-        let menu_type = self.translate_inbound(REGISTRY_MENU, menu_server_id)?;
-        let title = decode_nbt_value(&mut r, &mut nbt_budget)?;
-        title.validate_text_component_envelope()?;
-        let adapter = self.custom_codecs.menus.get(&menu_type.id).ok_or_else(|| {
-            Error::UnsupportedTask(format!("unregistered extended menu type {}", menu_type.id))
-        })?;
-        let extra_len = r.read_count(self.limits.max_extended_menu_data_bytes)?;
-        let extra_bytes = r.read_bytes(extra_len)?;
-        let mut sub_r = ComponentWireReader::with_max_bytes(
-            &extra_bytes,
-            self.limits.max_extended_menu_data_bytes,
-        )?;
-        let mut ctx = RecipesTagsCustomContext {
-            translator: self,
-            stack_budget: &mut stack_budget,
-            nbt_budget: &mut nbt_budget,
-        };
-        let extra_data = adapter.decode_inbound(&mut sub_r, &mut ctx)?;
-        sub_r.finish()?;
-        if extra_data.as_bytes().len() > self.limits.max_extended_menu_data_bytes {
-            return Err(Error::Limit("extended menu data"));
-        }
-        r.finish()?;
-        Ok(ExtendedOpenScreenPacket {
-            container_id,
-            menu_type,
-            title,
-            extra_data,
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut nbt_budget = NbtBudget::default();
+            let container_id = r.read_varint()?;
+            let menu_server_id = r.read_varint()?;
+            let menu_type = self.translate_inbound(REGISTRY_MENU, menu_server_id, pub_id)?;
+            let title = decode_nbt_value(&mut r, &mut nbt_budget)?;
+            title.validate_text_component_envelope()?;
+            let adapter = self.custom_codecs.menus.get(&menu_type.id).ok_or_else(|| {
+                Error::UnsupportedTask(format!("unregistered extended menu type {}", menu_type.id))
+            })?;
+            let extra_len = r.read_count(self.limits.max_extended_menu_data_bytes)?;
+            let extra_bytes = r.read_bytes(extra_len)?;
+            let mut sub_r = ComponentWireReader::with_max_bytes(
+                &extra_bytes,
+                self.limits.max_extended_menu_data_bytes,
+            )?;
+            let mut ctx = RecipesTagsCustomContext {
+                translator: self,
+                publication_id: pub_id,
+                stack_budget: &mut stack_budget,
+                nbt_budget: &mut nbt_budget,
+            };
+            let extra_data = adapter.decode_inbound(&mut sub_r, &mut ctx)?;
+            sub_r.finish()?;
+            if extra_data.as_bytes().len() > self.limits.max_extended_menu_data_bytes {
+                return Err(Error::Limit("extended menu data"));
+            }
+            r.finish()?;
+            Ok(ExtendedOpenScreenPacket {
+                container_id,
+                menu_type,
+                title,
+                extra_data,
+            })
         })
     }
 
@@ -3682,38 +4029,41 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &ExtendedOpenScreenPacket,
     ) -> Result<Vec<u8>> {
-        pkt.title.validate_text_component_envelope()?;
-        if pkt.extra_data.as_bytes().len() > self.limits.max_extended_menu_data_bytes {
-            return Err(Error::Limit("extended menu data"));
-        }
-        let adapter = self
-            .custom_codecs
-            .menus
-            .get(&pkt.menu_type.id)
-            .ok_or_else(|| {
-                Error::UnsupportedTask(format!(
-                    "unregistered extended menu type {}",
-                    pkt.menu_type.id
-                ))
-            })?;
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        let mut stack_budget = StackBudget::new(self.item_translator.limits());
-        let mut nbt_budget = NbtBudget::default();
-        let menu_server_id = self.translate_outbound(REGISTRY_MENU, &pkt.menu_type)?;
-        w.write_varint(pkt.container_id)?;
-        w.write_varint(menu_server_id)?;
-        encode_nbt_value(&pkt.title, &mut w, &mut nbt_budget)?;
-        let mut sub_w = ComponentWireWriter::new(self.limits.max_extended_menu_data_bytes);
-        let mut ctx = RecipesTagsCustomContext {
-            translator: self,
-            stack_budget: &mut stack_budget,
-            nbt_budget: &mut nbt_budget,
-        };
-        adapter.encode_outbound(&pkt.extra_data, &mut sub_w, &mut ctx)?;
-        let extra_bytes = sub_w.finish();
-        w.write_count(extra_bytes.len(), self.limits.max_extended_menu_data_bytes)?;
-        w.write_slice(&extra_bytes)?;
-        Ok(w.finish())
+        self.with_packet_publication(|pub_id| {
+            pkt.title.validate_text_component_envelope()?;
+            if pkt.extra_data.as_bytes().len() > self.limits.max_extended_menu_data_bytes {
+                return Err(Error::Limit("extended menu data"));
+            }
+            let adapter = self
+                .custom_codecs
+                .menus
+                .get(&pkt.menu_type.id)
+                .ok_or_else(|| {
+                    Error::UnsupportedTask(format!(
+                        "unregistered extended menu type {}",
+                        pkt.menu_type.id
+                    ))
+                })?;
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut nbt_budget = NbtBudget::default();
+            let menu_server_id = self.translate_outbound(REGISTRY_MENU, &pkt.menu_type, pub_id)?;
+            w.write_varint(pkt.container_id)?;
+            w.write_varint(menu_server_id)?;
+            encode_nbt_value(&pkt.title, &mut w, &mut nbt_budget)?;
+            let mut sub_w = ComponentWireWriter::new(self.limits.max_extended_menu_data_bytes);
+            let mut ctx = RecipesTagsCustomContext {
+                translator: self,
+                publication_id: pub_id,
+                stack_budget: &mut stack_budget,
+                nbt_budget: &mut nbt_budget,
+            };
+            adapter.encode_outbound(&pkt.extra_data, &mut sub_w, &mut ctx)?;
+            let extra_bytes = sub_w.finish();
+            w.write_count(extra_bytes.len(), self.limits.max_extended_menu_data_bytes)?;
+            w.write_slice(&extra_bytes)?;
+            Ok(w.finish())
+        })
     }
 
     /// Encode `ServerboundContainerButtonClickPacket`.
@@ -3721,6 +4071,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &ContainerButtonClickPacket,
     ) -> Result<Vec<u8>> {
+        self.verify_active_publication()?;
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         w.write_i8(pkt.container_id)?;
         w.write_varint(pkt.button_id)?;
@@ -3732,6 +4083,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         bytes: &[u8],
     ) -> Result<ContainerButtonClickPacket> {
+        self.verify_active_publication()?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let container_id = r.read_i8()?;
         let button_id = r.read_varint()?;
@@ -3747,6 +4099,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         bytes: &[u8],
     ) -> Result<ContainerSetDataPacket> {
+        self.verify_active_publication()?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let container_id = r.read_u8()?;
         let property = r.read_i16()?;
@@ -3764,6 +4117,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &ContainerSetDataPacket,
     ) -> Result<Vec<u8>> {
+        self.verify_active_publication()?;
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         w.write_u8(pkt.container_id)?;
         w.write_i16(pkt.property)?;
@@ -3773,6 +4127,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode `ServerboundContainerClosePacket`.
     pub fn encode_outbound_container_close(&self, pkt: &ContainerClosePacket) -> Result<Vec<u8>> {
+        self.verify_active_publication()?;
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
         w.write_u8(pkt.container_id)?;
         Ok(w.finish())
@@ -3780,6 +4135,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ServerboundContainerClosePacket`.
     pub fn decode_inbound_container_close(&self, bytes: &[u8]) -> Result<ContainerClosePacket> {
+        self.verify_active_publication()?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
         let container_id = r.read_u8()?;
         r.finish()?;
@@ -3899,103 +4255,108 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundMerchantOffersPacket` (`minecraft:merchant_offers`).
     pub fn decode_inbound_merchant_offers(&self, bytes: &[u8]) -> Result<MerchantOffersPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let mut stack_budget = StackBudget::new(self.item_translator.limits());
-        let mut nbt_budget = NbtBudget::default();
+        self.with_packet_publication(|_pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut nbt_budget = NbtBudget::default();
 
-        let container_id = r.read_varint()?;
-        let offer_count = r.read_count(self.limits.max_merchant_offers)?;
-        let mut offers = Vec::with_capacity(offer_count);
-        for _ in 0..offer_count {
-            let base_cost_a = self.decode_item_cost(&mut r, &mut stack_budget, &mut nbt_budget)?;
-            let result = self.item_translator.decode_non_empty_stack(
-                &mut r,
-                1,
-                &mut stack_budget,
-                &mut nbt_budget,
-            )?;
-            let cost_b = if r.read_bool()? {
-                Some(self.decode_item_cost(&mut r, &mut stack_budget, &mut nbt_budget)?)
-            } else {
-                None
-            };
-            let out_of_stock = r.read_bool()?;
-            let uses = r.read_i32()?;
-            let max_uses = r.read_i32()?;
-            let xp = r.read_i32()?;
-            let special_price_diff = r.read_i32()?;
-            let price_multiplier_bits = r.read_f32_finite()?;
-            let demand = r.read_i32()?;
-            offers.push(MerchantOffer {
-                base_cost_a,
-                result,
-                cost_b,
-                out_of_stock,
-                uses,
-                max_uses,
-                xp,
-                special_price_diff,
-                price_multiplier_bits,
-                demand,
-            });
-        }
-        let villager_level = r.read_varint()?;
-        let villager_xp = r.read_varint()?;
-        let show_progress = r.read_bool()?;
-        let can_restock = r.read_bool()?;
-        r.finish()?;
-        Ok(MerchantOffersPacket {
-            container_id,
-            offers,
-            villager_level,
-            villager_xp,
-            show_progress,
-            can_restock,
+            let container_id = r.read_varint()?;
+            let offer_count = r.read_count(self.limits.max_merchant_offers)?;
+            let mut offers = Vec::with_capacity(offer_count);
+            for _ in 0..offer_count {
+                let base_cost_a =
+                    self.decode_item_cost(&mut r, &mut stack_budget, &mut nbt_budget)?;
+                let result = self.item_translator.decode_non_empty_stack(
+                    &mut r,
+                    1,
+                    &mut stack_budget,
+                    &mut nbt_budget,
+                )?;
+                let cost_b = if r.read_bool()? {
+                    Some(self.decode_item_cost(&mut r, &mut stack_budget, &mut nbt_budget)?)
+                } else {
+                    None
+                };
+                let out_of_stock = r.read_bool()?;
+                let uses = r.read_i32()?;
+                let max_uses = r.read_i32()?;
+                let xp = r.read_i32()?;
+                let special_price_diff = r.read_i32()?;
+                let price_multiplier_bits = r.read_f32_finite()?;
+                let demand = r.read_i32()?;
+                offers.push(MerchantOffer {
+                    base_cost_a,
+                    result,
+                    cost_b,
+                    out_of_stock,
+                    uses,
+                    max_uses,
+                    xp,
+                    special_price_diff,
+                    price_multiplier_bits,
+                    demand,
+                });
+            }
+            let villager_level = r.read_varint()?;
+            let villager_xp = r.read_varint()?;
+            let show_progress = r.read_bool()?;
+            let can_restock = r.read_bool()?;
+            r.finish()?;
+            Ok(MerchantOffersPacket {
+                container_id,
+                offers,
+                villager_level,
+                villager_xp,
+                show_progress,
+                can_restock,
+            })
         })
     }
 
     /// Encode `ClientboundMerchantOffersPacket` (`minecraft:merchant_offers`).
     pub fn encode_outbound_merchant_offers(&self, pkt: &MerchantOffersPacket) -> Result<Vec<u8>> {
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        let mut stack_budget = StackBudget::new(self.item_translator.limits());
-        let mut nbt_budget = NbtBudget::default();
+        self.with_packet_publication(|_pub_id| {
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut nbt_budget = NbtBudget::default();
 
-        w.write_varint(pkt.container_id)?;
-        w.write_count(pkt.offers.len(), self.limits.max_merchant_offers)?;
-        for offer in &pkt.offers {
-            self.encode_item_cost(
-                &offer.base_cost_a,
-                &mut w,
-                &mut stack_budget,
-                &mut nbt_budget,
-            )?;
-            self.item_translator.encode_non_empty_stack(
-                &offer.result,
-                &mut w,
-                1,
-                &mut stack_budget,
-                &mut nbt_budget,
-            )?;
-            match &offer.cost_b {
-                Some(cost_b) => {
-                    w.write_bool(true)?;
-                    self.encode_item_cost(cost_b, &mut w, &mut stack_budget, &mut nbt_budget)?;
+            w.write_varint(pkt.container_id)?;
+            w.write_count(pkt.offers.len(), self.limits.max_merchant_offers)?;
+            for offer in &pkt.offers {
+                self.encode_item_cost(
+                    &offer.base_cost_a,
+                    &mut w,
+                    &mut stack_budget,
+                    &mut nbt_budget,
+                )?;
+                self.item_translator.encode_non_empty_stack(
+                    &offer.result,
+                    &mut w,
+                    1,
+                    &mut stack_budget,
+                    &mut nbt_budget,
+                )?;
+                match &offer.cost_b {
+                    Some(cost_b) => {
+                        w.write_bool(true)?;
+                        self.encode_item_cost(cost_b, &mut w, &mut stack_budget, &mut nbt_budget)?;
+                    }
+                    None => w.write_bool(false)?,
                 }
-                None => w.write_bool(false)?,
+                w.write_bool(offer.out_of_stock)?;
+                w.write_i32(offer.uses)?;
+                w.write_i32(offer.max_uses)?;
+                w.write_i32(offer.xp)?;
+                w.write_i32(offer.special_price_diff)?;
+                w.write_f32_finite(offer.price_multiplier_bits)?;
+                w.write_i32(offer.demand)?;
             }
-            w.write_bool(offer.out_of_stock)?;
-            w.write_i32(offer.uses)?;
-            w.write_i32(offer.max_uses)?;
-            w.write_i32(offer.xp)?;
-            w.write_i32(offer.special_price_diff)?;
-            w.write_f32_finite(offer.price_multiplier_bits)?;
-            w.write_i32(offer.demand)?;
-        }
-        w.write_varint(pkt.villager_level)?;
-        w.write_varint(pkt.villager_xp)?;
-        w.write_bool(pkt.show_progress)?;
-        w.write_bool(pkt.can_restock)?;
-        Ok(w.finish())
+            w.write_varint(pkt.villager_level)?;
+            w.write_varint(pkt.villager_xp)?;
+            w.write_bool(pkt.show_progress)?;
+            w.write_bool(pkt.can_restock)?;
+            Ok(w.finish())
+        })
     }
 
     // ------------------------------------------------------------------------
@@ -4004,102 +4365,108 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundSoundPacket` (`minecraft:sound`).
     pub fn decode_inbound_sound(&self, bytes: &[u8]) -> Result<SoundPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let sound_raw = r.read_varint()?;
-        let sound = if sound_raw == 0 {
-            let location = r.read_id()?;
-            let fixed_range_bits = if r.read_bool()? {
-                Some(r.read_f32_finite()?)
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let sound_raw = r.read_varint()?;
+            let sound = if sound_raw == 0 {
+                let location = r.read_id()?;
+                let fixed_range_bits = if r.read_bool()? {
+                    Some(r.read_f32_finite()?)
+                } else {
+                    None
+                };
+                HolderOrInline::Inline(InlineSoundEvent {
+                    location,
+                    fixed_range_bits,
+                })
+            } else if sound_raw > 0 {
+                let local = self.translate_inbound(REGISTRY_SOUND_EVENT, sound_raw - 1, pub_id)?;
+                HolderOrInline::Reference(local)
             } else {
-                None
+                return Err(Error::Invalid("negative sound event holder id"));
             };
-            HolderOrInline::Inline(InlineSoundEvent {
-                location,
-                fixed_range_bits,
+            let source = SoundSource::from_wire(r.read_varint()?)?;
+            let x = r.read_i32()?;
+            let y = r.read_i32()?;
+            let z = r.read_i32()?;
+            let volume_bits = r.read_f32_finite()?;
+            let pitch_bits = r.read_f32_finite()?;
+            if f32::from_bits(volume_bits) < 0.0 || f32::from_bits(pitch_bits) < 0.0 {
+                return Err(Error::Invalid("sound volume and pitch must be >= 0"));
+            }
+            let seed = r.read_i64()?;
+            r.finish()?;
+            Ok(SoundPacket {
+                sound,
+                source,
+                x,
+                y,
+                z,
+                volume_bits,
+                pitch_bits,
+                seed,
             })
-        } else if sound_raw > 0 {
-            let local = self.translate_inbound(REGISTRY_SOUND_EVENT, sound_raw - 1)?;
-            HolderOrInline::Reference(local)
-        } else {
-            return Err(Error::Invalid("negative sound event holder id"));
-        };
-        let source = SoundSource::from_wire(r.read_varint()?)?;
-        let x = r.read_i32()?;
-        let y = r.read_i32()?;
-        let z = r.read_i32()?;
-        let volume_bits = r.read_f32_finite()?;
-        let pitch_bits = r.read_f32_finite()?;
-        if f32::from_bits(volume_bits) < 0.0 || f32::from_bits(pitch_bits) < 0.0 {
-            return Err(Error::Invalid("sound volume and pitch must be >= 0"));
-        }
-        let seed = r.read_i64()?;
-        r.finish()?;
-        Ok(SoundPacket {
-            sound,
-            source,
-            x,
-            y,
-            z,
-            volume_bits,
-            pitch_bits,
-            seed,
         })
     }
 
     /// Encode `ClientboundSoundPacket` (`minecraft:sound`).
     pub fn encode_outbound_sound(&self, pkt: &SoundPacket) -> Result<Vec<u8>> {
-        let vol = f32::from_bits(pkt.volume_bits);
-        let pitch = f32::from_bits(pkt.pitch_bits);
-        if !vol.is_finite() || vol < 0.0 || !pitch.is_finite() || pitch < 0.0 {
-            return Err(Error::Invalid("sound volume and pitch must be finite >= 0"));
-        }
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        match &pkt.sound {
-            HolderOrInline::Inline(inline) => {
-                w.write_varint(0)?;
-                w.write_id(&inline.location)?;
-                match inline.fixed_range_bits {
-                    Some(bits) => {
-                        w.write_bool(true)?;
-                        w.write_f32_finite(bits)?;
+        self.with_packet_publication(|pub_id| {
+            let vol = f32::from_bits(pkt.volume_bits);
+            let pitch = f32::from_bits(pkt.pitch_bits);
+            if !vol.is_finite() || vol < 0.0 || !pitch.is_finite() || pitch < 0.0 {
+                return Err(Error::Invalid("sound volume and pitch must be finite >= 0"));
+            }
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            match &pkt.sound {
+                HolderOrInline::Inline(inline) => {
+                    w.write_varint(0)?;
+                    w.write_id(&inline.location)?;
+                    match inline.fixed_range_bits {
+                        Some(bits) => {
+                            w.write_bool(true)?;
+                            w.write_f32_finite(bits)?;
+                        }
+                        None => w.write_bool(false)?,
                     }
-                    None => w.write_bool(false)?,
+                }
+                HolderOrInline::Reference(local) => {
+                    let server_id = self.translate_outbound(REGISTRY_SOUND_EVENT, local, pub_id)?;
+                    let wire_id = server_id
+                        .checked_add(1)
+                        .ok_or(Error::Limit("sound event holder id"))?;
+                    w.write_varint(wire_id)?;
                 }
             }
-            HolderOrInline::Reference(local) => {
-                let server_id = self.translate_outbound(REGISTRY_SOUND_EVENT, local)?;
-                let wire_id = server_id
-                    .checked_add(1)
-                    .ok_or(Error::Limit("sound event holder id"))?;
-                w.write_varint(wire_id)?;
-            }
-        }
-        w.write_varint(pkt.source.to_wire())?;
-        w.write_i32(pkt.x)?;
-        w.write_i32(pkt.y)?;
-        w.write_i32(pkt.z)?;
-        w.write_f32_finite(pkt.volume_bits)?;
-        w.write_f32_finite(pkt.pitch_bits)?;
-        w.write_i64(pkt.seed)?;
-        Ok(w.finish())
+            w.write_varint(pkt.source.to_wire())?;
+            w.write_i32(pkt.x)?;
+            w.write_i32(pkt.y)?;
+            w.write_i32(pkt.z)?;
+            w.write_f32_finite(pkt.volume_bits)?;
+            w.write_f32_finite(pkt.pitch_bits)?;
+            w.write_i64(pkt.seed)?;
+            Ok(w.finish())
+        })
     }
 
     /// Decode `ClientboundUpdateMobEffectPacket` (`minecraft:update_mob_effect`).
     pub fn decode_inbound_update_mob_effect(&self, bytes: &[u8]) -> Result<UpdateMobEffectPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let entity_id = r.read_varint()?;
-        let effect_server_id = r.read_varint()?;
-        let effect = self.translate_inbound(REGISTRY_MOB_EFFECT, effect_server_id)?;
-        let amplifier = r.read_varint()?;
-        let duration = r.read_varint()?;
-        let flags = r.read_u8()?;
-        r.finish()?;
-        Ok(UpdateMobEffectPacket {
-            entity_id,
-            effect,
-            amplifier,
-            duration,
-            flags,
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let entity_id = r.read_varint()?;
+            let effect_server_id = r.read_varint()?;
+            let effect = self.translate_inbound(REGISTRY_MOB_EFFECT, effect_server_id, pub_id)?;
+            let amplifier = r.read_varint()?;
+            let duration = r.read_varint()?;
+            let flags = r.read_u8()?;
+            r.finish()?;
+            Ok(UpdateMobEffectPacket {
+                entity_id,
+                effect,
+                amplifier,
+                duration,
+                flags,
+            })
         })
     }
 
@@ -4108,24 +4475,29 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &UpdateMobEffectPacket,
     ) -> Result<Vec<u8>> {
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        let effect_server_id = self.translate_outbound(REGISTRY_MOB_EFFECT, &pkt.effect)?;
-        w.write_varint(pkt.entity_id)?;
-        w.write_varint(effect_server_id)?;
-        w.write_varint(pkt.amplifier)?;
-        w.write_varint(pkt.duration)?;
-        w.write_u8(pkt.flags)?;
-        Ok(w.finish())
+        self.with_packet_publication(|pub_id| {
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            let effect_server_id =
+                self.translate_outbound(REGISTRY_MOB_EFFECT, &pkt.effect, pub_id)?;
+            w.write_varint(pkt.entity_id)?;
+            w.write_varint(effect_server_id)?;
+            w.write_varint(pkt.amplifier)?;
+            w.write_varint(pkt.duration)?;
+            w.write_u8(pkt.flags)?;
+            Ok(w.finish())
+        })
     }
 
     /// Decode `ClientboundRemoveMobEffectPacket` (`minecraft:remove_mob_effect`).
     pub fn decode_inbound_remove_mob_effect(&self, bytes: &[u8]) -> Result<RemoveMobEffectPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let entity_id = r.read_varint()?;
-        let effect_server_id = r.read_varint()?;
-        let effect = self.translate_inbound(REGISTRY_MOB_EFFECT, effect_server_id)?;
-        r.finish()?;
-        Ok(RemoveMobEffectPacket { entity_id, effect })
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let entity_id = r.read_varint()?;
+            let effect_server_id = r.read_varint()?;
+            let effect = self.translate_inbound(REGISTRY_MOB_EFFECT, effect_server_id, pub_id)?;
+            r.finish()?;
+            Ok(RemoveMobEffectPacket { entity_id, effect })
+        })
     }
 
     /// Encode `ClientboundRemoveMobEffectPacket` (`minecraft:remove_mob_effect`).
@@ -4133,59 +4505,65 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &RemoveMobEffectPacket,
     ) -> Result<Vec<u8>> {
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        let effect_server_id = self.translate_outbound(REGISTRY_MOB_EFFECT, &pkt.effect)?;
-        w.write_varint(pkt.entity_id)?;
-        w.write_varint(effect_server_id)?;
-        Ok(w.finish())
+        self.with_packet_publication(|pub_id| {
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            let effect_server_id =
+                self.translate_outbound(REGISTRY_MOB_EFFECT, &pkt.effect, pub_id)?;
+            w.write_varint(pkt.entity_id)?;
+            w.write_varint(effect_server_id)?;
+            Ok(w.finish())
+        })
     }
 
     /// Decode `ClientboundUpdateAttributesPacket` (`minecraft:update_attributes`).
     pub fn decode_inbound_update_attributes(&self, bytes: &[u8]) -> Result<UpdateAttributesPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let entity_id = r.read_varint()?;
-        let attr_count = r.read_count(self.limits.max_update_attributes)?;
-        let mut attributes = Vec::with_capacity(attr_count);
-        let mut seen_attrs = BTreeSet::new();
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let entity_id = r.read_varint()?;
+            let attr_count = r.read_count(self.limits.max_update_attributes)?;
+            let mut attributes = Vec::with_capacity(attr_count);
+            let mut seen_attrs = BTreeSet::new();
 
-        for _ in 0..attr_count {
-            let attr_server_id = r.read_varint()?;
-            let attribute = self.translate_inbound(REGISTRY_ATTRIBUTE, attr_server_id)?;
-            if !seen_attrs.insert(attribute.id.clone()) {
-                return Err(Error::Duplicate(format!("attribute {}", attribute.id)));
-            }
-            let base_bits = r.read_f64_finite()?;
-            let mod_count = r.read_count(self.limits.max_attribute_modifiers)?;
-            let mut modifiers = Vec::with_capacity(mod_count);
-            let mut seen_mods = BTreeSet::new();
-            for _ in 0..mod_count {
-                let id = r.read_id()?;
-                if !seen_mods.insert(id.clone()) {
-                    return Err(Error::Duplicate(format!("attribute modifier {id}")));
+            for _ in 0..attr_count {
+                let attr_server_id = r.read_varint()?;
+                let attribute =
+                    self.translate_inbound(REGISTRY_ATTRIBUTE, attr_server_id, pub_id)?;
+                if !seen_attrs.insert(attribute.id.clone()) {
+                    return Err(Error::Duplicate(format!("attribute {}", attribute.id)));
                 }
-                let amount_bits = r.read_f64_finite()?;
-                let operation = match r.read_u8()? {
-                    0 => AttributeOperation::AddValue,
-                    1 => AttributeOperation::AddMultipliedBase,
-                    2 => AttributeOperation::AddMultipliedTotal,
-                    _ => return Err(Error::Invalid("attribute modifier operation")),
-                };
-                modifiers.push(AttributeModifierSnapshot {
-                    id,
-                    amount_bits,
-                    operation,
+                let base_bits = r.read_f64_finite()?;
+                let mod_count = r.read_count(self.limits.max_attribute_modifiers)?;
+                let mut modifiers = Vec::with_capacity(mod_count);
+                let mut seen_mods = BTreeSet::new();
+                for _ in 0..mod_count {
+                    let id = r.read_id()?;
+                    if !seen_mods.insert(id.clone()) {
+                        return Err(Error::Duplicate(format!("attribute modifier {id}")));
+                    }
+                    let amount_bits = r.read_f64_finite()?;
+                    let operation = match r.read_u8()? {
+                        0 => AttributeOperation::AddValue,
+                        1 => AttributeOperation::AddMultipliedBase,
+                        2 => AttributeOperation::AddMultipliedTotal,
+                        _ => return Err(Error::Invalid("attribute modifier operation")),
+                    };
+                    modifiers.push(AttributeModifierSnapshot {
+                        id,
+                        amount_bits,
+                        operation,
+                    });
+                }
+                attributes.push(AttributeSnapshot {
+                    attribute,
+                    base_bits,
+                    modifiers,
                 });
             }
-            attributes.push(AttributeSnapshot {
-                attribute,
-                base_bits,
-                modifiers,
-            });
-        }
-        r.finish()?;
-        Ok(UpdateAttributesPacket {
-            entity_id,
-            attributes,
+            r.finish()?;
+            Ok(UpdateAttributesPacket {
+                entity_id,
+                attributes,
+            })
         })
     }
 
@@ -4194,149 +4572,157 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         pkt: &UpdateAttributesPacket,
     ) -> Result<Vec<u8>> {
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        w.write_varint(pkt.entity_id)?;
-        w.write_count(pkt.attributes.len(), self.limits.max_update_attributes)?;
-        let mut seen_attrs = BTreeSet::new();
+        self.with_packet_publication(|pub_id| {
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            w.write_varint(pkt.entity_id)?;
+            w.write_count(pkt.attributes.len(), self.limits.max_update_attributes)?;
+            let mut seen_attrs = BTreeSet::new();
 
-        for snap in &pkt.attributes {
-            if !seen_attrs.insert(snap.attribute.id.clone()) {
-                return Err(Error::Duplicate(format!("attribute {}", snap.attribute.id)));
-            }
-            let attr_server_id = self.translate_outbound(REGISTRY_ATTRIBUTE, &snap.attribute)?;
-            w.write_varint(attr_server_id)?;
-            w.write_f64_finite(snap.base_bits)?;
-            w.write_count(snap.modifiers.len(), self.limits.max_attribute_modifiers)?;
-            let mut seen_mods = BTreeSet::new();
-            for modifier in &snap.modifiers {
-                if !seen_mods.insert(modifier.id.clone()) {
-                    return Err(Error::Duplicate(format!(
-                        "attribute modifier {}",
-                        modifier.id
-                    )));
+            for snap in &pkt.attributes {
+                if !seen_attrs.insert(snap.attribute.id.clone()) {
+                    return Err(Error::Duplicate(format!("attribute {}", snap.attribute.id)));
                 }
-                w.write_id(&modifier.id)?;
-                w.write_f64_finite(modifier.amount_bits)?;
-                let op_byte = match modifier.operation {
-                    AttributeOperation::AddValue => 0u8,
-                    AttributeOperation::AddMultipliedBase => 1u8,
-                    AttributeOperation::AddMultipliedTotal => 2u8,
-                };
-                w.write_u8(op_byte)?;
+                let attr_server_id =
+                    self.translate_outbound(REGISTRY_ATTRIBUTE, &snap.attribute, pub_id)?;
+                w.write_varint(attr_server_id)?;
+                w.write_f64_finite(snap.base_bits)?;
+                w.write_count(snap.modifiers.len(), self.limits.max_attribute_modifiers)?;
+                let mut seen_mods = BTreeSet::new();
+                for modifier in &snap.modifiers {
+                    if !seen_mods.insert(modifier.id.clone()) {
+                        return Err(Error::Duplicate(format!(
+                            "attribute modifier {}",
+                            modifier.id
+                        )));
+                    }
+                    w.write_id(&modifier.id)?;
+                    w.write_f64_finite(modifier.amount_bits)?;
+                    let op_byte = match modifier.operation {
+                        AttributeOperation::AddValue => 0u8,
+                        AttributeOperation::AddMultipliedBase => 1u8,
+                        AttributeOperation::AddMultipliedTotal => 2u8,
+                    };
+                    w.write_u8(op_byte)?;
+                }
             }
-        }
-        Ok(w.finish())
+            Ok(w.finish())
+        })
     }
 
     /// Decode `ClientboundLevelParticlesPacket` (`minecraft:level_particles`).
     pub fn decode_inbound_level_particles(&self, bytes: &[u8]) -> Result<LevelParticlesPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let mut stack_budget = StackBudget::new(self.item_translator.limits());
-        let mut nbt_budget = NbtBudget::default();
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let mut stack_budget = StackBudget::new(self.item_translator.limits());
+            let mut nbt_budget = NbtBudget::default();
 
-        let override_limiter = r.read_bool()?;
-        let x_bits = r.read_f64_finite()?;
-        let y_bits = r.read_f64_finite()?;
-        let z_bits = r.read_f64_finite()?;
-        let x_dist_bits = r.read_f32_finite()?;
-        let y_dist_bits = r.read_f32_finite()?;
-        let z_dist_bits = r.read_f32_finite()?;
-        let max_speed_bits = r.read_f32_finite()?;
-        let count = r.read_i32()?;
-        if count < 0 {
-            return Err(Error::Invalid("negative particle count"));
-        }
+            let override_limiter = r.read_bool()?;
+            let x_bits = r.read_f64_finite()?;
+            let y_bits = r.read_f64_finite()?;
+            let z_bits = r.read_f64_finite()?;
+            let x_dist_bits = r.read_f32_finite()?;
+            let y_dist_bits = r.read_f32_finite()?;
+            let z_dist_bits = r.read_f32_finite()?;
+            let max_speed_bits = r.read_f32_finite()?;
+            let count = r.read_i32()?;
+            if count < 0 {
+                return Err(Error::Invalid("negative particle count"));
+            }
 
-        let particle_server_id = r.read_varint()?;
-        let particle_type = self.translate_inbound(REGISTRY_PARTICLE_TYPE, particle_server_id)?;
-        let particle = match self.classify_particle(&particle_type.id) {
-            ParticleDispatch::BlockState => {
-                let bs = self.block_states.ok_or_else(|| {
-                    Error::Missing("block-state particle requires bound BlockStateTable".into())
-                })?;
-                let server_state_id = r.read_varint()?;
-                let translated = bs.translate_state_inbound(server_state_id)?;
-                ParticleOptions::BlockState {
-                    particle_type,
-                    local_block_state_id: translated.local_state_id,
-                }
-            }
-            ParticleDispatch::ItemStack => {
-                let item = self.item_translator.decode_non_empty_stack(
-                    &mut r,
-                    1,
-                    &mut stack_budget,
-                    &mut nbt_budget,
-                )?;
-                ParticleOptions::ItemStack {
-                    particle_type,
-                    item,
-                }
-            }
-            ParticleDispatch::Dust => {
-                let r_bits = r.read_f32_finite()?;
-                let g_bits = r.read_f32_finite()?;
-                let b_bits = r.read_f32_finite()?;
-                let scale_bits = r.read_f32_finite()?;
-                ParticleOptions::Dust {
-                    particle_type,
-                    r_bits,
-                    g_bits,
-                    b_bits,
-                    scale_bits,
-                }
-            }
-            ParticleDispatch::Custom => {
-                let codec = self
-                    .custom_codecs
-                    .particles
-                    .get(&particle_type.id)
-                    .ok_or_else(|| {
-                        Error::UnsupportedTask(format!(
-                            "unregistered custom particle type {}",
-                            particle_type.id
-                        ))
+            let particle_server_id = r.read_varint()?;
+            let particle_type =
+                self.translate_inbound(REGISTRY_PARTICLE_TYPE, particle_server_id, pub_id)?;
+            let particle = match self.classify_particle(&particle_type.id) {
+                ParticleDispatch::BlockState => {
+                    let bs = self.block_states.ok_or_else(|| {
+                        Error::Missing("block-state particle requires bound BlockStateTable".into())
                     })?;
-                let mut ctx = RecipesTagsCustomContext {
-                    translator: self,
-                    stack_budget: &mut stack_budget,
-                    nbt_budget: &mut nbt_budget,
-                };
-                let payload = codec.decode_inbound(&mut r, &mut ctx)?;
-                if payload.as_bytes().len() > self.limits.max_custom_particle_bytes {
-                    return Err(Error::Limit("custom particle payload"));
+                    let server_state_id = r.read_varint()?;
+                    let translated = bs.translate_state_inbound(server_state_id)?;
+                    ParticleOptions::BlockState {
+                        particle_type,
+                        local_block_state_id: translated.local_state_id,
+                    }
                 }
-                ParticleOptions::Custom {
-                    particle_type,
-                    payload,
+                ParticleDispatch::ItemStack => {
+                    let item = self.item_translator.decode_non_empty_stack(
+                        &mut r,
+                        1,
+                        &mut stack_budget,
+                        &mut nbt_budget,
+                    )?;
+                    ParticleOptions::ItemStack {
+                        particle_type,
+                        item,
+                    }
                 }
-            }
-            ParticleDispatch::Unsupported => {
-                return Err(Error::UnsupportedTask(format!(
-                    "unregistered complex/modded particle type {}",
-                    particle_type.id
-                )));
-            }
-            ParticleDispatch::Simple => ParticleOptions::Simple { particle_type },
-        };
+                ParticleDispatch::Dust => {
+                    let r_bits = r.read_f32_finite()?;
+                    let g_bits = r.read_f32_finite()?;
+                    let b_bits = r.read_f32_finite()?;
+                    let scale_bits = r.read_f32_finite()?;
+                    ParticleOptions::Dust {
+                        particle_type,
+                        r_bits,
+                        g_bits,
+                        b_bits,
+                        scale_bits,
+                    }
+                }
+                ParticleDispatch::Custom => {
+                    let codec = self
+                        .custom_codecs
+                        .particles
+                        .get(&particle_type.id)
+                        .ok_or_else(|| {
+                            Error::UnsupportedTask(format!(
+                                "unregistered custom particle type {}",
+                                particle_type.id
+                            ))
+                        })?;
+                    let mut ctx = RecipesTagsCustomContext {
+                        translator: self,
+                        publication_id: pub_id,
+                        stack_budget: &mut stack_budget,
+                        nbt_budget: &mut nbt_budget,
+                    };
+                    let payload = codec.decode_inbound(&mut r, &mut ctx)?;
+                    if payload.as_bytes().len() > self.limits.max_custom_particle_bytes {
+                        return Err(Error::Limit("custom particle payload"));
+                    }
+                    ParticleOptions::Custom {
+                        particle_type,
+                        payload,
+                    }
+                }
+                ParticleDispatch::Unsupported => {
+                    return Err(Error::UnsupportedTask(format!(
+                        "unregistered complex/modded particle type {}",
+                        particle_type.id
+                    )));
+                }
+                ParticleDispatch::Simple => ParticleOptions::Simple { particle_type },
+            };
 
-        r.finish()?;
-        Ok(LevelParticlesPacket {
-            override_limiter,
-            x_bits,
-            y_bits,
-            z_bits,
-            x_dist_bits,
-            y_dist_bits,
-            z_dist_bits,
-            max_speed_bits,
-            count,
-            particle,
+            r.finish()?;
+            Ok(LevelParticlesPacket {
+                override_limiter,
+                x_bits,
+                y_bits,
+                z_bits,
+                x_dist_bits,
+                y_dist_bits,
+                z_dist_bits,
+                max_speed_bits,
+                count,
+                particle,
+            })
         })
     }
 
     /// Encode `ClientboundLevelParticlesPacket` (`minecraft:level_particles`).
     pub fn encode_outbound_level_particles(&self, pkt: &LevelParticlesPacket) -> Result<Vec<u8>> {
+        self.with_packet_publication(|pub_id| {
         if pkt.count < 0 {
             return Err(Error::Invalid("negative particle count"));
         }
@@ -4361,7 +4747,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                         "non-simple or custom-registered particle type cannot use ParticleOptions::Simple",
                     ));
                 }
-                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type)?;
+                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type, pub_id)?;
                 w.write_varint(server_id)?;
             }
             ParticleOptions::BlockState {
@@ -4377,7 +4763,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     Error::Missing("block-state particle requires bound BlockStateTable".into())
                 })?;
                 let translated = bs.translate_state_outbound(*local_block_state_id)?;
-                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type)?;
+                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type, pub_id)?;
                 w.write_varint(server_id)?;
                 w.write_varint(translated.server_state_id)?;
             }
@@ -4388,7 +4774,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if particle_type.id.as_str() != "minecraft:item" {
                     return Err(Error::Invalid("particle type must be minecraft:item"));
                 }
-                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type)?;
+                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type, pub_id)?;
                 w.write_varint(server_id)?;
                 self.item_translator.encode_non_empty_stack(
                     item,
@@ -4408,7 +4794,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if particle_type.id.as_str() != "minecraft:dust" {
                     return Err(Error::Invalid("particle type must be minecraft:dust"));
                 }
-                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type)?;
+                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type, pub_id)?;
                 w.write_varint(server_id)?;
                 w.write_f32_finite(*r_bits)?;
                 w.write_f32_finite(*g_bits)?;
@@ -4432,10 +4818,11 @@ impl<'a> RecipesTagsTranslator<'a> {
                             particle_type.id
                         ))
                     })?;
-                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type)?;
+                let server_id = self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type, pub_id)?;
                 w.write_varint(server_id)?;
                 let mut ctx = RecipesTagsCustomContext {
                     translator: self,
+                    publication_id: pub_id,
                     stack_budget: &mut stack_budget,
                     nbt_budget: &mut nbt_budget,
                 };
@@ -4443,6 +4830,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
         }
         Ok(w.finish())
+        })
     }
 
     fn stat_sub_registry(stat_type_id: &str) -> Result<&'static str> {
@@ -4463,56 +4851,62 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Decode `ClientboundAwardStatsPacket` (`minecraft:award_stats`).
     pub fn decode_inbound_award_stats(&self, bytes: &[u8]) -> Result<AwardStatsPacket> {
-        let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
-        let count = r.read_count(self.limits.max_award_stats)?;
-        let mut stats = Vec::with_capacity(count);
-        let mut seen = BTreeSet::new();
+        self.with_packet_publication(|pub_id| {
+            let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
+            let count = r.read_count(self.limits.max_award_stats)?;
+            let mut stats = Vec::with_capacity(count);
+            let mut seen = BTreeSet::new();
 
-        for _ in 0..count {
-            let stat_type_server_id = r.read_varint()?;
-            let stat_type = self.translate_inbound(REGISTRY_STAT_TYPE, stat_type_server_id)?;
-            let sub_reg = Self::stat_sub_registry(stat_type.id.as_str())?;
-            let stat_val_server_id = r.read_varint()?;
-            let stat_value = self.translate_inbound(sub_reg, stat_val_server_id)?;
-            if !seen.insert((stat_type.id.clone(), stat_value.id.clone())) {
-                return Err(Error::Duplicate(format!(
-                    "stat {}:{}",
-                    stat_type.id, stat_value.id
-                )));
+            for _ in 0..count {
+                let stat_type_server_id = r.read_varint()?;
+                let stat_type =
+                    self.translate_inbound(REGISTRY_STAT_TYPE, stat_type_server_id, pub_id)?;
+                let sub_reg = Self::stat_sub_registry(stat_type.id.as_str())?;
+                let stat_val_server_id = r.read_varint()?;
+                let stat_value = self.translate_inbound(sub_reg, stat_val_server_id, pub_id)?;
+                if !seen.insert((stat_type.id.clone(), stat_value.id.clone())) {
+                    return Err(Error::Duplicate(format!(
+                        "stat {}:{}",
+                        stat_type.id, stat_value.id
+                    )));
+                }
+                let value = r.read_varint()?;
+                stats.push(StatEntry {
+                    stat_type,
+                    stat_value,
+                    value,
+                });
             }
-            let value = r.read_varint()?;
-            stats.push(StatEntry {
-                stat_type,
-                stat_value,
-                value,
-            });
-        }
-        r.finish()?;
-        Ok(AwardStatsPacket { stats })
+            r.finish()?;
+            Ok(AwardStatsPacket { stats })
+        })
     }
 
     /// Encode `ClientboundAwardStatsPacket` (`minecraft:award_stats`).
     pub fn encode_outbound_award_stats(&self, pkt: &AwardStatsPacket) -> Result<Vec<u8>> {
-        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
-        w.write_count(pkt.stats.len(), self.limits.max_award_stats)?;
-        let mut seen = BTreeSet::new();
+        self.with_packet_publication(|pub_id| {
+            let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+            w.write_count(pkt.stats.len(), self.limits.max_award_stats)?;
+            let mut seen = BTreeSet::new();
 
-        for entry in &pkt.stats {
-            if !seen.insert((entry.stat_type.id.clone(), entry.stat_value.id.clone())) {
-                return Err(Error::Duplicate(format!(
-                    "stat {}:{}",
-                    entry.stat_type.id, entry.stat_value.id
-                )));
+            for entry in &pkt.stats {
+                if !seen.insert((entry.stat_type.id.clone(), entry.stat_value.id.clone())) {
+                    return Err(Error::Duplicate(format!(
+                        "stat {}:{}",
+                        entry.stat_type.id, entry.stat_value.id
+                    )));
+                }
+                let sub_reg = Self::stat_sub_registry(entry.stat_type.id.as_str())?;
+                let stat_type_server_id =
+                    self.translate_outbound(REGISTRY_STAT_TYPE, &entry.stat_type, pub_id)?;
+                let stat_val_server_id =
+                    self.translate_outbound(sub_reg, &entry.stat_value, pub_id)?;
+                w.write_varint(stat_type_server_id)?;
+                w.write_varint(stat_val_server_id)?;
+                w.write_varint(entry.value)?;
             }
-            let sub_reg = Self::stat_sub_registry(entry.stat_type.id.as_str())?;
-            let stat_type_server_id =
-                self.translate_outbound(REGISTRY_STAT_TYPE, &entry.stat_type)?;
-            let stat_val_server_id = self.translate_outbound(sub_reg, &entry.stat_value)?;
-            w.write_varint(stat_type_server_id)?;
-            w.write_varint(stat_val_server_id)?;
-            w.write_varint(entry.value)?;
-        }
-        Ok(w.finish())
+            Ok(w.finish())
+        })
     }
 }
 
