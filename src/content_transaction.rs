@@ -1086,7 +1086,10 @@ pub trait ContentPacketPathConsumer {
     /// Consumers with exclusive ownership may explicitly delegate to
     /// [`Self::rollback`]; shared consumers must check publication identity.
     fn rollback_publication(&mut self, epoch: u64, publication_id: u64);
-    fn finalize_commit(&mut self, _epoch: u64) {}
+    /// Mark `epoch` finalized once all consumers in the batch have activated
+    /// and passed post-activation verification, making the publication visible
+    /// to live packet-path readers.
+    fn finalize_commit(&mut self, epoch: u64);
     fn revoke_epoch(&mut self, epoch: u64);
     /// Revoke only the specific `(epoch, publication_id)` installed by a batch,
     /// leaving any unrelated publication on a shared consumer untouched.

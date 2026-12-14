@@ -324,6 +324,7 @@ fn build_harness(generation: u64) -> FullHarness {
             entry_spec("minecraft:vibration", 804, 12005),
             entry_spec("create:air_flow", 805, 12006),
             entry_spec("unregistered:sparkle", 806, 12007),
+            entry_spec("minecraft:entity_effect", 807, 12008),
         ],
         false,
         true,
@@ -2008,6 +2009,22 @@ fn level_particles_simple_block_state_item_dust_and_custom() {
     });
     let w4 = rt_tx.encode_outbound_level_particles(&p_dust).unwrap();
     assert_eq!(rt_tx.decode_inbound_level_particles(&w4).unwrap(), p_dust);
+
+    // 4b. Color (`minecraft:entity_effect`, 4-byte ARGB i32)
+    let p_color = base(ParticleOptions::Color {
+        particle_type: lref("minecraft:entity_effect", 807),
+        argb: 0x80_38_5D_C6_u32 as i32,
+    });
+    let w4b = rt_tx.encode_outbound_level_particles(&p_color).unwrap();
+    assert_eq!(rt_tx.decode_inbound_level_particles(&w4b).unwrap(), p_color);
+    let wrong_color = base(ParticleOptions::Color {
+        particle_type: lref("minecraft:flame", 800),
+        argb: -1,
+    });
+    assert!(matches!(
+        rt_tx.encode_outbound_level_particles(&wrong_color),
+        Err(Error::Invalid(_))
+    ));
 
     // 5. Custom modded particle
     let p_custom = base(ParticleOptions::Custom {
@@ -4109,6 +4126,9 @@ fn rollback_panic_after_clearing_state_still_blocks_into_consumers_handoff() {
             self.inner.rollback_publication(epoch, publication_id);
             panic!("simulated rollback panic after clearing state");
         }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
         }
@@ -4144,6 +4164,9 @@ fn rollback_panic_after_clearing_state_still_blocks_into_consumers_handoff() {
         }
         fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
             self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
         }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
@@ -4674,6 +4697,9 @@ fn post_activation_verification_failure_restores_incumbent_on_shared_endpoints()
         }
         fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
             self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
         }
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
@@ -6141,7 +6167,8 @@ fn finalize_flag_consumer_passes_while_omitted_finalize_restores_shared_incumben
         fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
             self.inner.rollback_publication(epoch, publication_id);
         }
-        // Deliberately omit finalize_commit to use the default no-op.
+        // Deliberately implement finalize_commit as a no-op without forwarding to self.inner.
+        fn finalize_commit(&mut self, _epoch: u64) {}
         fn revoke_epoch(&mut self, epoch: u64) {
             self.inner.revoke_epoch(epoch);
         }
@@ -6536,6 +6563,7 @@ fn rejected_recipe_codec_preserves_last_accepted_recipe_index() {
                     }
                     fn rollback(&mut self, _epoch: u64) {}
                     fn rollback_publication(&mut self, _epoch: u64, _publication_id: u64) {}
+                    fn finalize_commit(&mut self, _epoch: u64) {}
                     fn revoke_epoch(&mut self, _epoch: u64) {}
                     fn revoke_publication(&mut self, _epoch: u64, _publication_id: u64) {}
                     fn active_epoch(&self) -> Option<u64> {

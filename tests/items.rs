@@ -1561,6 +1561,7 @@ fn failed_atomic_commit_rolls_back_item_endpoints_and_refuses_translation() {
         fn rollback_publication(&mut self, _epoch: u64, _publication_id: u64) {
             self.staged = false;
         }
+        fn finalize_commit(&mut self, _epoch: u64) {}
         fn revoke_epoch(&mut self, _epoch: u64) {
             self.staged = false;
         }

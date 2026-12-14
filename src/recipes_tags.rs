@@ -196,7 +196,6 @@ pub const BLOCK_STATE_PARTICLE_TYPES: &[&str] = &[
 /// not implemented by built-in decoders (must use [`CustomParticleCodec`] or fail closed).
 pub const COMPLEX_UNSUPPORTED_BUILTIN_PARTICLES: &[&str] = &[
     "minecraft:dust_color_transition",
-    "minecraft:entity_effect",
     "minecraft:sculk_charge",
     "minecraft:shriek",
     "minecraft:vibration",
@@ -809,7 +808,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ImplementedInStep23,
-        rationale: "Bidirectional LevelParticlesPacket (simple, block-state, item-stack, dust, custom)",
+        rationale: "Bidirectional LevelParticlesPacket (simple, block-state, item-stack, dust, color/entity_effect, custom)",
     },
     ContentSurfaceEntry {
         id: "minecraft:stat_type",
@@ -2421,6 +2420,11 @@ pub enum ParticleOptions {
         b_bits: u32,
         scale_bits: u32,
     },
+    /// Color particle (`minecraft:entity_effect`: 4-byte ARGB `i32` per MC 1.21.1 `ColorParticleOption`).
+    Color {
+        particle_type: LocalRegistryRef,
+        argb: i32,
+    },
     /// Explicitly registered custom/complex particle codec.
     Custom {
         particle_type: LocalRegistryRef,
@@ -2680,6 +2684,7 @@ impl RecipesTagsCustomCodecs {
         if BLOCK_STATE_PARTICLE_TYPES.contains(&id.as_str())
             || id.as_str() == "minecraft:item"
             || id.as_str() == "minecraft:dust"
+            || id.as_str() == "minecraft:entity_effect"
         {
             return Err(Error::Invalid(
                 "custom particle codec cannot shadow built-in typed particle",
@@ -2710,6 +2715,7 @@ enum ParticleDispatch {
     BlockState,
     ItemStack,
     Dust,
+    Color,
     Custom,
     Simple,
     Unsupported,
@@ -3534,6 +3540,8 @@ impl<'a> RecipesTagsTranslator<'a> {
             ParticleDispatch::ItemStack
         } else if s == "minecraft:dust" {
             ParticleDispatch::Dust
+        } else if s == "minecraft:entity_effect" {
+            ParticleDispatch::Color
         } else if self.custom_codecs.particles.contains_key(id) {
             ParticleDispatch::Custom
         } else if BUILTIN_SIMPLE_PARTICLE_TYPES.contains(&s) {
@@ -5329,7 +5337,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                         return Err(Error::Duplicate(format!("attribute modifier {id}")));
                     }
                     let amount_bits = r.read_f64_finite()?;
-                    let operation = match r.read_u8()? {
+                    let operation = match r.read_varint()? {
                         0 => AttributeOperation::AddValue,
                         1 => AttributeOperation::AddMultipliedBase,
                         2 => AttributeOperation::AddMultipliedTotal,
@@ -5385,12 +5393,12 @@ impl<'a> RecipesTagsTranslator<'a> {
                     }
                     w.write_id(&modifier.id)?;
                     w.write_f64_finite(modifier.amount_bits)?;
-                    let op_byte = match modifier.operation {
-                        AttributeOperation::AddValue => 0u8,
-                        AttributeOperation::AddMultipliedBase => 1u8,
-                        AttributeOperation::AddMultipliedTotal => 2u8,
+                    let op_id = match modifier.operation {
+                        AttributeOperation::AddValue => 0i32,
+                        AttributeOperation::AddMultipliedBase => 1i32,
+                        AttributeOperation::AddMultipliedTotal => 2i32,
                     };
-                    w.write_u8(op_byte)?;
+                    w.write_varint(op_id)?;
                 }
             }
             Ok(w.finish())
@@ -5455,6 +5463,13 @@ impl<'a> RecipesTagsTranslator<'a> {
                         g_bits,
                         b_bits,
                         scale_bits,
+                    }
+                }
+                ParticleDispatch::Color => {
+                    let argb = r.read_i32()?;
+                    ParticleOptions::Color {
+                        particle_type,
+                        argb,
                     }
                 }
                 ParticleDispatch::Custom => {
@@ -5589,6 +5604,20 @@ impl<'a> RecipesTagsTranslator<'a> {
                     w.write_f32_finite(*g_bits)?;
                     w.write_f32_finite(*b_bits)?;
                     w.write_f32_finite(*scale_bits)?;
+                }
+                ParticleOptions::Color {
+                    particle_type,
+                    argb,
+                } => {
+                    if particle_type.id.as_str() != "minecraft:entity_effect" {
+                        return Err(Error::Invalid(
+                            "particle type must be minecraft:entity_effect",
+                        ));
+                    }
+                    let server_id =
+                        self.translate_outbound(REGISTRY_PARTICLE_TYPE, particle_type, pub_id)?;
+                    w.write_varint(server_id)?;
+                    w.write_i32(*argb)?;
                 }
                 ParticleOptions::Custom {
                     particle_type,
