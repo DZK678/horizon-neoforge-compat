@@ -1910,6 +1910,7 @@ struct DecodedRecipeOrigin {
 
 /// Minimal FIPS 180-4 SHA-256 `Hasher` used to fingerprint `RecipeHolder` slices
 /// without holding duplicate `Vec<RecipeHolder>` clones in memory.
+#[derive(Clone)]
 struct Sha256Hasher {
     state: [u32; 8],
     buf: [u8; 64],
@@ -2032,13 +2033,27 @@ impl Sha256Hasher {
 }
 
 impl std::hash::Hasher for Sha256Hasher {
+    /// Finalizes a clone so buffered trailing bytes and FIPS 180-4 padding are
+    /// included if `Hasher::finish` is ever called directly (callers in this
+    /// module use [`Self::finalize`] for the full 256-bit digest).
     fn finish(&self) -> u64 {
-        ((self.state[0] as u64) << 32) | (self.state[1] as u64)
+        let digest = self.clone().finalize();
+        u64::from_be_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ])
     }
 
     fn write(&mut self, bytes: &[u8]) {
         self.update(bytes);
     }
+}
+
+/// Cap initial `Vec::with_capacity` pre-allocation on untrusted wire counts so
+/// truncated or malformed packets cannot trigger speculative allocation spikes.
+const MAX_INITIAL_WIRE_CAPACITY: usize = 256;
+
+fn bounded_wire_capacity(count: usize, remaining_bytes: usize) -> usize {
+    count.min(remaining_bytes).min(MAX_INITIAL_WIRE_CAPACITY)
 }
 
 fn recipe_set_sha256(recipes: &[RecipeHolder]) -> [u8; 32] {
@@ -2228,7 +2243,8 @@ pub struct ContainerSetDataPacket {
     pub value: i16,
 }
 
-/// Serverbound `minecraft:container_close`.
+/// MC 1.21.1 (protocol 767) `minecraft:container_close` (`ClientboundContainerClosePacket`
+/// and `ServerboundContainerClosePacket` share the same `u8` layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContainerClosePacket {
     pub container_id: u8,
@@ -3541,7 +3557,8 @@ impl<'a> RecipesTagsTranslator<'a> {
         self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let reg_count = r.read_count(self.limits.max_tag_registries)?;
-            let mut registries = Vec::with_capacity(reg_count);
+            let mut registries =
+                Vec::with_capacity(bounded_wire_capacity(reg_count, r.remaining()));
             let mut seen_registries = BTreeSet::new();
             let mut total_entries = 0usize;
 
@@ -3552,7 +3569,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
                 self.ensure_registry_bound(registry.as_str(), pub_id)?;
                 let tag_count = r.read_count(self.limits.max_tags_per_registry)?;
-                let mut tags = Vec::with_capacity(tag_count);
+                let mut tags = Vec::with_capacity(bounded_wire_capacity(tag_count, r.remaining()));
                 let mut seen_tags = BTreeSet::new();
 
                 for _ in 0..tag_count {
@@ -3565,7 +3582,8 @@ impl<'a> RecipesTagsTranslator<'a> {
                         .checked_add(entry_count)
                         .filter(|n| *n <= self.limits.max_total_tag_entries)
                         .ok_or(Error::Limit("total tag entries"))?;
-                    let mut entries = Vec::with_capacity(entry_count);
+                    let mut entries =
+                        Vec::with_capacity(bounded_wire_capacity(entry_count, r.remaining()));
                     let mut seen_ids = BTreeSet::new();
                     for _ in 0..entry_count {
                         let server_id = r.read_varint()?;
@@ -3691,7 +3709,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         if count > self.limits.max_ingredient_items {
             return Err(Error::Limit("ingredient items"));
         }
-        let mut items = Vec::with_capacity(count);
+        let mut items = Vec::with_capacity(bounded_wire_capacity(count, r.remaining()));
         for _ in 0..count {
             let stack = item_tx.decode_non_empty_stack(r, 1, stack_budget, nbt_budget)?;
             items.push(stack);
@@ -3771,7 +3789,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             let mut nbt_budget = NbtBudget::default();
 
             let count = r.read_count(self.limits.max_recipes)?;
-            let mut recipes = Vec::with_capacity(count);
+            let mut recipes = Vec::with_capacity(bounded_wire_capacity(count, r.remaining()));
             let mut seen_ids = BTreeSet::new();
 
             for _ in 0..count {
@@ -3798,7 +3816,8 @@ impl<'a> RecipesTagsTranslator<'a> {
                         let total = width
                             .checked_mul(height)
                             .ok_or(Error::Limit("shaped recipe grid"))?;
-                        let mut ingredients = Vec::with_capacity(total);
+                        let mut ingredients =
+                            Vec::with_capacity(bounded_wire_capacity(total, r.remaining()));
                         for _ in 0..total {
                             ingredients.push(self.decode_ingredient(
                                 &mut r,
@@ -3834,7 +3853,8 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 "shapeless recipe must have at least one ingredient",
                             ));
                         }
-                        let mut ingredients = Vec::with_capacity(ing_count);
+                        let mut ingredients =
+                            Vec::with_capacity(bounded_wire_capacity(ing_count, r.remaining()));
                         for _ in 0..ing_count {
                             ingredients.push(self.decode_ingredient(
                                 &mut r,
@@ -4572,7 +4592,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         index: &RecipeIndex,
     ) -> Result<Vec<Id>> {
         let count = r.read_count(self.limits.max_recipe_book_entries)?;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(bounded_wire_capacity(count, r.remaining()));
         let mut seen = BTreeSet::new();
         for _ in 0..count {
             let id = r.read_id()?;
@@ -4854,7 +4874,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         Ok(w.finish())
     }
 
-    /// Encode `ServerboundContainerClosePacket`.
+    /// Encode `ServerboundContainerClosePacket` (`minecraft:container_close`, outbound).
     pub fn encode_outbound_container_close(&self, pkt: &ContainerClosePacket) -> Result<Vec<u8>> {
         self.verify_active_publication()?;
         let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
@@ -4862,7 +4882,8 @@ impl<'a> RecipesTagsTranslator<'a> {
         Ok(w.finish())
     }
 
-    /// Decode `ServerboundContainerClosePacket`.
+    /// Decode `ClientboundContainerClosePacket` (`minecraft:container_close`, inbound;
+    /// shares the identical `u8` wire layout with `ServerboundContainerClosePacket` in protocol 767).
     pub fn decode_inbound_container_close(&self, bytes: &[u8]) -> Result<ContainerClosePacket> {
         self.verify_active_publication()?;
         let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
@@ -4891,7 +4912,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             return Err(Error::Limit("merchant ItemCost count"));
         }
         let comp_count = r.read_count(self.limits.max_merchant_predicate_components)?;
-        let mut components = Vec::with_capacity(comp_count);
+        let mut components = Vec::with_capacity(bounded_wire_capacity(comp_count, r.remaining()));
         let mut seen = BTreeSet::new();
         for _ in 0..comp_count {
             let comp_server_id = r.read_varint()?;
@@ -4985,7 +5006,7 @@ impl<'a> RecipesTagsTranslator<'a> {
 
             let container_id = r.read_varint()?;
             let offer_count = r.read_count(self.limits.max_merchant_offers)?;
-            let mut offers = Vec::with_capacity(offer_count);
+            let mut offers = Vec::with_capacity(bounded_wire_capacity(offer_count, r.remaining()));
             for _ in 0..offer_count {
                 let base_cost_a =
                     self.decode_item_cost(&mut r, &mut stack_budget, &mut nbt_budget, item_tx)?;
@@ -5256,7 +5277,8 @@ impl<'a> RecipesTagsTranslator<'a> {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let entity_id = r.read_varint()?;
             let attr_count = r.read_count(self.limits.max_update_attributes)?;
-            let mut attributes = Vec::with_capacity(attr_count);
+            let mut attributes =
+                Vec::with_capacity(bounded_wire_capacity(attr_count, r.remaining()));
             let mut seen_attrs = BTreeSet::new();
 
             for _ in 0..attr_count {
@@ -5268,7 +5290,8 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
                 let base_bits = r.read_f64_finite()?;
                 let mod_count = r.read_count(self.limits.max_attribute_modifiers)?;
-                let mut modifiers = Vec::with_capacity(mod_count);
+                let mut modifiers =
+                    Vec::with_capacity(bounded_wire_capacity(mod_count, r.remaining()));
                 let mut seen_mods = BTreeSet::new();
                 for _ in 0..mod_count {
                     let id = r.read_id()?;
@@ -5591,7 +5614,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let count = r.read_count(self.limits.max_award_stats)?;
-            let mut stats = Vec::with_capacity(count);
+            let mut stats = Vec::with_capacity(bounded_wire_capacity(count, r.remaining()));
             let mut seen = BTreeSet::new();
 
             for _ in 0..count {
