@@ -183,7 +183,7 @@ impl ItemCodecLimits {
 /// Carrying both `local_id` and canonical `id` prevents silent ID confusion:
 /// outbound encoding resolves `local_id` through the active published outbound
 /// table and verifies that the canonical identifier matches `id`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalRegistryRef {
     pub local_id: u32,
     pub id: Id,
@@ -475,7 +475,7 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
 /// Preserves exact wire bytes and decoded UTF-16 code units (including lone
 /// surrogates and non-canonical modified-UTF-8 sequences accepted by Java) for
 /// lossless round-trips without display-time lossy conversion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ItemNbtString {
     modified_utf8: Vec<u8>,
     utf16: Vec<u16>,
@@ -542,7 +542,7 @@ impl ItemNbtString {
 /// Preserves exact IEEE-754 float/double bit patterns and compound field order,
 /// while rejecting duplicate UTF-16 compound keys and enforcing strict local
 /// depth/node/string/collection bounds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ItemNbt {
     Byte(i8),
     Short(i16),
@@ -604,7 +604,7 @@ fn validate_text_component_envelope_with(value: &ItemNbt, depth: usize) -> Resul
 }
 
 /// Item rarity (`net.minecraft.world.item.Rarity`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum ItemRarity {
     Common = 0,
@@ -626,7 +626,7 @@ impl ItemRarity {
 }
 
 /// Attribute modifier operation (`AttributeModifier.Operation`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum AttributeOperation {
     AddValue = 0,
@@ -646,7 +646,7 @@ impl AttributeOperation {
 }
 
 /// Equipment slot group (`EquipmentSlotGroup`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum EquipmentSlotGroup {
     Any = 0,
@@ -680,7 +680,7 @@ impl EquipmentSlotGroup {
 }
 
 /// Registry-backed holder set (`HolderSet<T>` wire format in MC 1.21.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HolderSet {
     /// Wire `0` followed by tag `ResourceLocation`.
     Tag(Id),
@@ -689,14 +689,14 @@ pub enum HolderSet {
 }
 
 /// Enchantment level map (`ItemEnchantments`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnchantmentMap {
     pub entries: Vec<(LocalRegistryRef, i32)>,
     pub show_in_tooltip: bool,
 }
 
 /// Mob effect detail record (`MobEffectInstance.Details`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MobEffectDetails {
     pub amplifier: i32,
     /// Duration in ticks, or `-1` for infinite duration.
@@ -708,14 +708,14 @@ pub struct MobEffectDetails {
 }
 
 /// Mob effect instance (`MobEffectInstance`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MobEffectInstance {
     pub effect: LocalRegistryRef,
     pub details: MobEffectDetails,
 }
 
 /// Possible food effect (`FoodProperties.PossibleEffect`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PossibleEffect {
     pub effect: MobEffectInstance,
     /// IEEE-754 bits for finite probability in `0.0..=1.0`.
@@ -723,7 +723,7 @@ pub struct PossibleEffect {
 }
 
 /// Food component (`minecraft:food` / `FoodProperties`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FoodProperties {
     pub nutrition: i32,
     /// IEEE-754 bits for finite saturation float.
@@ -737,7 +737,7 @@ pub struct FoodProperties {
 }
 
 /// Potion contents (`minecraft:potion_contents` / `PotionContents`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PotionContents {
     pub potion: Option<LocalRegistryRef>,
     pub custom_color: Option<i32>,
@@ -745,7 +745,7 @@ pub struct PotionContents {
 }
 
 /// Single attribute modifier entry (`ItemAttributeModifiers.Entry`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AttributeModifierEntry {
     pub attribute: LocalRegistryRef,
     pub modifier_id: Id,
@@ -756,14 +756,14 @@ pub struct AttributeModifierEntry {
 }
 
 /// Attribute modifiers component (`minecraft:attribute_modifiers`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ItemAttributeModifiers {
     pub modifiers: Vec<AttributeModifierEntry>,
     pub show_in_tooltip: bool,
 }
 
 /// Block state property matcher (`StatePropertiesPredicate.PropertyMatcher`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StatePropertyMatcher {
     Exact {
         name: String,
@@ -777,7 +777,7 @@ pub enum StatePropertyMatcher {
 }
 
 /// Block predicate (`BlockPredicate`) used by `can_place_on` and `can_break`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlockPredicate {
     pub blocks: Option<HolderSet>,
     pub properties: Option<Vec<StatePropertyMatcher>>,
@@ -785,14 +785,14 @@ pub struct BlockPredicate {
 }
 
 /// Adventure mode predicate (`minecraft:can_place_on`, `minecraft:can_break`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AdventureModePredicate {
     pub predicates: Vec<BlockPredicate>,
     pub show_in_tooltip: bool,
 }
 
 /// Tool mining rule (`Tool.Rule`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ToolRule {
     pub blocks: HolderSet,
     /// IEEE-754 bits for optional finite positive speed.
@@ -801,7 +801,7 @@ pub struct ToolRule {
 }
 
 /// Tool properties component (`minecraft:tool` / `Tool`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ToolProperties {
     pub rules: Vec<ToolRule>,
     /// IEEE-754 bits for finite default mining speed.
@@ -810,7 +810,7 @@ pub struct ToolProperties {
 }
 
 /// Map post-processing stage (`minecraft:map_post_processing`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum MapPostProcessing {
     Lock = 0,
@@ -828,7 +828,7 @@ impl MapPostProcessing {
 }
 
 /// Dye color (`net.minecraft.world.item.DyeColor`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum DyeColor {
     White = 0,
@@ -874,7 +874,7 @@ impl DyeColor {
 }
 
 /// Firework explosion shape (`FireworkExplosion.Shape`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum FireworkShape {
     SmallBall = 0,
@@ -899,21 +899,21 @@ impl FireworkShape {
 
 /// Registry-backed holder (`ByteBufCodecs.holder`) carrying either an inline
 /// definition (wire `0`) or a registry reference (wire `id + 1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HolderOrInline<T> {
     Reference(LocalRegistryRef),
     Inline(T),
 }
 
 /// MC 1.21.1 `EitherHolder<T>` (`bool` `true` -> direct holder, `false` -> key `Id`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EitherHolder<T> {
     Direct(HolderOrInline<T>),
     Key(Id),
 }
 
 /// Inline sound event (`SoundEvent.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineSoundEvent {
     pub location: Id,
     /// Optional fixed attenuation range (`f32` IEEE-754 bits).
@@ -921,34 +921,34 @@ pub struct InlineSoundEvent {
 }
 
 /// Suspicious stew effect entry (`SuspiciousStewEffects.Entry`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SuspiciousStewEffect {
     pub effect: LocalRegistryRef,
     pub duration: i32,
 }
 
 /// Filterable plain text (`Filterable<String>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterableText {
     pub raw: String,
     pub filtered: Option<String>,
 }
 
 /// Filterable text component (`Filterable<Component>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterableComponent {
     pub raw: ItemNbt,
     pub filtered: Option<ItemNbt>,
 }
 
 /// Writable book content (`minecraft:writable_book_content`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WritableBookContent {
     pub pages: Vec<FilterableText>,
 }
 
 /// Written book content (`minecraft:written_book_content`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WrittenBookContent {
     pub title: FilterableText,
     pub author: String,
@@ -958,7 +958,7 @@ pub struct WrittenBookContent {
 }
 
 /// Inline armor trim material (`TrimMaterial.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineTrimMaterial {
     pub asset_name: String,
     pub ingredient: LocalRegistryRef,
@@ -968,7 +968,7 @@ pub struct InlineTrimMaterial {
 }
 
 /// Inline armor trim pattern (`TrimPattern.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineTrimPattern {
     pub asset_id: Id,
     pub template_item: LocalRegistryRef,
@@ -977,7 +977,7 @@ pub struct InlineTrimPattern {
 }
 
 /// Armor trim component (`minecraft:trim`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ArmorTrim {
     pub material: HolderOrInline<InlineTrimMaterial>,
     pub pattern: HolderOrInline<InlineTrimPattern>,
@@ -985,7 +985,7 @@ pub struct ArmorTrim {
 }
 
 /// Inline goat horn instrument (`Instrument.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineInstrument {
     pub sound_event: HolderOrInline<InlineSoundEvent>,
     pub use_duration: i32,
@@ -993,7 +993,7 @@ pub struct InlineInstrument {
 }
 
 /// Inline jukebox song (`JukeboxSong.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineJukeboxSong {
     pub sound_event: HolderOrInline<InlineSoundEvent>,
     pub description: ItemNbt,
@@ -1002,28 +1002,28 @@ pub struct InlineJukeboxSong {
 }
 
 /// Jukebox playable component (`minecraft:jukebox_playable`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JukeboxPlayable {
     pub song: EitherHolder<InlineJukeboxSong>,
     pub show_in_tooltip: bool,
 }
 
 /// Global block position (`GlobalPos`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GlobalPos {
     pub dimension: Id,
     pub packed_pos: i64,
 }
 
 /// Lodestone tracker component (`minecraft:lodestone_tracker`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LodestoneTracker {
     pub target: Option<GlobalPos>,
     pub tracked: bool,
 }
 
 /// Firework explosion (`minecraft:firework_explosion` / `FireworkExplosion`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FireworkExplosion {
     pub shape: FireworkShape,
     pub colors: Vec<i32>,
@@ -1033,14 +1033,14 @@ pub struct FireworkExplosion {
 }
 
 /// Fireworks component (`minecraft:fireworks`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Fireworks {
     pub flight_duration: i32,
     pub explosions: Vec<FireworkExplosion>,
 }
 
 /// Signed/unsigned profile property in `minecraft:profile`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProfileProperty {
     pub name: String,
     pub value: String,
@@ -1048,7 +1048,7 @@ pub struct ProfileProperty {
 }
 
 /// Resolvable player profile (`minecraft:profile`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolvableProfile {
     pub name: Option<String>,
     pub id: Option<[u8; 16]>,
@@ -1056,21 +1056,21 @@ pub struct ResolvableProfile {
 }
 
 /// Inline banner pattern (`BannerPattern.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineBannerPattern {
     pub asset_id: Id,
     pub translation_key: String,
 }
 
 /// Banner pattern layer (`BannerPatternLayers.Layer`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BannerPatternLayer {
     pub pattern: HolderOrInline<InlineBannerPattern>,
     pub color: DyeColor,
 }
 
 /// Beehive occupant (`BeehiveBlockEntity.Occupant`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BeeOccupant {
     pub entity_data: Vec<(ItemNbtString, ItemNbt)>,
     pub ticks_in_hive: i32,
@@ -1081,7 +1081,7 @@ pub struct BeeOccupant {
 ///
 /// Only constructed when a matching [`CustomComponentCodec`] is explicitly
 /// registered on the translator; unknown components always fail closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CustomComponentValue {
     /// Canonical component identifier (must match `DataComponentEntry::component_type.id`).
     pub component_id: Id,
@@ -1109,7 +1109,7 @@ impl CustomComponentValue {
 }
 
 /// Typed semantic value of a MC 1.21.1 / NeoForge 21.1.248 item data component.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DataComponentValue {
     CustomData(Vec<(ItemNbtString, ItemNbt)>),
     MaxStackSize(i32),
@@ -1329,21 +1329,21 @@ pub fn is_network_synchronized_builtin_component(id: &str) -> bool {
 }
 
 /// One added entry in a [`DataComponentPatch`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DataComponentEntry {
     pub component_type: LocalRegistryRef,
     pub value: DataComponentValue,
 }
 
 /// MC 1.21.1 `DataComponentPatch` (added components + removed component types).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct DataComponentPatch {
     pub added: Vec<DataComponentEntry>,
     pub removed: Vec<LocalRegistryRef>,
 }
 
 /// Non-empty MC 1.21.1 `ItemStack` (`count >= 1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NonEmptyItemStack {
     pub count: i32,
     pub item: LocalRegistryRef,
@@ -1351,7 +1351,7 @@ pub struct NonEmptyItemStack {
 }
 
 /// Optional MC 1.21.1 `ItemStack` (`ItemStack.OPTIONAL_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ItemStack {
     Empty,
     NonEmpty(NonEmptyItemStack),
@@ -1994,7 +1994,8 @@ impl<'a> ItemSemanticTranslator<'a> {
             custom_codecs: Arc::new(custom_codecs),
             pinned_publication_id: AtomicU64::new(0),
         };
-        if let Ok(pub_id) = translator.live_publication_id() {
+        if translator.any_required_endpoint_active() {
+            let pub_id = translator.live_publication_id()?;
             translator
                 .pinned_publication_id
                 .store(pub_id, Ordering::Release);
@@ -2087,6 +2088,24 @@ impl<'a> ItemSemanticTranslator<'a> {
     /// `publication_id`. Optional auxiliary item registry pairs may remain
     /// symmetrically inactive when omitted by the server; one-sided active or
     /// mismatched auxiliary pairs are rejected.
+    fn any_required_endpoint_active(&self) -> bool {
+        match &self.backing {
+            TranslationBacking::Endpoints { inbound, outbound } => {
+                [REGISTRY_ITEM, REGISTRY_DATA_COMPONENT_TYPE]
+                    .iter()
+                    .any(|req| {
+                        Id::parse(req).is_ok_and(|id| {
+                            inbound.get(&id).is_some_and(|h| h.active_epoch().is_some())
+                                || outbound
+                                    .get(&id)
+                                    .is_some_and(|h| h.active_epoch().is_some())
+                        })
+                    })
+            }
+            TranslationBacking::Snapshot(_) => true,
+        }
+    }
+
     pub(crate) fn live_publication_id(&self) -> Result<u64> {
         match &self.backing {
             TranslationBacking::Snapshot(snapshot) => {
@@ -2219,7 +2238,8 @@ impl<'a> ItemSemanticTranslator<'a> {
             custom_codecs: self.custom_codecs.clone(),
             pinned_publication_id: AtomicU64::new(0),
         };
-        if let Ok(pub_id) = translator.live_publication_id() {
+        if translator.any_required_endpoint_active() {
+            let pub_id = translator.live_publication_id()?;
             translator
                 .pinned_publication_id
                 .store(pub_id, Ordering::Release);

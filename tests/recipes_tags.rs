@@ -8557,3 +8557,191 @@ fn mixed_item_block_commit_does_not_deadlock_with_block_with_consumer_item_read_
     reader.join().unwrap();
     committer.join().unwrap();
 }
+
+#[test]
+fn review_followups_button_varint_audit_local_index_eager_item_pin_and_particle_allowlist() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::default(),
+    )
+    .unwrap();
+
+    // 1. ContainerButtonClickPacket.container_id uses VarInt (i32) in MC 1.21.1 (protocol 767):
+    //    container_id >= 128 and negative VarInt round-trip cleanly without corrupting button_id.
+    let btn_large = ContainerButtonClickPacket {
+        container_id: 200,
+        button_id: 3,
+    };
+    let wire_large = rt_tx
+        .encode_outbound_container_button_click(&btn_large)
+        .unwrap();
+    assert_eq!(wire_large, vec![0xc8, 0x01, 0x03]);
+    assert_eq!(
+        rt_tx
+            .decode_inbound_container_button_click(&wire_large)
+            .unwrap(),
+        btn_large
+    );
+    let btn_neg = ContainerButtonClickPacket {
+        container_id: -1,
+        button_id: 7,
+    };
+    let wire_neg = rt_tx
+        .encode_outbound_container_button_click(&btn_neg)
+        .unwrap();
+    assert_eq!(wire_neg, vec![0xff, 0xff, 0xff, 0xff, 0x0f, 0x07]);
+    assert_eq!(
+        rt_tx
+            .decode_inbound_container_button_click(&wire_neg)
+            .unwrap(),
+        btn_neg
+    );
+
+    // 2. CONTENT_SURFACE_AUDIT includes minecraft:container_close (Play/Inbound)
+    //    and neoforge:advanced_container_set_data (Play/Inbound, ExplicitlyRejectedBeforeFinish).
+    let close_in = ContentSurfaceGate::lookup(
+        "minecraft:container_close",
+        Phase::Play,
+        PacketDirection::Inbound,
+        ContentSurfaceCategory::Packet,
+    )
+    .expect("minecraft:container_close Inbound must be audited");
+    assert_eq!(
+        close_in.disposition,
+        ContentSurfaceDisposition::ImplementedInStep23
+    );
+    let adv_data = ContentSurfaceGate::lookup(
+        "neoforge:advanced_container_set_data",
+        Phase::Play,
+        PacketDirection::Inbound,
+        ContentSurfaceCategory::CustomPayload,
+    )
+    .expect("neoforge:advanced_container_set_data must be audited");
+    assert_eq!(
+        adv_data.disposition,
+        ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish
+    );
+    let mut gate = ContentSurfaceGate::new();
+    let adv_req = SurfaceRequirement {
+        id: id("neoforge:advanced_container_set_data"),
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::CustomPayload,
+    };
+    assert!(gate.certify_custom(adv_req.clone()).is_err());
+    assert!(gate.verify_before_finish(&[adv_req]).is_err());
+
+    // 3. build_local_recipe_index enforces max_recipes and RecipeBody/serializer matching.
+    let tight_limits = RecipesTagsLimits {
+        max_recipes: 1,
+        ..Default::default()
+    };
+    let tight_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        tight_limits,
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::default(),
+    )
+    .unwrap();
+    let two_recipes = UpdateRecipesPacket::new(vec![
+        RecipeHolder {
+            id: id("example:r1"),
+            serializer: lref("minecraft:crafting_special_armordye", 102),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Misc,
+            },
+        },
+        RecipeHolder {
+            id: id("example:r2"),
+            serializer: lref("minecraft:crafting_special_armordye", 102),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Misc,
+            },
+        },
+    ]);
+    assert!(matches!(
+        tight_tx.build_local_recipe_index(&two_recipes),
+        Err(Error::Limit(_))
+    ));
+    let mismatched_body = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("example:bad_match"),
+        serializer: lref("minecraft:crafting_shaped", 100),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    assert!(matches!(
+        rt_tx.build_local_recipe_index(&mismatched_body),
+        Err(Error::Invalid(_))
+    ));
+
+    // 4. ItemSemanticTranslator::from_endpoints fails eagerly when required endpoints
+    //    are already active under split hosts (mismatched publications).
+    let mut h_split_a = build_harness(1);
+    commit_epoch(&mut h_split_a, 1, 0);
+    let mut h_split_b = build_harness(1);
+    commit_epoch(&mut h_split_b, 1, 0);
+    let mut mixed_endpoints: Vec<ItemEndpointHandle> = h_split_a
+        .item_handles
+        .iter()
+        .filter(|ep| ep.path().registry_id().unwrap().as_str() == "minecraft:item")
+        .cloned()
+        .collect();
+    mixed_endpoints.extend(
+        h_split_b
+            .item_handles
+            .iter()
+            .filter(|ep| {
+                ep.path().registry_id().unwrap().as_str() == "minecraft:data_component_type"
+            })
+            .cloned(),
+    );
+    assert!(matches!(
+        ItemSemanticTranslator::from_endpoints(
+            1,
+            h_split_a.lifetime.clone(),
+            ItemCodecLimits::default(),
+            mixed_endpoints,
+            CustomComponentRegistry::new(),
+        ),
+        Err(Error::State(_))
+    ));
+
+    // 5. Unknown minecraft:* particle IDs do not fall through to ParticleDispatch::Simple.
+    let bogus_mc_particle = LevelParticlesPacket {
+        override_limiter: false,
+        x_bits: 0.0f64.to_bits(),
+        y_bits: 64.0f64.to_bits(),
+        z_bits: 0.0f64.to_bits(),
+        x_dist_bits: 0.0f32.to_bits(),
+        y_dist_bits: 0.0f32.to_bits(),
+        z_dist_bits: 0.0f32.to_bits(),
+        max_speed_bits: 0.0f32.to_bits(),
+        count: 1,
+        particle: ParticleOptions::Simple {
+            particle_type: lref("minecraft:not_a_real_particle", 899),
+        },
+    };
+    assert!(matches!(
+        rt_tx.encode_outbound_level_particles(&bogus_mc_particle),
+        Err(Error::Invalid(_))
+    ));
+}
