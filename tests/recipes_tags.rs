@@ -7331,6 +7331,52 @@ fn overlapping_replacements_out_of_order_rollback_restores_incumbent_item_and_bl
         assert!(shared_blk_in
             .with_consumer(|c| c.translate_state_inbound(1, &lifetime, 0))
             .is_ok());
+
+        // 5. Same A -> B -> C chain when middle publication B is REVOKED
+        //    (via both `revoke_publication` and `revoke_epoch`) before C rolls back:
+        //    B's unrevoked predecessor A must be spliced into C's backup so C's
+        //    rollback restores A rather than dropping `active` to `None`.
+        for use_revoke_epoch in [false, true] {
+            shared_item_in.stage(2, &tbl_item_b).unwrap();
+            shared_item_in.activate(2).unwrap();
+            shared_item_in.finalize_commit(2);
+            shared_blk_in.stage(2, &tbl_blk_b).unwrap();
+            shared_blk_in.activate(2).unwrap();
+            shared_blk_in.finalize_commit(2);
+
+            shared_item_in.stage(3, &tbl_item_c).unwrap();
+            shared_item_in.activate(3).unwrap();
+            shared_blk_in.stage(3, &tbl_blk_c).unwrap();
+            shared_blk_in.activate(3).unwrap();
+            if finalize_c {
+                shared_item_in.finalize_commit(3);
+                shared_blk_in.finalize_commit(3);
+            }
+
+            if use_revoke_epoch {
+                shared_item_in.revoke_epoch(2);
+                shared_blk_in.revoke_epoch(2);
+            } else {
+                shared_item_in.revoke_publication(2, tbl_item_b.publication_id());
+                shared_blk_in.revoke_publication(2, tbl_blk_b.publication_id());
+            }
+            assert_eq!(shared_item_in.active_epoch(), Some(3));
+            assert_eq!(shared_blk_in.active_epoch(), Some(3));
+
+            shared_item_in.rollback_publication(3, tbl_item_c.publication_id());
+            shared_blk_in.rollback_publication(3, tbl_blk_c.publication_id());
+
+            assert_eq!(
+                shared_item_in
+                    .translate_inbound(1, &lifetime, 10)
+                    .expect("incumbent Host A item table must be restored after middle revocation + C rollback")
+                    .id,
+                id("minecraft:stone")
+            );
+            assert!(shared_blk_in
+                .with_consumer(|c| c.translate_state_inbound(1, &lifetime, 0))
+                .is_ok());
+        }
     }
 }
 
@@ -8771,5 +8817,145 @@ fn review_followups_button_varint_audit_local_index_eager_item_pin_and_particle_
     assert!(matches!(
         rt_tx.encode_outbound_level_particles(&bogus_mc_particle),
         Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn custom_ingredient_nesting_depth_enforced_on_decode_and_encode() {
+    struct RecursiveWrapperIngredientCodec(Id);
+    impl CustomIngredientCodec for RecursiveWrapperIngredientCodec {
+        fn serializer_id(&self) -> &Id {
+            &self.0
+        }
+        fn decode_inbound(
+            &self,
+            reader: &mut ComponentWireReader<'_>,
+            ctx: &mut RecipesTagsCustomContext<'_, '_>,
+        ) -> Result<CustomIngredientValue> {
+            let inner = ctx.decode_ingredient(reader)?;
+            let depth_marker = match inner {
+                Ingredient::Vanilla(_) => 0u8,
+                Ingredient::Custom { payload, .. } => payload.as_bytes()[0].saturating_add(1),
+            };
+            CustomIngredientValue::new(vec![depth_marker])
+        }
+        fn encode_outbound(
+            &self,
+            value: &CustomIngredientValue,
+            writer: &mut ComponentWireWriter,
+            ctx: &mut RecipesTagsCustomContext<'_, '_>,
+        ) -> Result<()> {
+            let remaining = value.as_bytes()[0];
+            let inner = if remaining == 0 {
+                Ingredient::Vanilla(vec![NonEmptyItemStack {
+                    count: 1,
+                    item: lref("minecraft:oak_planks", 11),
+                    patch: DataComponentPatch::default(),
+                }])
+            } else {
+                Ingredient::Custom {
+                    serializer: lref("neoforge:tag_intersection", 300),
+                    payload: CustomIngredientValue::new(vec![remaining - 1])?,
+                }
+            };
+            ctx.encode_ingredient(&inner, writer)
+        }
+    }
+
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+
+    let make_codecs = || {
+        let mut codecs = RecipesTagsCustomCodecs::new();
+        codecs
+            .register_ingredient(Box::new(RecursiveWrapperIngredientCodec(id(
+                "neoforge:tag_intersection",
+            ))))
+            .unwrap();
+        codecs
+    };
+
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+
+    let limits_3 = RecipesTagsLimits {
+        max_ingredient_depth: 3,
+        ..Default::default()
+    };
+    let rt_tx_3 = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        limits_3,
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        make_codecs(),
+    )
+    .unwrap();
+
+    let limits_4 = RecipesTagsLimits {
+        max_ingredient_depth: 4,
+        ..Default::default()
+    };
+    let rt_tx_4 = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        limits_4,
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        make_codecs(),
+    )
+    .unwrap();
+
+    let make_pkt = |extra_wrappers: u8| {
+        UpdateRecipesPacket::new(vec![RecipeHolder {
+            id: id("example:nested"),
+            serializer: lref("minecraft:crafting_shapeless", 101),
+            body: RecipeBody::CraftingShapeless {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                result: NonEmptyItemStack {
+                    count: 1,
+                    item: lref("minecraft:oak_planks", 11),
+                    patch: DataComponentPatch::default(),
+                },
+                ingredients: vec![Ingredient::Custom {
+                    serializer: lref("neoforge:tag_intersection", 300),
+                    payload: CustomIngredientValue::new(vec![extra_wrappers]).unwrap(),
+                }],
+            },
+        }])
+    };
+
+    // Depth 3 (2 custom wrappers + 1 vanilla leaf => extra_wrappers = 1) succeeds at limit 3.
+    let depth3_pkt = make_pkt(1);
+    let depth3_wire = rt_tx_3
+        .encode_outbound_update_recipes(&depth3_pkt)
+        .expect("depth 3 should encode at max_ingredient_depth = 3");
+    let decoded3 = rt_tx_3
+        .decode_inbound_update_recipes(&depth3_wire)
+        .expect("depth 3 should decode at max_ingredient_depth = 3");
+    assert_eq!(decoded3, depth3_pkt);
+
+    // Depth 4 (3 custom wrappers + 1 vanilla leaf => extra_wrappers = 2) succeeds at limit 4,
+    // but fails closed on BOTH encode and decode at limit 3.
+    let depth4_pkt = make_pkt(2);
+    let depth4_wire = rt_tx_4
+        .encode_outbound_update_recipes(&depth4_pkt)
+        .expect("depth 4 should encode at max_ingredient_depth = 4");
+    assert!(matches!(
+        rt_tx_3.decode_inbound_update_recipes(&depth4_wire),
+        Err(Error::Limit("ingredient nesting depth"))
+    ));
+    assert!(matches!(
+        rt_tx_3.encode_outbound_update_recipes(&depth4_pkt),
+        Err(Error::Limit("ingredient nesting depth"))
     ));
 }

@@ -985,6 +985,13 @@ impl BuiltinPublicationGuard<'_> {
             BuiltinPublicationGuard::Block(g) => g.verify_finalized(epoch, publication_id),
         }
     }
+
+    fn prune_settled_backups(&mut self) {
+        match self {
+            BuiltinPublicationGuard::PacketPath(g) => g.prune_settled_backups(),
+            BuiltinPublicationGuard::Block(g) => g.prune_settled_backups(),
+        }
+    }
 }
 
 fn acquire_all_builtin_publication_locks<'a>(
@@ -1188,6 +1195,11 @@ impl PacketPathEndpoint {
 
     pub fn has_staged(&self) -> bool {
         self.staged.is_some()
+    }
+
+    pub(crate) fn prune_settled_backups(&mut self) {
+        self.finalized_rollback_backups
+            .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
     }
 
     fn splice_predecessor_epoch(
@@ -1413,8 +1425,7 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         {
             // Prune settled backups from earlier commits that already published,
             // while retaining any still-unsettled backups for concurrent hosts.
-            self.finalized_rollback_backups
-                .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
+            self.prune_settled_backups();
             if let Some(backup) = self.rollback_backup.take() {
                 self.finalized_rollback_backups.push(backup);
             }
@@ -1425,23 +1436,32 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         if self.staged.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.staged = None;
         }
+        // Walk backups in chronological order (oldest finalized -> newest
+        // finalized -> active rollback_backup) so revoking a middle epoch
+        // splices its unrevoked predecessor into any newer backup that
+        // referenced the revoked epoch.
+        let mut spliced_pred: Option<PublishedRegistryTable> = None;
+        self.finalized_rollback_backups
+            .retain_mut(|(backup_epoch, _, _, previous)| {
+                if *backup_epoch == epoch {
+                    let prev = previous.take();
+                    if !prev.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                        spliced_pred = prev;
+                    }
+                    return false;
+                }
+                if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                    *previous = spliced_pred.clone();
+                }
+                true
+            });
         if let Some((backup_epoch, _, _, previous)) = self.rollback_backup.as_mut() {
             if *backup_epoch == epoch {
                 self.rollback_backup = None;
             } else if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
-                *previous = None;
+                *previous = spliced_pred;
             }
         }
-        self.finalized_rollback_backups
-            .retain_mut(|(backup_epoch, _, _, previous)| {
-                if *backup_epoch == epoch {
-                    return false;
-                }
-                if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
-                    *previous = None;
-                }
-                true
-            });
         if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
         }
@@ -1455,34 +1475,31 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         {
             self.staged = None;
         }
-        if let Some((backup_epoch, backup_pub, _, previous)) = self.rollback_backup.as_mut() {
-            if *backup_epoch == epoch && *backup_pub == publication_id {
-                self.rollback_backup = None;
-            } else if previous
-                .as_ref()
-                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
-            {
-                *previous = None;
-            }
-        }
+        let matches_target =
+            |t: &PublishedRegistryTable| t.epoch() == epoch && t.publication_id() == publication_id;
+        let mut spliced_pred: Option<PublishedRegistryTable> = None;
         self.finalized_rollback_backups
             .retain_mut(|(backup_epoch, backup_pub, _, previous)| {
                 if *backup_epoch == epoch && *backup_pub == publication_id {
+                    let prev = previous.take();
+                    if !prev.as_ref().is_some_and(matches_target) {
+                        spliced_pred = prev;
+                    }
                     return false;
                 }
-                if previous
-                    .as_ref()
-                    .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
-                {
-                    *previous = None;
+                if previous.as_ref().is_some_and(matches_target) {
+                    *previous = spliced_pred.clone();
                 }
                 true
             });
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
-        {
+        if let Some((backup_epoch, backup_pub, _, previous)) = self.rollback_backup.as_mut() {
+            if *backup_epoch == epoch && *backup_pub == publication_id {
+                self.rollback_backup = None;
+            } else if previous.as_ref().is_some_and(matches_target) {
+                *previous = spliced_pred;
+            }
+        }
+        if self.active.as_ref().is_some_and(matches_target) {
             self.active = None;
         }
     }
@@ -2376,7 +2393,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                 let ordered_locks: Vec<BuiltinPublicationLock<'_>> =
                     shared_locks.into_iter().map(|(_, lock)| lock).collect();
                 match acquire_all_builtin_publication_locks(&ordered_locks) {
-                    Ok(held_guards) => {
+                    Ok(mut held_guards) => {
                         for guard in &held_guards {
                             if let Err(err) = guard.verify_finalized(batch_epoch, publication_id) {
                                 finalize_err = Some(err);
@@ -2390,6 +2407,9 @@ impl RegistrySyncHost for ContentTransactionHost {
                             // and install the host snapshot before releasing
                             // the crate-owned stdlib `MutexGuard`s.
                             finalized.store(true, Ordering::Release);
+                            for guard in &mut held_guards {
+                                guard.prune_settled_backups();
+                            }
                             if let Some(old) =
                                 self.active_snapshot.replace(PublishedContentSnapshot {
                                     publication_id,

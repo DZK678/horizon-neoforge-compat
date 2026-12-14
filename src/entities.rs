@@ -1395,6 +1395,11 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn is_builtin_endpoint(&self) -> bool {
+        // `EntityConsumerHandle` opts into Pass 2 built-in verification while
+        // relying on the default `builtin_publication_lock() -> None`: its
+        // backing `Rc<RefCell<EntityRuntimeState>>` is `!Send`, so concurrent
+        // cross-thread commits cannot share it. If `EntityRuntime` is ever
+        // made `Send + Sync`, it must also implement `builtin_publication_lock`.
         true
     }
 }

@@ -3234,6 +3234,11 @@ impl BlockPathConsumer {
         self.active.as_ref().filter(|t| t.is_finalized())
     }
 
+    pub(crate) fn prune_settled_backups(&mut self) {
+        self.finalized_rollback_backups
+            .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
+    }
+
     fn splice_predecessor_epoch(&mut self, epoch: u64, mut replacement: Option<BlockStateTable>) {
         if let Some((_, _, _, previous)) = self.rollback_backup.as_mut() {
             if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
@@ -3622,8 +3627,7 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
             .as_ref()
             .is_some_and(|(e, _, _, _)| *e == epoch)
         {
-            self.finalized_rollback_backups
-                .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
+            self.prune_settled_backups();
             if let Some(backup) = self.rollback_backup.take() {
                 self.finalized_rollback_backups.push(backup);
             }
@@ -3634,23 +3638,28 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         if self.staged.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.staged = None;
         }
+        let mut spliced_pred: Option<BlockStateTable> = None;
+        self.finalized_rollback_backups
+            .retain_mut(|(backup_epoch, _, _, previous)| {
+                if *backup_epoch == epoch {
+                    let prev = previous.take();
+                    if !prev.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                        spliced_pred = prev;
+                    }
+                    return false;
+                }
+                if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                    *previous = spliced_pred.clone();
+                }
+                true
+            });
         if let Some((backup_epoch, _, _, previous)) = self.rollback_backup.as_mut() {
             if *backup_epoch == epoch {
                 self.rollback_backup = None;
             } else if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
-                *previous = None;
+                *previous = spliced_pred;
             }
         }
-        self.finalized_rollback_backups
-            .retain_mut(|(backup_epoch, _, _, previous)| {
-                if *backup_epoch == epoch {
-                    return false;
-                }
-                if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
-                    *previous = None;
-                }
-                true
-            });
         if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
         }
@@ -3664,34 +3673,31 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         {
             self.staged = None;
         }
-        if let Some((backup_epoch, backup_pub, _, previous)) = self.rollback_backup.as_mut() {
-            if *backup_epoch == epoch && *backup_pub == publication_id {
-                self.rollback_backup = None;
-            } else if previous
-                .as_ref()
-                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
-            {
-                *previous = None;
-            }
-        }
+        let matches_target =
+            |t: &BlockStateTable| t.epoch() == epoch && t.publication_id() == publication_id;
+        let mut spliced_pred: Option<BlockStateTable> = None;
         self.finalized_rollback_backups
             .retain_mut(|(backup_epoch, backup_pub, _, previous)| {
                 if *backup_epoch == epoch && *backup_pub == publication_id {
+                    let prev = previous.take();
+                    if !prev.as_ref().is_some_and(matches_target) {
+                        spliced_pred = prev;
+                    }
                     return false;
                 }
-                if previous
-                    .as_ref()
-                    .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
-                {
-                    *previous = None;
+                if previous.as_ref().is_some_and(matches_target) {
+                    *previous = spliced_pred.clone();
                 }
                 true
             });
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
-        {
+        if let Some((backup_epoch, backup_pub, _, previous)) = self.rollback_backup.as_mut() {
+            if *backup_epoch == epoch && *backup_pub == publication_id {
+                self.rollback_backup = None;
+            } else if previous.as_ref().is_some_and(matches_target) {
+                *previous = spliced_pred;
+            }
+        }
+        if self.active.as_ref().is_some_and(matches_target) {
             self.active = None;
         }
     }

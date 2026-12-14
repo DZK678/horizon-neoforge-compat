@@ -134,6 +134,9 @@ pub const MAX_CRAFTING_GRID_DIM: usize = 9;
 pub const MAX_SHAPELESS_INGREDIENTS: usize = 64;
 /// Hard ceiling on `ItemStack` alternatives in one vanilla `Ingredient`.
 pub const MAX_INGREDIENT_ITEMS: usize = 256;
+/// Hard ceiling on recursive custom ingredient nesting depth
+/// (e.g. NeoForge `CompoundIngredient` / `IntersectionIngredient` / `DifferenceIngredient`).
+pub const MAX_INGREDIENT_DEPTH: usize = 32;
 /// Hard ceiling on recipe IDs in one `RecipeBookUpdatePacket` list.
 pub const MAX_RECIPE_BOOK_ENTRIES: usize = 4_096;
 /// Hard ceiling on offers in one `MerchantOffersPacket`.
@@ -343,6 +346,7 @@ pub struct RecipesTagsLimits {
     pub max_crafting_grid_dim: usize,
     pub max_shapeless_ingredients: usize,
     pub max_ingredient_items: usize,
+    pub max_ingredient_depth: usize,
     pub max_recipe_book_entries: usize,
     pub max_merchant_offers: usize,
     pub max_merchant_predicate_components: usize,
@@ -369,6 +373,7 @@ impl Default for RecipesTagsLimits {
             max_crafting_grid_dim: MAX_CRAFTING_GRID_DIM,
             max_shapeless_ingredients: MAX_SHAPELESS_INGREDIENTS,
             max_ingredient_items: MAX_INGREDIENT_ITEMS,
+            max_ingredient_depth: MAX_INGREDIENT_DEPTH,
             max_recipe_book_entries: MAX_RECIPE_BOOK_ENTRIES,
             max_merchant_offers: MAX_MERCHANT_OFFERS,
             max_merchant_predicate_components: MAX_MERCHANT_PREDICATE_COMPONENTS,
@@ -433,6 +438,11 @@ impl RecipesTagsLimits {
                 self.max_ingredient_items,
                 MAX_INGREDIENT_ITEMS,
                 "max_ingredient_items",
+            ),
+            (
+                self.max_ingredient_depth,
+                MAX_INGREDIENT_DEPTH,
+                "max_ingredient_depth",
             ),
             (
                 self.max_recipe_book_entries,
@@ -2473,6 +2483,7 @@ pub struct RecipesTagsCustomContext<'a, 't> {
     publication_id: u64,
     stack_budget: &'a mut StackBudget,
     nbt_budget: &'a mut NbtBudget,
+    ingredient_depth: usize,
 }
 
 impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
@@ -2514,6 +2525,7 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
             self.nbt_budget,
             self.publication_id,
             self.item_translator,
+            self.ingredient_depth.saturating_add(1),
         )
     }
 
@@ -2529,6 +2541,7 @@ impl<'a, 't> RecipesTagsCustomContext<'a, 't> {
             self.nbt_budget,
             self.publication_id,
             self.item_translator,
+            self.ingredient_depth.saturating_add(1),
         )
     }
 
@@ -3683,7 +3696,11 @@ impl<'a> RecipesTagsTranslator<'a> {
         nbt_budget: &mut NbtBudget,
         pub_id: u64,
         item_tx: &ItemSemanticTranslator<'a>,
+        depth: usize,
     ) -> Result<Ingredient> {
+        if depth > self.limits.max_ingredient_depth {
+            return Err(Error::Limit("ingredient nesting depth"));
+        }
         let marker = r.read_varint()?;
         if marker == -1 {
             // NeoForge 21.1.248 custom ingredient wire format:
@@ -3710,6 +3727,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 publication_id: pub_id,
                 stack_budget,
                 nbt_budget,
+                ingredient_depth: depth,
             };
             let payload = codec.decode_inbound(r, &mut ctx)?;
             if payload.as_bytes().len() > self.limits.max_custom_ingredient_bytes {
@@ -3735,6 +3753,7 @@ impl<'a> RecipesTagsTranslator<'a> {
         Ok(Ingredient::Vanilla(items))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_ingredient(
         &self,
         ingredient: &Ingredient,
@@ -3743,7 +3762,11 @@ impl<'a> RecipesTagsTranslator<'a> {
         nbt_budget: &mut NbtBudget,
         pub_id: u64,
         item_tx: &ItemSemanticTranslator<'a>,
+        depth: usize,
     ) -> Result<()> {
+        if depth > self.limits.max_ingredient_depth {
+            return Err(Error::Limit("ingredient nesting depth"));
+        }
         match ingredient {
             Ingredient::Vanilla(items) => {
                 w.write_count(items.len(), self.limits.max_ingredient_items)?;
@@ -3779,6 +3802,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     publication_id: pub_id,
                     stack_budget,
                     nbt_budget,
+                    ingredient_depth: depth,
                 };
                 codec.encode_outbound(payload, w, &mut ctx)
             }
@@ -3843,6 +3867,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 &mut nbt_budget,
                                 pub_id,
                                 item_tx,
+                                1,
                             )?);
                         }
                         let result = item_tx.decode_non_empty_stack(
@@ -3880,6 +3905,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 &mut nbt_budget,
                                 pub_id,
                                 item_tx,
+                                1,
                             )?);
                         }
                         let result = item_tx.decode_non_empty_stack(
@@ -3906,6 +3932,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         let result = item_tx.decode_non_empty_stack(
                             &mut r,
@@ -3939,6 +3966,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         let result = item_tx.decode_non_empty_stack(
                             &mut r,
@@ -3959,6 +3987,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         let base = self.decode_ingredient(
                             &mut r,
@@ -3966,6 +3995,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         let addition = self.decode_ingredient(
                             &mut r,
@@ -3973,6 +4003,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         let result = item_tx.decode_non_empty_stack(
                             &mut r,
@@ -3994,6 +4025,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         let base = self.decode_ingredient(
                             &mut r,
@@ -4001,6 +4033,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         let addition = self.decode_ingredient(
                             &mut r,
@@ -4008,6 +4041,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         RecipeBody::SmithingTrim {
                             template,
@@ -4036,6 +4070,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             publication_id: pub_id,
                             stack_budget: &mut stack_budget,
                             nbt_budget: &mut nbt_budget,
+                            ingredient_depth: 0,
                         };
                         let val = codec.decode_inbound(&mut r, &mut ctx)?;
                         if val.as_bytes().len() > self.limits.max_custom_recipe_bytes {
@@ -4246,6 +4281,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 &mut nbt_budget,
                                 pub_id,
                                 item_tx,
+                                1,
                             )?;
                         }
                         item_tx.encode_non_empty_stack(
@@ -4284,6 +4320,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                                 &mut nbt_budget,
                                 pub_id,
                                 item_tx,
+                                1,
                             )?;
                         }
                         item_tx.encode_non_empty_stack(
@@ -4322,6 +4359,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         item_tx.encode_non_empty_stack(
                             result,
@@ -4349,6 +4387,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         item_tx.encode_non_empty_stack(
                             result,
@@ -4376,6 +4415,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         self.encode_ingredient(
                             base,
@@ -4384,6 +4424,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         self.encode_ingredient(
                             addition,
@@ -4392,6 +4433,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         item_tx.encode_non_empty_stack(
                             result,
@@ -4416,6 +4458,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         self.encode_ingredient(
                             base,
@@ -4424,6 +4467,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                         self.encode_ingredient(
                             addition,
@@ -4432,6 +4476,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             &mut nbt_budget,
                             pub_id,
                             item_tx,
+                            1,
                         )?;
                     }
                     RecipeBody::SpecialCrafting { category } => {
@@ -4465,6 +4510,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                             publication_id: pub_id,
                             stack_budget: &mut stack_budget,
                             nbt_budget: &mut nbt_budget,
+                            ingredient_depth: 0,
                         };
                         codec.encode_outbound(val, &mut w, &mut ctx)?;
                     }
@@ -4794,6 +4840,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 publication_id: pub_id,
                 stack_budget: &mut stack_budget,
                 nbt_budget: &mut nbt_budget,
+                ingredient_depth: 0,
             };
             let extra_data = adapter.decode_inbound(&mut sub_r, &mut ctx)?;
             sub_r.finish()?;
@@ -4844,6 +4891,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 publication_id: pub_id,
                 stack_budget: &mut stack_budget,
                 nbt_budget: &mut nbt_budget,
+                ingredient_depth: 0,
             };
             adapter.encode_outbound(&pkt.extra_data, &mut sub_w, &mut ctx)?;
             let extra_bytes = sub_w.finish();
@@ -5489,6 +5537,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                         publication_id: pub_id,
                         stack_budget: &mut stack_budget,
                         nbt_budget: &mut nbt_budget,
+                        ingredient_depth: 0,
                     };
                     let payload = codec.decode_inbound(&mut r, &mut ctx)?;
                     if payload.as_bytes().len() > self.limits.max_custom_particle_bytes {
@@ -5644,7 +5693,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                         publication_id: pub_id,
                         stack_budget: &mut stack_budget,
                         nbt_budget: &mut nbt_budget,
-                    };
+                    ingredient_depth: 0,};
                     codec.encode_outbound(payload, &mut w, &mut ctx)?;
                 }
             }
