@@ -977,30 +977,35 @@ impl EntitySemanticCatalog {
             serializer_outbound: CachedEndpoint::new(ser_out_path.clone()),
         }));
 
+        let poisoned = Rc::new(std::cell::Cell::new(false));
         let consumers: Vec<Box<dyn ContentPacketPathConsumer>> = vec![
             Box::new(EntityConsumerHandle {
                 shared: Rc::clone(&shared),
+                poisoned: Rc::clone(&poisoned),
                 slot: EndpointSlot::EntityTypeInbound,
                 path: type_in_path,
             }),
             Box::new(EntityConsumerHandle {
                 shared: Rc::clone(&shared),
+                poisoned: Rc::clone(&poisoned),
                 slot: EndpointSlot::EntityTypeOutbound,
                 path: type_out_path,
             }),
             Box::new(EntityConsumerHandle {
                 shared: Rc::clone(&shared),
+                poisoned: Rc::clone(&poisoned),
                 slot: EndpointSlot::SerializerInbound,
                 path: ser_in_path,
             }),
             Box::new(EntityConsumerHandle {
                 shared: Rc::clone(&shared),
+                poisoned: Rc::clone(&poisoned),
                 slot: EndpointSlot::SerializerOutbound,
                 path: ser_out_path,
             }),
         ];
 
-        Ok((EntityRuntime { shared }, consumers))
+        Ok((EntityRuntime { shared, poisoned }, consumers))
     }
 }
 
@@ -1078,6 +1083,9 @@ impl CachedEndpoint {
 
     fn revoke_epoch(&mut self, epoch: u64) {
         self.endpoint.revoke_epoch(epoch);
+        if !self.endpoint.has_staged() || self.staged.as_ref().is_some_and(|(e, _)| *e == epoch) {
+            self.staged = None;
+        }
         if self.endpoint.active_table().is_none() {
             self.active = None;
         } else if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
@@ -1087,6 +1095,14 @@ impl CachedEndpoint {
 
     fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
         self.endpoint.revoke_publication(epoch, publication_id);
+        if !self.endpoint.has_staged()
+            || self
+                .staged
+                .as_ref()
+                .is_some_and(|(e, t)| *e == epoch && t.publication_id() == publication_id)
+        {
+            self.staged = None;
+        }
         if self.endpoint.active_table().is_none() {
             self.active = None;
         } else if self
@@ -1245,8 +1261,20 @@ impl EntityRuntimeState {
 
 struct EntityConsumerHandle {
     shared: Rc<RefCell<EntityRuntimeState>>,
+    poisoned: Rc<std::cell::Cell<bool>>,
     slot: EndpointSlot,
     path: PacketPath,
+}
+
+impl EntityConsumerHandle {
+    fn ensure_unpoisoned(&self) -> Result<()> {
+        if self.poisoned.get() {
+            return Err(Error::State(
+                "entity runtime poisoned by re-entrant borrow conflict during teardown",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl ContentPacketPathConsumer for EntityConsumerHandle {
@@ -1255,6 +1283,7 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+        self.ensure_unpoisoned()?;
         let mut state = self
             .shared
             .try_borrow_mut()
@@ -1264,6 +1293,7 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn activate(&mut self, epoch: u64) -> Result<()> {
+        self.ensure_unpoisoned()?;
         let mut state = self
             .shared
             .try_borrow_mut()
@@ -1272,50 +1302,53 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn rollback(&mut self, epoch: u64) {
-        let mut state = self
-            .shared
-            .try_borrow_mut()
-            .expect("entity runtime borrow conflict during rollback");
-        state.endpoint_mut(self.slot).rollback(epoch);
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
+            state.endpoint_mut(self.slot).rollback(epoch);
+        } else {
+            self.poisoned.set(true);
+        }
     }
 
     fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
-        let mut state = self
-            .shared
-            .try_borrow_mut()
-            .expect("entity runtime borrow conflict during rollback_publication");
-        state
-            .endpoint_mut(self.slot)
-            .rollback_publication(epoch, publication_id);
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
+            state
+                .endpoint_mut(self.slot)
+                .rollback_publication(epoch, publication_id);
+        } else {
+            self.poisoned.set(true);
+        }
     }
 
     fn finalize_commit(&mut self, epoch: u64) {
-        let mut state = self
-            .shared
-            .try_borrow_mut()
-            .expect("entity runtime borrow conflict during finalize_commit");
-        state.endpoint_mut(self.slot).finalize_commit(epoch);
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
+            state.endpoint_mut(self.slot).finalize_commit(epoch);
+        } else {
+            self.poisoned.set(true);
+        }
     }
 
     fn revoke_epoch(&mut self, epoch: u64) {
-        let mut state = self
-            .shared
-            .try_borrow_mut()
-            .expect("entity runtime borrow conflict during revoke_epoch");
-        state.endpoint_mut(self.slot).revoke_epoch(epoch);
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
+            state.endpoint_mut(self.slot).revoke_epoch(epoch);
+        } else {
+            self.poisoned.set(true);
+        }
     }
 
     fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
-        let mut state = self
-            .shared
-            .try_borrow_mut()
-            .expect("entity runtime borrow conflict during revoke_publication");
-        state
-            .endpoint_mut(self.slot)
-            .revoke_publication(epoch, publication_id);
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
+            state
+                .endpoint_mut(self.slot)
+                .revoke_publication(epoch, publication_id);
+        } else {
+            self.poisoned.set(true);
+        }
     }
 
     fn active_epoch(&self) -> Option<u64> {
+        if self.poisoned.get() {
+            return None;
+        }
         self.shared
             .try_borrow()
             .ok()
@@ -1323,6 +1356,9 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn has_staged(&self) -> bool {
+        if self.poisoned.get() {
+            return false;
+        }
         self.shared
             .try_borrow()
             .map(|s| s.endpoint(self.slot).has_staged())
@@ -1330,6 +1366,7 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn verify_clean_state(&self) -> Result<()> {
+        self.ensure_unpoisoned()?;
         let state = self
             .shared
             .try_borrow()
@@ -1338,6 +1375,7 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        self.ensure_unpoisoned()?;
         let state = self.shared.try_borrow().map_err(|_| {
             Error::State("entity runtime borrow conflict during activate verification")
         })?;
@@ -1347,6 +1385,7 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
     }
 
     fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        self.ensure_unpoisoned()?;
         let state = self.shared.try_borrow().map_err(|_| {
             Error::State("entity runtime borrow conflict during finalize verification")
         })?;
@@ -1679,10 +1718,16 @@ impl EntityWireWriter {
 #[derive(Clone)]
 pub struct EntityRuntime {
     shared: Rc<RefCell<EntityRuntimeState>>,
+    poisoned: Rc<std::cell::Cell<bool>>,
 }
 
 impl EntityRuntime {
     fn borrow_state(&self) -> Result<std::cell::Ref<'_, EntityRuntimeState>> {
+        if self.poisoned.get() {
+            return Err(Error::State(
+                "entity runtime poisoned by re-entrant borrow conflict during teardown",
+            ));
+        }
         self.shared
             .try_borrow()
             .map_err(|_| Error::State("entity runtime borrow conflict"))
@@ -1692,6 +1737,9 @@ impl EntityRuntime {
     /// (`EntityType` Inbound/Outbound and `EntityDataSerializer` Inbound/Outbound)
     /// are simultaneously published on the exact same epoch.
     pub fn active_epoch(&self) -> Option<u64> {
+        if self.poisoned.get() {
+            return None;
+        }
         let state = self.shared.try_borrow().ok()?;
         let e1 = state.entity_type_inbound.active_epoch()?;
         let e2 = state.entity_type_outbound.active_epoch()?;
@@ -1710,6 +1758,23 @@ impl EntityRuntime {
         lifetime: &ContentLifetime,
     ) -> Result<Rc<PublishedRegistryTable>> {
         endpoint.require_table_rc(epoch, lifetime)
+    }
+
+    fn require_paired_tables(
+        entity_endpoint: &CachedEndpoint,
+        serializer_endpoint: &CachedEndpoint,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+    ) -> Result<(Rc<PublishedRegistryTable>, Rc<PublishedRegistryTable>, u64)> {
+        let entity_types = Self::require_table(entity_endpoint, epoch, lifetime)?;
+        let serializers = Self::require_table(serializer_endpoint, epoch, lifetime)?;
+        let pub_id = entity_types.publication_id();
+        if serializers.publication_id() != pub_id {
+            return Err(Error::State(
+                "entity runtime endpoints do not belong to the same publication",
+            ));
+        }
+        Ok((entity_types, serializers, pub_id))
     }
 
     fn require_same_publication(
@@ -1816,11 +1881,13 @@ impl EntityRuntime {
     ) -> Result<SetEntityDataPacket> {
         let (entity_types, entity_pub, serializer_pub) = {
             let state = self.borrow_state()?;
-            let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
-            let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-            let entity_pub = entity_types.publication_id();
-            let serializer_pub = serializers.publication_id();
-            (entity_types, entity_pub, serializer_pub)
+            let (entity_types, _serializers, pub_id) = Self::require_paired_tables(
+                &state.entity_type_inbound,
+                &state.serializer_inbound,
+                epoch,
+                lifetime,
+            )?;
+            (entity_types, pub_id, pub_id)
         };
 
         let mut r = EntityWireReader::new(wire)?;
@@ -1945,11 +2012,13 @@ impl EntityRuntime {
         }
         let (entity_types, entity_pub, serializer_pub) = {
             let state = self.borrow_state()?;
-            let serializers = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
-            let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-            let entity_pub = entity_types.publication_id();
-            let serializer_pub = serializers.publication_id();
-            (entity_types, entity_pub, serializer_pub)
+            let (entity_types, _serializers, pub_id) = Self::require_paired_tables(
+                &state.entity_type_outbound,
+                &state.serializer_outbound,
+                epoch,
+                lifetime,
+            )?;
+            (entity_types, pub_id, pub_id)
         };
 
         let mut w = EntityWireWriter::new();
@@ -2076,8 +2145,12 @@ impl EntityRuntime {
     ) -> Result<AdvancedAddEntityPacket> {
         let (entity_types, serializers, local_type_id, type_id, adapter) = {
             let state = self.borrow_state()?;
-            let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-            let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            let (entity_types, serializers, _) = Self::require_paired_tables(
+                &state.entity_type_inbound,
+                &state.serializer_inbound,
+                epoch,
+                lifetime,
+            )?;
             let (local_type_id, type_id) = {
                 let translated = entity_types.translate_outbound(expected_local_type_id)?;
                 (translated.local_id, translated.id.clone())
@@ -2157,8 +2230,12 @@ impl EntityRuntime {
         }
         let (entity_types, serializers, adapter) = {
             let state = self.borrow_state()?;
-            let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-            let serializers = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+            let (entity_types, serializers, _) = Self::require_paired_tables(
+                &state.entity_type_outbound,
+                &state.serializer_outbound,
+                epoch,
+                lifetime,
+            )?;
             let translated = state.entity_type_outbound.translate_outbound(
                 epoch,
                 lifetime,
@@ -2326,8 +2403,12 @@ impl EntityRuntime {
 
         let (entity_types, serializers) = {
             let state = self.borrow_state()?;
-            let entity_types = Self::require_table(&state.entity_type_inbound, epoch, lifetime)?;
-            let serializers = Self::require_table(&state.serializer_inbound, epoch, lifetime)?;
+            let (entity_types, serializers, _) = Self::require_paired_tables(
+                &state.entity_type_inbound,
+                &state.serializer_inbound,
+                epoch,
+                lifetime,
+            )?;
             (entity_types, serializers)
         };
 
@@ -2425,8 +2506,12 @@ impl EntityRuntime {
         }
         let (entity_types, serializers, server_type_id, adapter) = {
             let state = self.borrow_state()?;
-            let entity_types = Self::require_table(&state.entity_type_outbound, epoch, lifetime)?;
-            let serializers = Self::require_table(&state.serializer_outbound, epoch, lifetime)?;
+            let (entity_types, serializers, _) = Self::require_paired_tables(
+                &state.entity_type_outbound,
+                &state.serializer_outbound,
+                epoch,
+                lifetime,
+            )?;
             let translated = state.entity_type_outbound.translate_outbound(
                 epoch,
                 lifetime,
@@ -2656,5 +2741,120 @@ fn encode_builtin_value(
         _ => Err(Error::Invalid(
             "entity metadata value kind mismatches serializer kind",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content_transaction::{
+        AliasPolicy, ContentTransactionHost, ContentTransactionLimits, SupportedContentInventory,
+    };
+    use crate::registry::Snapshot;
+    use crate::registry_sync::RegistrySyncHost;
+
+    fn make_entity_host(profile: &str) -> (ContentLifetime, ContentTransactionHost, EntityRuntime) {
+        let lifetime = ContentLifetime::new("1.21.1", 767, "21.1.248", 1, profile).unwrap();
+        let mut catalog = EntitySemanticCatalog::new();
+        catalog
+            .register_builtin_serializer("minecraft:byte", 0, BuiltinSerializerKind::Byte, "ser-v1")
+            .unwrap();
+        catalog
+            .register_entity_type(
+                EntityTypeRegistration::new("minecraft:pig", 1, 101, "entity-v1").unwrap(),
+            )
+            .unwrap();
+        let (entity_spec, serializer_spec) = catalog
+            .build_registry_specs(AliasPolicy::RejectAll, AliasPolicy::RejectAll, true)
+            .unwrap();
+        let inventory = SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            vec![entity_spec, serializer_spec],
+        )
+        .unwrap();
+        let (runtime, consumers) = catalog.build_runtime().unwrap();
+        let mut host = ContentTransactionHost::new(inventory, consumers).unwrap();
+        let mut snapshots = BTreeMap::new();
+        let et_reg = Id::parse("minecraft:entity_type").unwrap();
+        snapshots.insert(
+            et_reg.clone(),
+            Snapshot {
+                registry: et_reg,
+                ids: BTreeMap::from([(10, Id::parse("minecraft:pig").unwrap())]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        let ser_reg = Id::parse("neoforge:entity_data_serializers").unwrap();
+        snapshots.insert(
+            ser_reg.clone(),
+            Snapshot {
+                registry: ser_reg,
+                ids: BTreeMap::from([(0, Id::parse("minecraft:byte").unwrap())]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        let staged = host.validate_content(1, &snapshots).unwrap();
+        host.commit_atomically(1, staged).unwrap();
+        (lifetime, host, runtime)
+    }
+
+    #[test]
+    fn entity_runtime_rejects_mismatched_endpoint_publications_and_clears_staged_on_revoke() {
+        let (lifetime, host_a, rt_a) = make_entity_host("ent-pub-shared");
+        let (_lifetime_b, host_b, _rt_b) = make_entity_host("ent-pub-shared");
+
+        let snap_b = host_b.active_snapshot().unwrap();
+        let ser_table_b = snap_b
+            .table(&Id::parse("neoforge:entity_data_serializers").unwrap())
+            .unwrap()
+            .clone();
+
+        // Test CachedEndpoint::revoke_publication clears staged cache.
+        {
+            let mut state = rt_a.shared.borrow_mut();
+            state.serializer_inbound.stage(1, &ser_table_b).unwrap();
+            assert!(state.serializer_inbound.staged.is_some());
+            state
+                .serializer_inbound
+                .revoke_publication(1, ser_table_b.publication_id());
+            assert!(state.serializer_inbound.staged.is_none());
+        }
+
+        // Inject a different publication on serializer_inbound while entity_type_inbound stays on host_a.
+        {
+            let mut state = rt_a.shared.borrow_mut();
+            state.serializer_inbound.stage(1, &ser_table_b).unwrap();
+            state.serializer_inbound.activate(1).unwrap();
+            state.serializer_inbound.finalize_commit(1);
+        }
+        assert!(matches!(
+            rt_a.translate_set_entity_data_inbound(1, &lifetime, &[0x01, 0xFF]),
+            Err(Error::State(_))
+        ));
+
+        // Non-panicking teardown on active borrow conflict poisons the runtime fail-closed.
+        let mut handle = EntityConsumerHandle {
+            shared: Rc::clone(&rt_a.shared),
+            poisoned: Rc::clone(&rt_a.poisoned),
+            slot: EndpointSlot::EntityTypeInbound,
+            path: PacketPath::new(
+                ContentDomain::EntityType,
+                PacketDirection::Inbound,
+                "horizon:test_entity_teardown",
+            )
+            .unwrap(),
+        };
+        {
+            let _borrow_guard = rt_a.shared.borrow();
+            handle.rollback_publication(1, host_a.active_snapshot().unwrap().publication_id());
+            handle.revoke_publication(1, host_a.active_snapshot().unwrap().publication_id());
+        }
+        assert!(rt_a.active_epoch().is_none());
+        assert!(matches!(
+            rt_a.translate_set_entity_data_inbound(1, &lifetime, &[0x01, 0xFF]),
+            Err(Error::State(_))
+        ));
+        assert!(matches!(handle.verify_clean_state(), Err(Error::State(_))));
     }
 }

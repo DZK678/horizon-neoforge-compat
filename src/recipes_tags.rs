@@ -4095,10 +4095,30 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// common recipe set (or restart the session).
     pub fn encode_outbound_update_recipes(&self, pkt: &UpdateRecipesPacket) -> Result<Vec<u8>> {
         if let Some(origin) = &pkt.decoded_origin {
-            if origin.translator_id != self.translator_id {
+            let active_pub = self.verify_active_publication()?;
+            if origin.translator_id != self.translator_id || origin.publication_id != active_pub {
                 return Err(Error::State(
                     "decoded UpdateRecipesPacket does not belong to this active translator publication",
                 ));
+            }
+            {
+                let state = self
+                    .recipe_index_state
+                    .lock()
+                    .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+                let matches_latest_inbound = matches!(
+                    &state.latest_update,
+                    Some(LatestRecipeUpdate::Inbound {
+                        seq,
+                        publication_id,
+                        ..
+                    }) if *seq == origin.update_seq && *publication_id == active_pub
+                );
+                if !matches_latest_inbound {
+                    return Err(Error::State(
+                        "decoded UpdateRecipesPacket has been superseded by a newer recipe update",
+                    ));
+                }
             }
             if recipe_set_sha256(&pkt.recipes) != origin.decoded_digest {
                 return Err(Error::State(
