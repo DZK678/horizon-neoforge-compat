@@ -3554,6 +3554,11 @@ impl<'a> RecipesTagsTranslator<'a> {
         phase: Phase,
         bytes: &[u8],
     ) -> Result<UpdateTagsPacket> {
+        if !matches!(phase, Phase::Configuration | Phase::Play) {
+            return Err(Error::Invalid(
+                "update_tags packet is only valid in Configuration or Play phase",
+            ));
+        }
         self.with_packet_publication(|pub_id, _item_tx| {
             let mut r = ComponentWireReader::with_max_bytes(bytes, self.limits.max_packet_bytes)?;
             let reg_count = r.read_count(self.limits.max_tag_registries)?;
@@ -3609,6 +3614,11 @@ impl<'a> RecipesTagsTranslator<'a> {
 
     /// Encode a local [`UpdateTagsPacket`] into outbound wire bytes using server numeric IDs.
     pub fn encode_outbound_update_tags(&self, pkt: &UpdateTagsPacket) -> Result<Vec<u8>> {
+        if !matches!(pkt.phase, Phase::Configuration | Phase::Play) {
+            return Err(Error::Invalid(
+                "update_tags packet is only valid in Configuration or Play phase",
+            ));
+        }
         self.with_packet_publication(|pub_id, _item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             w.write_count(pkt.registries.len(), self.limits.max_tag_registries)?;

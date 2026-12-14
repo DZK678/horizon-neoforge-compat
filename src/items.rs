@@ -2119,7 +2119,14 @@ impl<'a> ItemSemanticTranslator<'a> {
                         "item translator snapshot epoch/lifetime mismatch",
                     ));
                 }
-                Ok(snapshot.publication_id())
+                let pub_id = snapshot.publication_id();
+                let pinned = self.pinned_publication_id.load(Ordering::Acquire);
+                if pinned != 0 && pub_id != pinned {
+                    return Err(Error::State(
+                        "item translator active publication does not match pinned publication",
+                    ));
+                }
+                Ok(pub_id)
             }
             TranslationBacking::Endpoints { inbound, outbound } => {
                 let item_reg = Id::parse(REGISTRY_ITEM)?;
@@ -4858,4 +4865,99 @@ fn decode_modified_utf8(bytes: &[u8]) -> Result<Vec<u16>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content_transaction::{
+        AliasPolicy, ContentDomain, ContentEntrySpec, ContentPacketPathConsumer,
+        ContentTransactionHost, ContentTransactionLimits, PacketDirection, PacketPath,
+        SupportedContentInventory, SupportedRegistrySpec,
+    };
+    use crate::registry::Snapshot;
+    use crate::registry_sync::RegistrySyncHost;
+
+    #[test]
+    fn snapshot_live_publication_id_enforces_pinned_publication() {
+        let lifetime =
+            ContentLifetime::new("1.21.1", 767, "21.1.248", 1, "snap-pin-live-pub").unwrap();
+        let mut specs = Vec::new();
+        let mut consumers: Vec<Box<dyn ContentPacketPathConsumer>> = Vec::new();
+        let mut snapshots = BTreeMap::new();
+
+        for (reg_name, domain, entry_name) in [
+            (REGISTRY_ITEM, ContentDomain::Item, "minecraft:air"),
+            (
+                REGISTRY_DATA_COMPONENT_TYPE,
+                ContentDomain::DataComponentType,
+                "minecraft:custom_data",
+            ),
+        ] {
+            let in_path = PacketPath::new(
+                domain.clone(),
+                PacketDirection::Inbound,
+                &format!("horizon:in_{}", reg_name.replace(':', "_")),
+            )
+            .unwrap();
+            let out_path = PacketPath::new(
+                domain.clone(),
+                PacketDirection::Outbound,
+                &format!("horizon:out_{}", reg_name.replace(':', "_")),
+            )
+            .unwrap();
+            consumers.push(Box::new(ItemEndpointHandle::new(in_path.clone())));
+            consumers.push(Box::new(ItemEndpointHandle::new(out_path.clone())));
+            specs.push(
+                SupportedRegistrySpec::new(
+                    domain,
+                    true,
+                    BTreeSet::from([in_path, out_path]),
+                    vec![ContentEntrySpec::both_ways(entry_name, 0, 1, "items-v1").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            );
+            let reg_id = Id::parse(reg_name).unwrap();
+            snapshots.insert(
+                reg_id.clone(),
+                Snapshot {
+                    registry: reg_id,
+                    ids: BTreeMap::from([(0, Id::parse(entry_name).unwrap())]),
+                    aliases: BTreeMap::new(),
+                },
+            );
+        }
+
+        let inventory = SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            specs,
+        )
+        .unwrap();
+        let mut host = ContentTransactionHost::new(inventory, consumers).unwrap();
+        let staged = host.validate_content(1, &snapshots).unwrap();
+        host.commit_atomically(1, staged).unwrap();
+        let snap = host.active_snapshot().unwrap();
+        let real_pub = snap.publication_id();
+
+        let tx_snap = ItemSemanticTranslator::from_snapshot(
+            1,
+            lifetime,
+            ItemCodecLimits::default(),
+            snap,
+            CustomComponentRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(tx_snap.live_publication_id().unwrap(), real_pub);
+
+        let pinned_same = tx_snap.pinned_to_publication(real_pub);
+        assert_eq!(pinned_same.live_publication_id().unwrap(), real_pub);
+
+        let pinned_other = tx_snap.pinned_to_publication(real_pub.wrapping_add(1).max(1));
+        assert!(matches!(
+            pinned_other.live_publication_id(),
+            Err(Error::State(_))
+        ));
+    }
 }
