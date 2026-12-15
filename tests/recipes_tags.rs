@@ -9274,3 +9274,320 @@ fn interleaved_same_epoch_rollback_splices_exact_publication_predecessor() {
         assert_eq!(active_block_identity(&blk_ep), (1, 10));
     }
 }
+
+#[test]
+fn same_epoch_older_publication_rollback_preserves_active_publication() {
+    use horizon_neoforge_compat::blocks::{
+        BlockCatalog, BlockDefinition, BlockPathConsumer, ServerBlockStateLayout,
+        ServerStateLayout, SharedBlockPathConsumer,
+    };
+    use horizon_neoforge_compat::content_transaction::{
+        AliasPolicy, ContentEntrySpec, ContentLifetime, ContentPacketPathConsumer,
+        ContentTransactionHost, ContentTransactionLimits, PacketDirection, PacketPath,
+        PacketPathEndpoint, PublishedRegistryTable, SupportedContentInventory,
+        SupportedRegistrySpec,
+    };
+    use horizon_neoforge_compat::registry::Snapshot;
+
+    let lifetime = ContentLifetime::baseline(1, "same-epoch-active-pub-preservation").unwrap();
+    let stone_def = BlockDefinition::simple("minecraft:stone", 1, 0, false).unwrap();
+    let fp = stone_def.semantic_fingerprint();
+    let catalog = BlockCatalog::new(vec![stone_def]).unwrap();
+    let server_layout = BTreeMap::from([(
+        id("minecraft:stone"),
+        ServerBlockStateLayout::contiguous_same_order(0).unwrap(),
+    )]);
+
+    let item_in = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Inbound,
+        "aaa:same_epoch_item_in",
+    )
+    .unwrap();
+    let item_out = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Outbound,
+        "aaa:same_epoch_item_out",
+    )
+    .unwrap();
+    let blk_in = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Inbound,
+        "aaa:same_epoch_blk_in",
+    )
+    .unwrap();
+    let blk_out = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "aaa:same_epoch_blk_out",
+    )
+    .unwrap();
+
+    let make_inv = || {
+        SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            vec![
+                SupportedRegistrySpec::new(
+                    ContentDomain::Item,
+                    true,
+                    vec![item_in.clone(), item_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "item").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+                SupportedRegistrySpec::new(
+                    ContentDomain::Block,
+                    true,
+                    vec![blk_in.clone(), blk_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "blk").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+
+    let make_snaps = |wire_id: i32| {
+        BTreeMap::from([
+            (
+                id("minecraft:item"),
+                Snapshot {
+                    registry: id("minecraft:item"),
+                    ids: BTreeMap::from([(wire_id, id("minecraft:stone"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+            (
+                id("minecraft:block"),
+                Snapshot {
+                    registry: id("minecraft:block"),
+                    ids: BTreeMap::from([(wire_id, id("minecraft:stone"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+        ])
+    };
+
+    struct CaptureTable {
+        inner: PacketPathEndpoint,
+        slot: std::sync::Arc<std::sync::Mutex<Option<PublishedRegistryTable>>>,
+        allow_finalize: bool,
+    }
+    impl ContentPacketPathConsumer for CaptureTable {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            *self.slot.lock().unwrap() = Some(table.clone());
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            if self.allow_finalize {
+                self.inner.verify_finalized(epoch, publication_id)
+            } else {
+                Err(Error::State("keep unfinalized in backup chain"))
+            }
+        }
+    }
+
+    let mint_tables = |epoch: u64, wire_id: i32, allow_finalize: bool| {
+        let cap_item = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap_blk = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut host = ContentTransactionHost::new(
+            make_inv(),
+            vec![
+                Box::new(CaptureTable {
+                    inner: PacketPathEndpoint::new(item_in.clone()),
+                    slot: std::sync::Arc::clone(&cap_item),
+                    allow_finalize,
+                }),
+                Box::new(PacketPathEndpoint::new(item_out.clone())),
+                Box::new(CaptureTable {
+                    inner: PacketPathEndpoint::new(blk_in.clone()),
+                    slot: std::sync::Arc::clone(&cap_blk),
+                    allow_finalize,
+                }),
+                Box::new(PacketPathEndpoint::new(blk_out.clone())),
+            ],
+        )
+        .unwrap();
+        let batch = host.validate_content(epoch, &make_snaps(wire_id)).unwrap();
+        let res = host.commit_atomically(epoch, batch);
+        assert_eq!(res.is_ok(), allow_finalize);
+        let item_tbl = cap_item.lock().unwrap().take().unwrap();
+        let blk_tbl = cap_blk.lock().unwrap().take().unwrap();
+        (host, item_tbl, blk_tbl)
+    };
+
+    let active_block_identity = |ep: &SharedBlockPathConsumer| -> (u64, i32) {
+        ep.with_consumer(|c| {
+            let t = c
+                .active_table()
+                .ok_or(Error::State("missing active block table"))?;
+            Ok((t.epoch(), t.translate_block_outbound(1)?.server_block_id))
+        })
+        .unwrap()
+    };
+
+    // Part A: `rollback_publication(2, pub_20)` while a different publication
+    // `(2, pub_21)` of the same epoch is active (both in `rollback_backup`
+    // and in `finalized_rollback_backups`).
+    let (_h10, tbl_item_10, tbl_blk_10) = mint_tables(1, 10, true);
+    let (_h20, tbl_item_20, tbl_blk_20) = mint_tables(2, 20, false);
+    let (_h21_unfin, tbl_item_21_unfin, tbl_blk_21_unfin) = mint_tables(2, 21, false);
+    let (_h21_fin, tbl_item_21_fin, tbl_blk_21_fin) = mint_tables(2, 21, true);
+    let (_h30, tbl_item_30, tbl_blk_30) = mint_tables(3, 30, true);
+
+    for finalize_21 in [false, true] {
+        let mut item_ep = PacketPathEndpoint::new(item_in.clone());
+        let mut blk_ep = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                blk_in.clone(),
+                catalog.clone(),
+                ServerStateLayout::Explicit(server_layout.clone()),
+            )
+            .unwrap(),
+        );
+
+        let (tbl_item_21, tbl_blk_21) = if finalize_21 {
+            (&tbl_item_21_fin, &tbl_blk_21_fin)
+        } else {
+            (&tbl_item_21_unfin, &tbl_blk_21_unfin)
+        };
+
+        for (ep_num, tbl, do_fin) in [
+            (1u64, &tbl_item_10, true),
+            (2u64, &tbl_item_20, true),
+            (2u64, tbl_item_21, finalize_21),
+        ] {
+            item_ep.stage(ep_num, tbl).unwrap();
+            item_ep.activate(ep_num).unwrap();
+            if do_fin {
+                item_ep.finalize_commit(ep_num);
+            }
+        }
+        for (ep_num, tbl, do_fin) in [
+            (1u64, &tbl_blk_10, true),
+            (2u64, &tbl_blk_20, true),
+            (2u64, tbl_blk_21, finalize_21),
+        ] {
+            blk_ep.stage(ep_num, tbl).unwrap();
+            blk_ep.activate(ep_num).unwrap();
+            if do_fin {
+                blk_ep.finalize_commit(ep_num);
+            }
+        }
+
+        // Rolling back the older epoch-2 publication `(2, pub_20)` while `(2, pub_21)` is
+        // active MUST NOT match `active` by epoch alone; `(2, pub_21)` must stay installed.
+        item_ep.rollback_publication(2, tbl_item_20.publication_id());
+        blk_ep.rollback_publication(2, tbl_blk_20.publication_id());
+        assert_eq!(
+            item_ep.active_table().unwrap().publication_id(),
+            tbl_item_21.publication_id()
+        );
+        assert!(blk_ep
+            .verify_activated(2, tbl_blk_21.publication_id())
+            .is_ok());
+        if finalize_21 {
+            assert!(item_ep.translate_inbound(2, &lifetime, 21).is_ok());
+            assert_eq!(active_block_identity(&blk_ep), (2, 21));
+            assert!(blk_ep
+                .with_consumer(|c| c.translate_state_inbound(2, &lifetime, 0))
+                .is_ok());
+        } else {
+            assert!(blk_ep
+                .with_consumer(|c| Ok(c.active_table().is_none()))
+                .unwrap());
+        }
+
+        // Rolling back `(2, pub_21)` next must restore spliced incumbent `(1, pub_10)`.
+        item_ep.rollback_publication(2, tbl_item_21.publication_id());
+        blk_ep.rollback_publication(2, tbl_blk_21.publication_id());
+        assert_eq!(
+            item_ep.active_table().unwrap().publication_id(),
+            tbl_item_10.publication_id()
+        );
+        assert!(item_ep.translate_inbound(1, &lifetime, 10).is_ok());
+        assert_eq!(active_block_identity(&blk_ep), (1, 10));
+    }
+
+    // Part B: `rollback(2)` itself when an older unfinalized `(2, pub_20)` backup
+    // remains after `(2, pub_21)` was settled/pruned under `(3, pub_30)` and epoch 3
+    // then rolled back leaving `(2, pub_21)` active.
+    let mut item_ep = PacketPathEndpoint::new(item_in);
+    let mut blk_ep = SharedBlockPathConsumer::new(
+        BlockPathConsumer::new(blk_in, catalog, ServerStateLayout::Explicit(server_layout))
+            .unwrap(),
+    );
+
+    for (ep_num, tbl) in [
+        (1u64, &tbl_item_10),
+        (2u64, &tbl_item_20),
+        (2u64, &tbl_item_21_fin),
+        (3u64, &tbl_item_30),
+    ] {
+        item_ep.stage(ep_num, tbl).unwrap();
+        item_ep.activate(ep_num).unwrap();
+        item_ep.finalize_commit(ep_num);
+    }
+    for (ep_num, tbl) in [
+        (1u64, &tbl_blk_10),
+        (2u64, &tbl_blk_20),
+        (2u64, &tbl_blk_21_fin),
+        (3u64, &tbl_blk_30),
+    ] {
+        blk_ep.stage(ep_num, tbl).unwrap();
+        blk_ep.activate(ep_num).unwrap();
+        blk_ep.finalize_commit(ep_num);
+    }
+
+    // Roll back epoch 3 to re-install `(2, pub_21)` (whose own settled backup was pruned).
+    item_ep.rollback(3);
+    blk_ep.rollback(3);
+    assert_eq!(
+        item_ep.active_table().unwrap().publication_id(),
+        tbl_item_21_fin.publication_id()
+    );
+    assert_eq!(active_block_identity(&blk_ep), (2, 21));
+
+    // Now `rollback(2)` pops the remaining unfinalized `(2, pub_20)` backup while
+    // `(2, pub_21)` is active. Comparing `(epoch, publication_id)` preserves `(2, pub_21)`.
+    item_ep.rollback(2);
+    blk_ep.rollback(2);
+    assert_eq!(
+        item_ep.active_table().unwrap().publication_id(),
+        tbl_item_21_fin.publication_id()
+    );
+    assert!(item_ep.translate_inbound(2, &lifetime, 21).is_ok());
+    assert_eq!(active_block_identity(&blk_ep), (2, 21));
+    assert!(blk_ep
+        .with_consumer(|c| c.translate_state_inbound(2, &lifetime, 0))
+        .is_ok());
+}
