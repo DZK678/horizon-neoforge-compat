@@ -961,7 +961,12 @@ impl EntitySemanticCatalog {
 
     /// Consume this catalog to produce an [`EntityRuntime`] and the four
     /// transactional [`ContentPacketPathConsumer`] endpoints ready to pass into
-    /// [`crate::content_transaction::ContentTransactionHost::new`].
+    /// a single [`crate::content_transaction::ContentTransactionHost::new`].
+    ///
+    /// All four endpoints must be published together in a single host commit;
+    /// splitting `EntityType` and `EntityDataSerializer` endpoints across
+    /// independently committed hosts fails paired entity translation and leaves
+    /// [`EntityRuntime::active_epoch`] returning `None`.
     pub fn build_runtime(self) -> Result<(EntityRuntime, Vec<Box<dyn ContentPacketPathConsumer>>)> {
         self.validate_internal_closure()?;
         let type_in_path = entity_type_inbound_path()?;
@@ -1149,6 +1154,14 @@ impl CachedEndpoint {
             ));
         }
         Ok(Rc::clone(table))
+    }
+
+    fn finalized_active_identity(&self) -> Option<(u64, u64)> {
+        let table = self.active.as_deref()?;
+        if !table.is_finalized() {
+            return None;
+        }
+        Some((table.epoch(), table.publication_id()))
     }
 
     fn translate_inbound(
@@ -1713,11 +1726,12 @@ impl EntityWireWriter {
 }
 
 /// Live bidirectional entity translation runtime backed by the four
-/// transactional [`PacketPathEndpoint`]s bound to
+/// transactional [`PacketPathEndpoint`]s bound to a single
 /// [`crate::content_transaction::ContentTransactionHost`].
 ///
 /// Every translation method enforces:
-/// 1. Exact active `epoch` and [`ContentLifetime`] on the required endpoint(s).
+/// 1. Exact finalized active `epoch`, `publication_id` (shared across all
+///    paired endpoints), and [`ContentLifetime`] on the required endpoint(s).
 /// 2. Direction match (`Inbound` vs `Outbound`).
 /// 3. Verified both-way adapter presence and fail-closed numeric translation.
 #[derive(Clone)]
@@ -1740,18 +1754,20 @@ impl EntityRuntime {
 
     /// Returns the active published epoch only if all four entity endpoints
     /// (`EntityType` Inbound/Outbound and `EntityDataSerializer` Inbound/Outbound)
-    /// are simultaneously published on the exact same epoch.
+    /// are finalized and simultaneously published under the exact same `epoch`
+    /// and `publication_id` (returning `None` if unfinalized or split across
+    /// independently committed publications).
     pub fn active_epoch(&self) -> Option<u64> {
         if self.poisoned.get() {
             return None;
         }
         let state = self.shared.try_borrow().ok()?;
-        let e1 = state.entity_type_inbound.active_epoch()?;
-        let e2 = state.entity_type_outbound.active_epoch()?;
-        let e3 = state.serializer_inbound.active_epoch()?;
-        let e4 = state.serializer_outbound.active_epoch()?;
-        if e1 == e2 && e2 == e3 && e3 == e4 {
-            Some(e1)
+        let id1 = state.entity_type_inbound.finalized_active_identity()?;
+        let id2 = state.entity_type_outbound.finalized_active_identity()?;
+        let id3 = state.serializer_inbound.finalized_active_identity()?;
+        let id4 = state.serializer_outbound.finalized_active_identity()?;
+        if id1 == id2 && id2 == id3 && id3 == id4 {
+            Some(id1.0)
         } else {
             None
         }
@@ -2808,6 +2824,7 @@ mod tests {
     fn entity_runtime_rejects_mismatched_endpoint_publications_and_clears_staged_on_revoke() {
         let (lifetime, host_a, rt_a) = make_entity_host("ent-pub-shared");
         let (_lifetime_b, host_b, _rt_b) = make_entity_host("ent-pub-shared");
+        assert_eq!(rt_a.active_epoch(), Some(1));
 
         let snap_b = host_b.active_snapshot().unwrap();
         let ser_table_b = snap_b
@@ -2833,6 +2850,7 @@ mod tests {
             state.serializer_inbound.activate(1).unwrap();
             state.serializer_inbound.finalize_commit(1);
         }
+        assert!(rt_a.active_epoch().is_none());
         assert!(matches!(
             rt_a.translate_set_entity_data_inbound(1, &lifetime, &[0x01, 0xFF]),
             Err(Error::State(_))

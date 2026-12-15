@@ -1929,7 +1929,11 @@ impl<'a> ItemSemanticTranslator<'a> {
     /// All required (and consulted optional) endpoints must be finalized under
     /// the same atomic publication (`publication_id`); endpoints split across
     /// independently committed hosts are rejected at pin/lookup time with
-    /// [`Error::State`].
+    /// [`Error::State`]. If any required endpoint is already active at
+    /// construction time, live readiness and publication alignment are checked
+    /// eagerly, so embeddings preparing a successor translator for fresh
+    /// labels should construct it while endpoints are cleanly idle after
+    /// teardown or after the successor commits.
     pub fn from_endpoints(
         epoch: u64,
         lifetime: ContentLifetime,
@@ -2222,6 +2226,11 @@ impl<'a> ItemSemanticTranslator<'a> {
     /// Rebind an endpoint-backed translator to a new committed `epoch` and
     /// [`ContentLifetime`], reusing the live endpoint handles, limits, and
     /// registered [`CustomComponentRegistry`] without reconstructing codecs.
+    ///
+    /// If any required endpoint is already active at rebind time, live readiness
+    /// and single-publication alignment are checked eagerly; embeddings
+    /// preparing a successor translator for fresh labels should rebind while
+    /// endpoints are cleanly idle after teardown or after the successor commits.
     pub fn rebind_epoch(&self, epoch: u64, lifetime: ContentLifetime) -> Result<Self> {
         if epoch == 0 {
             return Err(Error::Invalid("item translator epoch must be non-zero"));
