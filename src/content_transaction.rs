@@ -1208,25 +1208,6 @@ impl PacketPathEndpoint {
             .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
     }
 
-    fn splice_predecessor_epoch(
-        &mut self,
-        epoch: u64,
-        mut replacement: Option<PublishedRegistryTable>,
-    ) {
-        if let Some((_, _, _, previous)) = self.rollback_backup.as_mut() {
-            if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
-                *previous = replacement.take();
-                return;
-            }
-        }
-        for (_, _, _, previous) in &mut self.finalized_rollback_backups {
-            if previous.as_ref().is_some_and(|t| t.epoch() == epoch) {
-                *previous = replacement.take();
-                return;
-            }
-        }
-    }
-
     fn splice_predecessor_publication(
         &mut self,
         epoch: u64,
@@ -1343,10 +1324,14 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         }
         if let Some((backup_epoch, backup_pub, flag, previous)) = self.rollback_backup.take() {
             if backup_epoch == epoch {
-                if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|t| t.epoch() == epoch && t.publication_id() == backup_pub)
+                {
                     self.active = previous;
                 } else {
-                    self.splice_predecessor_epoch(epoch, previous);
+                    self.splice_predecessor_publication(epoch, backup_pub, previous);
                 }
                 return;
             }
@@ -1358,11 +1343,15 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
             .iter()
             .rposition(|(backup_epoch, _, _, _)| *backup_epoch == epoch)
         {
-            let (_, _, _, previous) = self.finalized_rollback_backups.remove(pos);
-            if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
+            let (_, backup_pub, _, previous) = self.finalized_rollback_backups.remove(pos);
+            if self
+                .active
+                .as_ref()
+                .is_some_and(|t| t.epoch() == epoch && t.publication_id() == backup_pub)
+            {
                 self.active = previous;
             } else {
-                self.splice_predecessor_epoch(epoch, previous);
+                self.splice_predecessor_publication(epoch, backup_pub, previous);
             }
             return;
         }

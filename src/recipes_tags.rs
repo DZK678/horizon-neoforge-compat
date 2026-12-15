@@ -5801,3 +5801,73 @@ pub fn core_step23_registries() -> [&'static str; 11] {
         REGISTRY_CUSTOM_STAT,
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Sha256Hasher;
+    use std::hash::Hasher as _;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut h = Sha256Hasher::new();
+        h.update(bytes);
+        h.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    }
+
+    #[test]
+    fn sha256_hasher_matches_fips_180_4_vectors_and_block_boundaries() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 56]),
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 63]),
+            "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+        let bytes_128: Vec<u8> = (0u8..128u8).collect();
+        assert_eq!(
+            sha256_hex(&bytes_128),
+            "471fb943aa23c511f6f72f8d1652d9c880cfa392ad80503120547703e56a2be5"
+        );
+
+        // Incremental writes and mid-stream `Hasher::finish(&self)` must match
+        // single-shot digesting without mutating buffered state.
+        let mut inc = Sha256Hasher::new();
+        inc.write(&bytes_128[..13]);
+        assert_eq!(inc.finish(), 0x86eb_a947_d50c_2c01u64);
+        inc.write(&bytes_128[13..64]);
+        assert_eq!(inc.finish(), 0xfdea_b9ac_f371_0362u64);
+        inc.write(&bytes_128[64..120]);
+        inc.write(&bytes_128[120..]);
+        assert_eq!(inc.finish(), 0x471f_b943_aa23_c511u64);
+        assert_eq!(
+            inc.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            "471fb943aa23c511f6f72f8d1652d9c880cfa392ad80503120547703e56a2be5"
+        );
+    }
+}

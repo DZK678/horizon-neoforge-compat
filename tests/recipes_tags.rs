@@ -9000,3 +9000,277 @@ fn custom_ingredient_nesting_depth_enforced_on_decode_and_encode() {
         Err(Error::Limit("ingredient nesting depth"))
     ));
 }
+
+#[test]
+fn interleaved_same_epoch_rollback_splices_exact_publication_predecessor() {
+    use horizon_neoforge_compat::blocks::{
+        BlockCatalog, BlockDefinition, BlockPathConsumer, ServerBlockStateLayout,
+        ServerStateLayout, SharedBlockPathConsumer,
+    };
+    use horizon_neoforge_compat::content_transaction::{
+        AliasPolicy, ContentEntrySpec, ContentLifetime, ContentPacketPathConsumer,
+        ContentTransactionHost, ContentTransactionLimits, PacketDirection, PacketPath,
+        PacketPathEndpoint, PublishedRegistryTable, SupportedContentInventory,
+        SupportedRegistrySpec,
+    };
+    use horizon_neoforge_compat::registry::Snapshot;
+
+    let lifetime = ContentLifetime::baseline(1, "interleaved-rollback-splice").unwrap();
+    let stone_def = BlockDefinition::simple("minecraft:stone", 1, 0, false).unwrap();
+    let fp = stone_def.semantic_fingerprint();
+    let catalog = BlockCatalog::new(vec![stone_def]).unwrap();
+    let server_layout = BTreeMap::from([(
+        id("minecraft:stone"),
+        ServerBlockStateLayout::contiguous_same_order(0).unwrap(),
+    )]);
+
+    let item_in = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Inbound,
+        "aaa:interleaved_item_in",
+    )
+    .unwrap();
+    let item_out = PacketPath::new(
+        ContentDomain::Item,
+        PacketDirection::Outbound,
+        "aaa:interleaved_item_out",
+    )
+    .unwrap();
+    let blk_in = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Inbound,
+        "aaa:interleaved_blk_in",
+    )
+    .unwrap();
+    let blk_out = PacketPath::new(
+        ContentDomain::Block,
+        PacketDirection::Outbound,
+        "aaa:interleaved_blk_out",
+    )
+    .unwrap();
+
+    let make_inv = || {
+        SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            vec![
+                SupportedRegistrySpec::new(
+                    ContentDomain::Item,
+                    true,
+                    vec![item_in.clone(), item_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "item").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+                SupportedRegistrySpec::new(
+                    ContentDomain::Block,
+                    true,
+                    vec![blk_in.clone(), blk_out.clone()],
+                    vec![ContentEntrySpec::both_ways("minecraft:stone", 1, fp, "blk").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+    };
+
+    let make_snaps = |wire_id: i32| {
+        BTreeMap::from([
+            (
+                id("minecraft:item"),
+                Snapshot {
+                    registry: id("minecraft:item"),
+                    ids: BTreeMap::from([(wire_id, id("minecraft:stone"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+            (
+                id("minecraft:block"),
+                Snapshot {
+                    registry: id("minecraft:block"),
+                    ids: BTreeMap::from([(wire_id, id("minecraft:stone"))]),
+                    aliases: BTreeMap::new(),
+                },
+            ),
+        ])
+    };
+
+    struct CaptureTable {
+        inner: PacketPathEndpoint,
+        slot: std::sync::Arc<std::sync::Mutex<Option<PublishedRegistryTable>>>,
+        allow_finalize: bool,
+    }
+    impl ContentPacketPathConsumer for CaptureTable {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            *self.slot.lock().unwrap() = Some(table.clone());
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            if self.allow_finalize {
+                self.inner.verify_finalized(epoch, publication_id)
+            } else {
+                Err(Error::State("keep unfinalized in backup chain"))
+            }
+        }
+    }
+
+    let mint_tables = |epoch: u64, wire_id: i32, allow_finalize: bool| {
+        let cap_item = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let cap_blk = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut host = ContentTransactionHost::new(
+            make_inv(),
+            vec![
+                Box::new(CaptureTable {
+                    inner: PacketPathEndpoint::new(item_in.clone()),
+                    slot: std::sync::Arc::clone(&cap_item),
+                    allow_finalize,
+                }),
+                Box::new(PacketPathEndpoint::new(item_out.clone())),
+                Box::new(CaptureTable {
+                    inner: PacketPathEndpoint::new(blk_in.clone()),
+                    slot: std::sync::Arc::clone(&cap_blk),
+                    allow_finalize,
+                }),
+                Box::new(PacketPathEndpoint::new(blk_out.clone())),
+            ],
+        )
+        .unwrap();
+        let batch = host.validate_content(epoch, &make_snaps(wire_id)).unwrap();
+        let res = host.commit_atomically(epoch, batch);
+        assert_eq!(res.is_ok(), allow_finalize);
+        let item_tbl = cap_item.lock().unwrap().take().unwrap();
+        let blk_tbl = cap_blk.lock().unwrap().take().unwrap();
+        (host, item_tbl, blk_tbl)
+    };
+
+    // Host 10 is the finalized incumbent; concurrent tables 20, 30, 21, 40 stay
+    // unfinalized so `finalize_commit`'s settled-backup pruning retains all of
+    // them in `finalized_rollback_backups`.
+    let (_h10, tbl_item_10, tbl_blk_10) = mint_tables(1, 10, true);
+    let (_h20, tbl_item_20, tbl_blk_20) = mint_tables(2, 20, false);
+    let (_h30, tbl_item_30, tbl_blk_30) = mint_tables(3, 30, false);
+    let (_h21, tbl_item_21, tbl_blk_21) = mint_tables(2, 21, false);
+    let (_h40, tbl_item_40, tbl_blk_40) = mint_tables(4, 40, false);
+
+    // Exercise both:
+    //  - finalize_40 = true:  (4, 40) sits in `finalized_rollback_backups`
+    //  - finalize_40 = false: (4, 40) sits in `rollback_backup`
+    for finalize_40 in [true, false] {
+        let mut item_ep = PacketPathEndpoint::new(item_in.clone());
+        let mut blk_ep = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                blk_in.clone(),
+                catalog.clone(),
+                ServerStateLayout::Explicit(server_layout.clone()),
+            )
+            .unwrap(),
+        );
+
+        let chain_item = [
+            (1u64, &tbl_item_10, true),
+            (2u64, &tbl_item_20, true),
+            (3u64, &tbl_item_30, true),
+            (2u64, &tbl_item_21, true),
+            (4u64, &tbl_item_40, finalize_40),
+        ];
+        let chain_blk = [
+            (1u64, &tbl_blk_10, true),
+            (2u64, &tbl_blk_20, true),
+            (3u64, &tbl_blk_30, true),
+            (2u64, &tbl_blk_21, true),
+            (4u64, &tbl_blk_40, finalize_40),
+        ];
+        for (ep_num, tbl, do_fin) in chain_item {
+            item_ep.stage(ep_num, tbl).unwrap();
+            item_ep.activate(ep_num).unwrap();
+            if do_fin {
+                item_ep.finalize_commit(ep_num);
+            }
+        }
+        for (ep_num, tbl, do_fin) in chain_blk {
+            blk_ep.stage(ep_num, tbl).unwrap();
+            blk_ep.activate(ep_num).unwrap();
+            if do_fin {
+                blk_ep.finalize_commit(ep_num);
+            }
+        }
+
+        let active_block_identity = |ep: &SharedBlockPathConsumer| -> (u64, i32) {
+            ep.with_consumer(|c| {
+                let t = c
+                    .active_table()
+                    .ok_or(Error::State("missing active block table"))?;
+                Ok((t.epoch(), t.translate_block_outbound(1)?.server_block_id))
+            })
+            .unwrap()
+        };
+
+        // Roll back epoch 2 (removes newer (2, pub_21) while epoch 4 is active).
+        // Must splice (3, pub_30) into (4, pub_40)'s predecessor — NOT overwrite (3, pub_30)'s
+        // predecessor with itself or leave (4, pub_40) pointing at rolled-back pub_21.
+        item_ep.rollback(2);
+        blk_ep.rollback(2);
+
+        assert_eq!(
+            item_ep.active_table().unwrap().publication_id(),
+            tbl_item_40.publication_id()
+        );
+        assert_eq!(blk_ep.active_epoch(), Some(4));
+
+        // Rolling back epoch 4 must restore (3, pub_30), never rolled-back (2, pub_21).
+        item_ep.rollback(4);
+        blk_ep.rollback(4);
+        assert_eq!(
+            item_ep.active_table().unwrap().publication_id(),
+            tbl_item_30.publication_id()
+        );
+        assert_eq!(blk_ep.active_epoch(), Some(3));
+
+        // Rolling back epoch 3 must restore earlier (2, pub_20), not self-loop to (3, pub_30).
+        item_ep.rollback(3);
+        blk_ep.rollback(3);
+        assert_eq!(
+            item_ep.active_table().unwrap().publication_id(),
+            tbl_item_20.publication_id()
+        );
+        assert_eq!(blk_ep.active_epoch(), Some(2));
+
+        // Rolling back remaining epoch 2 must restore finalized incumbent (1, pub_10).
+        item_ep.rollback(2);
+        blk_ep.rollback(2);
+        assert_eq!(
+            item_ep.active_table().unwrap().publication_id(),
+            tbl_item_10.publication_id()
+        );
+        assert!(item_ep.translate_inbound(1, &lifetime, 10).is_ok());
+        assert_eq!(active_block_identity(&blk_ep), (1, 10));
+    }
+}
