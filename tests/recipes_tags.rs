@@ -7272,6 +7272,27 @@ fn overlapping_replacements_out_of_order_rollback_restores_incumbent_item_and_bl
         make_inv(),
         vec![
             Box::new(CloneOnStage {
+                inner: PacketPathEndpoint::new(item_in.clone()),
+                slot: std::sync::Arc::clone(&cap_item_c),
+            }),
+            Box::new(PacketPathEndpoint::new(item_out.clone())),
+            Box::new(CloneOnStage {
+                inner: PacketPathEndpoint::new(blk_in.clone()),
+                slot: std::sync::Arc::clone(&cap_blk_c),
+            }),
+            Box::new(PacketPathEndpoint::new(blk_out.clone())),
+        ],
+    )
+    .unwrap();
+    let bc = grab_c.validate_content(3, &make_snaps(30)).unwrap();
+    assert!(grab_c.commit_atomically(3, bc).is_err());
+    let tbl_item_c = cap_item_c.lock().unwrap().take().unwrap();
+    let tbl_blk_c = cap_blk_c.lock().unwrap().take().unwrap();
+
+    let mut grab_c_same_epoch = ContentTransactionHost::new(
+        make_inv(),
+        vec![
+            Box::new(CloneOnStage {
                 inner: PacketPathEndpoint::new(item_in),
                 slot: std::sync::Arc::clone(&cap_item_c),
             }),
@@ -7284,14 +7305,24 @@ fn overlapping_replacements_out_of_order_rollback_restores_incumbent_item_and_bl
         ],
     )
     .unwrap();
-    let bc = grab_c.validate_content(3, &make_snaps(30)).unwrap();
-    assert!(grab_c.commit_atomically(3, bc).is_err());
-    let tbl_item_c = cap_item_c.lock().unwrap().take().unwrap();
-    let tbl_blk_c = cap_blk_c.lock().unwrap().take().unwrap();
+    let bc_same = grab_c_same_epoch
+        .validate_content(2, &make_snaps(30))
+        .unwrap();
+    assert!(grab_c_same_epoch.commit_atomically(2, bc_same).is_err());
+    let tbl_item_c_same_epoch = cap_item_c.lock().unwrap().take().unwrap();
+    let tbl_blk_c_same_epoch = cap_blk_c.lock().unwrap().take().unwrap();
+    assert_ne!(
+        tbl_item_b.publication_id(),
+        tbl_item_c_same_epoch.publication_id()
+    );
+    assert_ne!(
+        tbl_blk_b.publication_id(),
+        tbl_blk_c_same_epoch.publication_id()
+    );
 
     // Exercise BOTH states for C:
     //   (a) finalize_c = false: C is only activated (backup in `rollback_backup`)
-    //   (b) finalize_c = true:  C has also run `finalize_commit(3)` (backup in `finalized_rollback_backups`)
+    //   (b) finalize_c = true:  C has also run `finalize_commit(...)` (backup in `finalized_rollback_backups`)
     for finalize_c in [false, true] {
         // 1. B stages, activates, and finalizes on shared Item + Block endpoints (still unfinalized).
         shared_item_in.stage(2, &tbl_item_b).unwrap();
@@ -7333,9 +7364,13 @@ fn overlapping_replacements_out_of_order_rollback_restores_incumbent_item_and_bl
             .is_ok());
 
         // 5. Same A -> B -> C chain when middle publication B is REVOKED
-        //    (via both `revoke_publication` and `revoke_epoch`) before C rolls back:
-        //    B's unrevoked predecessor A must be spliced into C's backup so C's
-        //    rollback restores A rather than dropping `active` to `None`.
+        //    before C rolls back:
+        //    - `revoke_publication` arm stages B and C under the SAME epoch (2)
+        //      with distinct publication IDs so delegating `revoke_publication`
+        //      to `revoke_epoch` would wipe C and fail.
+        //    - `revoke_epoch` arm uses distinct epochs (B=2, C=3).
+        //    In both arms, B's unrevoked predecessor A must be spliced into C's
+        //    backup so C's rollback restores A rather than dropping `active` to `None`.
         for use_revoke_epoch in [false, true] {
             shared_item_in.stage(2, &tbl_item_b).unwrap();
             shared_item_in.activate(2).unwrap();
@@ -7344,13 +7379,19 @@ fn overlapping_replacements_out_of_order_rollback_restores_incumbent_item_and_bl
             shared_blk_in.activate(2).unwrap();
             shared_blk_in.finalize_commit(2);
 
-            shared_item_in.stage(3, &tbl_item_c).unwrap();
-            shared_item_in.activate(3).unwrap();
-            shared_blk_in.stage(3, &tbl_blk_c).unwrap();
-            shared_blk_in.activate(3).unwrap();
+            let (c_epoch, c_item, c_blk) = if use_revoke_epoch {
+                (3, &tbl_item_c, &tbl_blk_c)
+            } else {
+                (2, &tbl_item_c_same_epoch, &tbl_blk_c_same_epoch)
+            };
+
+            shared_item_in.stage(c_epoch, c_item).unwrap();
+            shared_item_in.activate(c_epoch).unwrap();
+            shared_blk_in.stage(c_epoch, c_blk).unwrap();
+            shared_blk_in.activate(c_epoch).unwrap();
             if finalize_c {
-                shared_item_in.finalize_commit(3);
-                shared_blk_in.finalize_commit(3);
+                shared_item_in.finalize_commit(c_epoch);
+                shared_blk_in.finalize_commit(c_epoch);
             }
 
             if use_revoke_epoch {
@@ -7360,11 +7401,11 @@ fn overlapping_replacements_out_of_order_rollback_restores_incumbent_item_and_bl
                 shared_item_in.revoke_publication(2, tbl_item_b.publication_id());
                 shared_blk_in.revoke_publication(2, tbl_blk_b.publication_id());
             }
-            assert_eq!(shared_item_in.active_epoch(), Some(3));
-            assert_eq!(shared_blk_in.active_epoch(), Some(3));
+            assert_eq!(shared_item_in.active_epoch(), Some(c_epoch));
+            assert_eq!(shared_blk_in.active_epoch(), Some(c_epoch));
 
-            shared_item_in.rollback_publication(3, tbl_item_c.publication_id());
-            shared_blk_in.rollback_publication(3, tbl_blk_c.publication_id());
+            shared_item_in.rollback_publication(c_epoch, c_item.publication_id());
+            shared_blk_in.rollback_publication(c_epoch, c_blk.publication_id());
 
             assert_eq!(
                 shared_item_in

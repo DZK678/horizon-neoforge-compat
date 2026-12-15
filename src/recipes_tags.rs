@@ -3498,11 +3498,11 @@ impl<'a> RecipesTagsTranslator<'a> {
             ));
         }
         let (pub_id, wire, outbound_membership) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let local_digest = recipe_set_sha256(&pkt.recipes);
         let mut state = self
             .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        let local_digest = recipe_set_sha256(&pkt.recipes);
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
         state.active_generation = Some(generation);
         state.active_local_digest = Some((pub_id, local_digest));
@@ -4171,6 +4171,11 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
         }
         let (pub_id, wire, outbound_membership) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let local_digest = if pkt.decoded_origin.is_none() {
+            Some(recipe_set_sha256(&pkt.recipes))
+        } else {
+            None
+        };
         let mut state = self
             .recipe_index_state
             .lock()
@@ -4198,7 +4203,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
             return Ok(wire);
         }
-        let local_digest = recipe_set_sha256(&pkt.recipes);
+        let local_digest = local_digest.unwrap_or_else(|| recipe_set_sha256(&pkt.recipes));
         let matches_active_local =
             state
                 .active_local_digest
