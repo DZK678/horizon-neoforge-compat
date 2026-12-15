@@ -1063,10 +1063,10 @@ fn acquire_all_builtin_publication_locks_with_hook<'a, F: FnMut(usize)>(
 ///    published state for that epoch or publication.
 ///
 /// # Migration & Isolation Contract
-/// [`Self::rollback_publication`], [`Self::revoke_publication`], and
-/// [`Self::verify_finalized`] are intentionally required methods (with no
-/// epoch-only default) so every implementor explicitly chooses its isolation
-/// semantics:
+/// [`Self::rollback_publication`], [`Self::finalize_commit`],
+/// [`Self::revoke_publication`], and [`Self::verify_finalized`] are
+/// intentionally required methods (with no default body) so every implementor
+/// explicitly chooses its isolation and commit-finalization semantics:
 /// - **Exclusive consumers** (owned by a single [`ContentTransactionHost`]) may
 ///   delegate `rollback_publication` / `revoke_publication` to `rollback` /
 ///   `revoke_epoch`.

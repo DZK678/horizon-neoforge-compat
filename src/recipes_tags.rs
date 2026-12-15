@@ -28,7 +28,8 @@
 //!   unknown entries with zero passthrough), plus [`TagIndex`] for membership lookups.
 //! - **Recipes (`ClientboundUpdateRecipesPacket`, recipe book & ghost/place packets)**:
 //!   All 23 built-in MC 1.21.1 `RecipeSerializer` types, vanilla and NeoForge 21.1.248
-//!   custom [`Ingredient`] wire codecs ([`CustomIngredientCodec`] in [`RecipesTagsCustomCodecs`]),
+//!   custom [`Ingredient`] wire codecs ([`CustomIngredientCodec`] in [`RecipesTagsCustomCodecs`],
+//!   with recursive nesting bounded by `max_ingredient_depth`),
 //!   explicitly registered modded recipe serializers ([`CustomRecipeSerializerCodec`] in
 //!   [`RecipesTagsCustomCodecs`]), publication-bound [`RecipeIndex`], and verified bidirectional
 //!   codecs for `PlaceGhostRecipePacket`, `PlaceRecipePacket`, `RecipeBookSeenRecipePacket`, and
@@ -43,7 +44,7 @@
 //!   `SoundPacket` (`minecraft:sound_event`), `UpdateMobEffectPacket` /
 //!   `RemoveMobEffectPacket` (`minecraft:mob_effect`), `UpdateAttributesPacket`
 //!   (`minecraft:attribute`), `LevelParticlesPacket` (`minecraft:particle_type` with
-//!   simple, block-state, item-stack, dust, and custom particle adapters), and
+//!   simple, block-state, item-stack, dust, color/entity_effect, and custom particle adapters), and
 //!   `AwardStatsPacket` (`minecraft:stat_type` dispatching into `minecraft:block`,
 //!   `minecraft:item`, `minecraft:entity_type`, and `minecraft:custom_stat`).
 //!
@@ -5693,7 +5694,8 @@ impl<'a> RecipesTagsTranslator<'a> {
                         publication_id: pub_id,
                         stack_budget: &mut stack_budget,
                         nbt_budget: &mut nbt_budget,
-                    ingredient_depth: 0,};
+                        ingredient_depth: 0,
+                    };
                     codec.encode_outbound(payload, &mut w, &mut ctx)?;
                 }
             }

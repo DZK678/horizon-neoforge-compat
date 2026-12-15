@@ -63,7 +63,9 @@ tags, menus, and remaining content-bearing play packets on top of
     `SimpleCraftingRecipeSerializer` special crafting types.
   - Supports both vanilla `Ingredient` (`VarInt` count >= 0 + `NonEmptyItemStack`
     list) and NeoForge 21.1.248 custom ingredients (`VarInt(-1)` sentinel +
-    `neoforge:ingredient_serializer` ID + `CustomIngredientCodec`).
+    `neoforge:ingredient_serializer` ID + `CustomIngredientCodec`, with
+    recursive nesting bounded by `RecipesTagsLimits::max_ingredient_depth`,
+    default/ceiling `32`).
   - Modded recipe serializers plug in via `Send + Sync`
     `CustomRecipeSerializerCodec` (cannot shadow built-in `minecraft:*`
     serializers; unregistered serializers fail closed).
@@ -94,15 +96,17 @@ tags, menus, and remaining content-bearing play packets on top of
   - `SoundPacket` (`minecraft:sound` / `HolderOrInline<InlineSoundEvent>` via
     `minecraft:sound_event`).
   - `UpdateMobEffectPacket` and `RemoveMobEffectPacket` (`minecraft:mob_effect`).
-  - `UpdateAttributesPacket` (`minecraft:attribute`, finite base/amounts,
-    duplicate attribute/modifier rejection).
+  - `UpdateAttributesPacket` (`minecraft:attribute`, `VarInt`
+    `AttributeModifier.Operation` per MC 1.21.1 `ByteBufCodecs.idMapper`, finite
+    base/amounts, duplicate attribute/modifier rejection).
   - `LevelParticlesPacket` (`minecraft:particle_type`: explicit 98-entry MC
     1.21.1 `BUILTIN_SIMPLE_PARTICLE_TYPES` allowlist, block-state particles via
     Step 21 `BlockStateTable`, `minecraft:item` via Step 20
-    `ItemSemanticTranslator`, `minecraft:dust`, and `CustomParticleCodec` for
-    complex/modded particles; unregistered complex built-ins like
-    `minecraft:vibration`, unknown `minecraft:*` IDs, and unregistered modded
-    particles fail closed).
+    `ItemSemanticTranslator`, `minecraft:dust`, `minecraft:entity_effect`
+    (`ParticleOptions::Color`, 4-byte ARGB `i32` per MC 1.21.1
+    `ColorParticleOption`), and `CustomParticleCodec` for complex/modded
+    particles; unregistered complex built-ins like `minecraft:vibration`,
+    unknown `minecraft:*` IDs, and unregistered modded particles fail closed).
   - `AwardStatsPacket` (`minecraft:stat_type` dispatching into
     `minecraft:block`, `minecraft:item`, `minecraft:entity_type`, and
     `minecraft:custom_stat`).
@@ -118,10 +122,13 @@ and cross-registry isolation across the shared content-transaction substrate:
     remain invisible to live packet-path lookups until post-activation
     verification completes).
   - **Breaking trait contract (`ContentPacketPathConsumer`)**: adds required
-    `rollback_publication`, `revoke_publication`, and `verify_finalized`
-    methods with no epoch-only defaults so exclusive vs. shared consumers
-    explicitly implement publication-scoped isolation and predecessor-chain
-    rollback.
+    `rollback_publication`, `finalize_commit`, `revoke_publication`, and
+    `verify_finalized` methods with no default body so exclusive vs. shared
+    consumers explicitly implement publication-scoped isolation, commit
+    finalization, and predecessor-chain rollback.
+  - Prunes settled rollback backups after publication and splices predecessor
+    chains across both out-of-order rollbacks and middle-publication
+    revocations (`revoke_epoch` / `revoke_publication`).
   - Adds crate-sealed `BuiltinPublicationLock` all-or-nothing lock acquisition
     across shared built-in endpoints (`PacketPath` and `Block`) and
     `ContentTransactionHost::into_consumers` handoff verification.
@@ -133,9 +140,11 @@ and cross-registry isolation across the shared content-transaction substrate:
     data types (plus `Id` in `src/codec.rs`) for zero-clone recipe-set hashing.
 - **`src/blocks.rs` & `src/entities.rs`**:
   - Gates `BlockStateTable` and `BlockPathConsumer::active_table()` on
-    `is_finalized()`, adds publication-scoped rollback/revocation and
-    predecessor-chain splicing on `SharedBlockPathConsumer`, and enforces
-    publication alignment in `EntityRuntime`.
+    `is_finalized()`, adds publication-scoped rollback/revocation, settled
+    backup pruning, and predecessor-chain splicing on `SharedBlockPathConsumer`
+    across both out-of-order rollbacks and middle-publication revocations
+    (`revoke_epoch` / `revoke_publication`), and enforces publication alignment
+    and non-panicking teardown poisoning in `EntityRuntime`.
 
 ## Scope and limits
 
