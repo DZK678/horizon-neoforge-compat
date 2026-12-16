@@ -1344,7 +1344,7 @@ impl RecipesTagsEndpointReader {
             .inner
             .lock()
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
-        let active = guard.active_table().ok_or(Error::State(
+        let active = guard.raw_active_table().ok_or(Error::State(
             "recipes/tags endpoint is not active or has been revoked",
         ))?;
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
@@ -1369,7 +1369,7 @@ impl RecipesTagsEndpointReader {
             .inner
             .lock()
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
-        let Some(active) = guard.active_table() else {
+        let Some(active) = guard.raw_active_table() else {
             return Ok(None);
         };
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
@@ -1391,7 +1391,7 @@ impl RecipesTagsEndpointReader {
             .inner
             .lock()
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
-        let active = guard.active_table().ok_or(Error::State(
+        let active = guard.raw_active_table().ok_or(Error::State(
             "recipes/tags endpoint is not active or has been revoked",
         ))?;
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
@@ -1422,7 +1422,7 @@ impl RecipesTagsEndpointReader {
             .inner
             .lock()
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
-        let active = guard.active_table().ok_or(Error::State(
+        let active = guard.raw_active_table().ok_or(Error::State(
             "recipes/tags endpoint is not active or has been revoked",
         ))?;
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
@@ -2751,7 +2751,7 @@ enum LatestRecipeUpdate {
     Inbound {
         seq: u64,
         publication_id: u64,
-        membership: BTreeMap<Id, LocalRegistryRef>,
+        decoded_digest: [u8; 32],
     },
     Outbound {
         publication_id: u64,
@@ -2781,9 +2781,9 @@ struct RecipeIndexState {
 ///   [`Self::encode_outbound_update_recipes`] or
 ///   [`Self::encode_outbound_update_recipes_and_index`] likewise advances local
 ///   recipe-set tracking at encode time before network transmission completes.
-/// - Any dependent recipe call (`PlaceRecipe`, `PlaceGhostRecipe`,
-///   `RecipeBookSeenRecipe`, `RecipeBookChangeSettings`) invoked with a retired
-///   [`RecipeIndex`] (or revoked publication) is **explicitly refused** with
+/// - Any dependent recipe call (`PlaceRecipePacket`, `PlaceGhostRecipePacket`,
+///   `RecipeBookSeenRecipePacket`, `RecipeBookUpdatePacket`) invoked with a
+///   retired [`RecipeIndex`] (or revoked publication) is **explicitly refused** with
 ///   [`Error::State`]; calls invoked with the newly active [`RecipeIndex`]
 ///   whose wire packet references a recipe ID absent from that index are
 ///   refused with [`Error::Missing`]. Relays handling cutover drops should
@@ -3061,10 +3061,10 @@ impl<'a> RecipesTagsTranslator<'a> {
     fn core_endpoints_active(&self) -> bool {
         match &self.backing {
             TranslatorBacking::Endpoints { inbound, outbound } => {
-                CORE_REQUIRED_REGISTRIES.iter().all(|req| {
+                CORE_REQUIRED_REGISTRIES.iter().any(|req| {
                     Id::parse(req).is_ok_and(|id| {
                         inbound.get(&id).is_some_and(|r| r.active_epoch().is_some())
-                            && outbound
+                            || outbound
                                 .get(&id)
                                 .is_some_and(|r| r.active_epoch().is_some())
                     })
@@ -3326,8 +3326,10 @@ impl<'a> RecipesTagsTranslator<'a> {
             Some(LatestRecipeUpdate::Inbound {
                 seq,
                 publication_id: rec_pub,
-                ..
-            }) if *seq == origin.update_seq && *rec_pub == publication_id
+                decoded_digest,
+            }) if *seq == origin.update_seq
+                && *rec_pub == publication_id
+                && *decoded_digest == origin.decoded_digest
         );
         if !matches_latest_inbound {
             return Err(Error::State(
@@ -3347,30 +3349,152 @@ impl<'a> RecipesTagsTranslator<'a> {
         })
     }
 
-    fn validate_recipe_holder_body_matches_serializer(&self, holder: &RecipeHolder) -> Result<()> {
+    fn validate_ingredient_invariants(&self, ingredient: &Ingredient) -> Result<()> {
+        match ingredient {
+            Ingredient::Vanilla(items) => {
+                if items.len() > self.limits.max_ingredient_items {
+                    return Err(Error::Limit("item wire count"));
+                }
+                Ok(())
+            }
+            Ingredient::Custom {
+                serializer,
+                payload,
+            } => {
+                if payload.as_bytes().len() > self.limits.max_custom_ingredient_bytes {
+                    return Err(Error::Limit("custom ingredient payload"));
+                }
+                if !self.custom_codecs.ingredients.contains_key(&serializer.id) {
+                    return Err(Error::UnsupportedTask(format!(
+                        "unregistered custom ingredient serializer {}",
+                        serializer.id
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_recipe_holder_body(&self, holder: &RecipeHolder) -> Result<()> {
         let ser = holder.serializer.id.as_str();
         match &holder.body {
-            RecipeBody::CraftingShaped { .. } if ser == "minecraft:crafting_shaped" => Ok(()),
-            RecipeBody::CraftingShapeless { .. } if ser == "minecraft:crafting_shapeless" => Ok(()),
-            RecipeBody::Cooking { kind, .. } => {
-                let expected = match kind {
-                    CookingRecipeKind::Smelting => "minecraft:smelting",
-                    CookingRecipeKind::Blasting => "minecraft:blasting",
-                    CookingRecipeKind::Smoking => "minecraft:smoking",
-                    CookingRecipeKind::CampfireCooking => "minecraft:campfire_cooking",
-                };
-                if ser == expected {
-                    Ok(())
-                } else {
-                    Err(Error::Invalid(
-                        "cooking recipe kind does not match recipe serializer",
-                    ))
+            RecipeBody::CraftingShaped {
+                group,
+                width,
+                height,
+                ingredients,
+                ..
+            } => {
+                if ser != "minecraft:crafting_shaped" {
+                    return Err(Error::Invalid("serializer mismatch for CraftingShaped"));
                 }
+                if *width == 0
+                    || *height == 0
+                    || *width > self.limits.max_crafting_grid_dim
+                    || *height > self.limits.max_crafting_grid_dim
+                {
+                    return Err(Error::Invalid("shaped recipe grid dimensions"));
+                }
+                if width.checked_mul(*height) != Some(ingredients.len()) {
+                    return Err(Error::Invalid(
+                        "shaped recipe ingredient count must equal width * height",
+                    ));
+                }
+                if group.len() > self.limits.max_recipe_string_bytes {
+                    return Err(Error::Limit("item wire string"));
+                }
+                for ing in ingredients {
+                    self.validate_ingredient_invariants(ing)?;
+                }
+                Ok(())
             }
-            RecipeBody::Stonecutting { .. } if ser == "minecraft:stonecutting" => Ok(()),
-            RecipeBody::SmithingTransform { .. } if ser == "minecraft:smithing_transform" => Ok(()),
-            RecipeBody::SmithingTrim { .. } if ser == "minecraft:smithing_trim" => Ok(()),
-            RecipeBody::SpecialCrafting { .. } if is_builtin_special_crafting_serializer(ser) => {
+            RecipeBody::CraftingShapeless {
+                group, ingredients, ..
+            } => {
+                if ser != "minecraft:crafting_shapeless" {
+                    return Err(Error::Invalid("serializer mismatch for CraftingShapeless"));
+                }
+                if ingredients.is_empty() {
+                    return Err(Error::Invalid(
+                        "shapeless recipe must have at least one ingredient",
+                    ));
+                }
+                if ingredients.len() > self.limits.max_shapeless_ingredients {
+                    return Err(Error::Limit("item wire count"));
+                }
+                if group.len() > self.limits.max_recipe_string_bytes {
+                    return Err(Error::Limit("item wire string"));
+                }
+                for ing in ingredients {
+                    self.validate_ingredient_invariants(ing)?;
+                }
+                Ok(())
+            }
+            RecipeBody::Cooking {
+                kind,
+                group,
+                ingredient,
+                experience_bits,
+                cooking_time,
+                ..
+            } => {
+                if ser != kind.serializer_id() {
+                    return Err(Error::Invalid(
+                        "cooking recipe kind does not match recipe serializer",
+                    ));
+                }
+                let exp = f32::from_bits(*experience_bits);
+                if !exp.is_finite() || exp < 0.0 {
+                    return Err(Error::Invalid("cooking experience must be finite >= 0"));
+                }
+                if *cooking_time < 0 {
+                    return Err(Error::Invalid("negative cooking time"));
+                }
+                if group.len() > self.limits.max_recipe_string_bytes {
+                    return Err(Error::Limit("item wire string"));
+                }
+                self.validate_ingredient_invariants(ingredient)
+            }
+            RecipeBody::Stonecutting {
+                group, ingredient, ..
+            } => {
+                if ser != "minecraft:stonecutting" {
+                    return Err(Error::Invalid("serializer mismatch for Stonecutting"));
+                }
+                if group.len() > self.limits.max_recipe_string_bytes {
+                    return Err(Error::Limit("item wire string"));
+                }
+                self.validate_ingredient_invariants(ingredient)
+            }
+            RecipeBody::SmithingTransform {
+                template,
+                base,
+                addition,
+                ..
+            } => {
+                if ser != "minecraft:smithing_transform" {
+                    return Err(Error::Invalid("serializer mismatch for SmithingTransform"));
+                }
+                self.validate_ingredient_invariants(template)?;
+                self.validate_ingredient_invariants(base)?;
+                self.validate_ingredient_invariants(addition)
+            }
+            RecipeBody::SmithingTrim {
+                template,
+                base,
+                addition,
+            } => {
+                if ser != "minecraft:smithing_trim" {
+                    return Err(Error::Invalid("serializer mismatch for SmithingTrim"));
+                }
+                self.validate_ingredient_invariants(template)?;
+                self.validate_ingredient_invariants(base)?;
+                self.validate_ingredient_invariants(addition)
+            }
+            RecipeBody::SpecialCrafting { .. } => {
+                if !is_builtin_special_crafting_serializer(ser) {
+                    return Err(Error::Invalid("serializer mismatch for SpecialCrafting"));
+                }
                 Ok(())
             }
             RecipeBody::Custom(payload) => {
@@ -3394,9 +3518,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
                 Ok(())
             }
-            _ => Err(Error::Invalid(
-                "recipe body variant does not match recipe serializer",
-            )),
         }
     }
 
@@ -3404,11 +3525,11 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// [`UpdateRecipesPacket`] (constructed via [`UpdateRecipesPacket::new`])
     /// on the current active publication.
     ///
-    /// Validates every recipe serializer against the current publication,
-    /// rejects packets decoded from inbound wire traffic (which must use
-    /// [`Self::build_recipe_index`]), rejects stale local sets that do not
-    /// match the latest outbound-encoded recipe set on this publication, and
-    /// advances the translator's recipe update sequence so earlier decoded
+    /// Validates every recipe serializer and body invariant against the current
+    /// publication, rejects packets decoded from inbound wire traffic (which
+    /// must use [`Self::build_recipe_index`]), rejects stale local sets that do
+    /// not match the latest outbound-encoded recipe set on this publication,
+    /// and advances the translator's recipe update sequence so earlier decoded
     /// packets or indexes cannot be reused.
     pub fn build_local_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
         let publication_id = self.verify_active_publication()?;
@@ -3427,7 +3548,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 &holder.serializer,
                 publication_id,
             )?;
-            self.validate_recipe_holder_body_matches_serializer(holder)?;
+            self.validate_recipe_holder_body(holder)?;
             if recipes
                 .insert(holder.id.clone(), holder.serializer.clone())
                 .is_some()
@@ -3497,7 +3618,12 @@ impl<'a> RecipesTagsTranslator<'a> {
                 "decoded UpdateRecipesPacket must be indexed via build_recipe_index on its originating publication",
             ));
         }
-        let (pub_id, wire, outbound_membership) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let (pub_id, wire) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let outbound_membership: BTreeMap<Id, LocalRegistryRef> = pkt
+            .recipes
+            .iter()
+            .map(|h| (h.id.clone(), h.serializer.clone()))
+            .collect();
         let local_digest = recipe_set_sha256(&pkt.recipes);
         let mut state = self
             .recipe_index_state
@@ -4089,14 +4215,10 @@ impl<'a> RecipesTagsTranslator<'a> {
             }
 
             r.finish()?;
-            let decoded_membership: BTreeMap<Id, LocalRegistryRef> = recipes
-                .iter()
-                .map(|h| (h.id.clone(), h.serializer.clone()))
-                .collect();
             let decoded_digest = recipe_set_sha256(&recipes);
-            Ok((pub_id, recipes, decoded_digest, decoded_membership))
+            Ok((pub_id, recipes, decoded_digest))
         })
-        .and_then(|(pub_id, recipes, decoded_digest, decoded_membership)| {
+        .and_then(|(pub_id, recipes, decoded_digest)| {
             // Apply state only after `with_packet_publication` has passed its
             // final active-publication verification; no fallible checks follow
             // the state write.
@@ -4110,7 +4232,7 @@ impl<'a> RecipesTagsTranslator<'a> {
             state.latest_update = Some(LatestRecipeUpdate::Inbound {
                 seq: update_seq,
                 publication_id: pub_id,
-                membership: decoded_membership,
+                decoded_digest,
             });
             Ok(UpdateRecipesPacket {
                 recipes,
@@ -4155,8 +4277,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                     Some(LatestRecipeUpdate::Inbound {
                         seq,
                         publication_id,
-                        ..
-                    }) if *seq == origin.update_seq && *publication_id == active_pub
+                        decoded_digest,
+                    }) if *seq == origin.update_seq
+                        && *publication_id == active_pub
+                        && *decoded_digest == origin.decoded_digest
                 );
                 if !matches_latest_inbound {
                     return Err(Error::State(
@@ -4170,7 +4294,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 ));
             }
         }
-        let (pub_id, wire, outbound_membership) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let (pub_id, wire) = self.encode_outbound_update_recipes_inner(pkt)?;
         let local_digest = if pkt.decoded_origin.is_none() {
             Some(recipe_set_sha256(&pkt.recipes))
         } else {
@@ -4191,10 +4315,10 @@ impl<'a> RecipesTagsTranslator<'a> {
                 Some(LatestRecipeUpdate::Inbound {
                     seq,
                     publication_id,
-                    membership,
+                    decoded_digest,
                 }) if *seq == origin.update_seq
                     && *publication_id == pub_id
-                    && membership == &outbound_membership
+                    && *decoded_digest == origin.decoded_digest
             );
             if !matches_latest_inbound {
                 return Err(Error::State(
@@ -4224,7 +4348,7 @@ impl<'a> RecipesTagsTranslator<'a> {
     fn encode_outbound_update_recipes_inner(
         &self,
         pkt: &UpdateRecipesPacket,
-    ) -> Result<(u64, Vec<u8>, BTreeMap<Id, LocalRegistryRef>)> {
+    ) -> Result<(u64, Vec<u8>)> {
         self.with_packet_publication(|pub_id, item_tx| {
             let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
             let mut stack_budget = StackBudget::with_max_stacks(
@@ -4235,19 +4359,18 @@ impl<'a> RecipesTagsTranslator<'a> {
 
             w.write_count(pkt.recipes.len(), self.limits.max_recipes)?;
             let mut seen_ids = BTreeSet::new();
-            let mut outbound_membership = BTreeMap::new();
 
             for holder in &pkt.recipes {
-                if !seen_ids.insert(holder.id.clone()) {
+                if !seen_ids.insert(&holder.id) {
                     return Err(Error::Duplicate(format!("recipe {}", holder.id)));
                 }
-                outbound_membership.insert(holder.id.clone(), holder.serializer.clone());
-                w.write_id(&holder.id)?;
                 let serializer_server_id = self.translate_outbound(
                     REGISTRY_RECIPE_SERIALIZER,
                     &holder.serializer,
                     pub_id,
                 )?;
+                self.validate_recipe_holder_body(holder)?;
+                w.write_id(&holder.id)?;
                 w.write_varint(serializer_server_id)?;
 
                 match &holder.body {
@@ -4260,21 +4383,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                         result,
                         show_notification,
                     } => {
-                        if holder.serializer.id.as_str() != "minecraft:crafting_shaped" {
-                            return Err(Error::Invalid("serializer mismatch for CraftingShaped"));
-                        }
-                        if *width == 0
-                            || *height == 0
-                            || *width > self.limits.max_crafting_grid_dim
-                            || *height > self.limits.max_crafting_grid_dim
-                        {
-                            return Err(Error::Invalid("shaped recipe grid dimensions"));
-                        }
-                        if width.checked_mul(*height) != Some(ingredients.len()) {
-                            return Err(Error::Invalid(
-                                "shaped recipe ingredient count must equal width * height",
-                            ));
-                        }
                         w.write_string(group, self.limits.max_recipe_string_bytes)?;
                         w.write_varint(category.to_wire())?;
                         w.write_count(*width, self.limits.max_crafting_grid_dim)?;
@@ -4305,16 +4413,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                         ingredients,
                         result,
                     } => {
-                        if holder.serializer.id.as_str() != "minecraft:crafting_shapeless" {
-                            return Err(Error::Invalid(
-                                "serializer mismatch for CraftingShapeless",
-                            ));
-                        }
-                        if ingredients.is_empty() {
-                            return Err(Error::Invalid(
-                                "shapeless recipe must have at least one ingredient",
-                            ));
-                        }
                         w.write_string(group, self.limits.max_recipe_string_bytes)?;
                         w.write_varint(category.to_wire())?;
                         w.write_count(ingredients.len(), self.limits.max_shapeless_ingredients)?;
@@ -4338,7 +4436,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                         )?;
                     }
                     RecipeBody::Cooking {
-                        kind,
+                        kind: _,
                         group,
                         category,
                         ingredient,
@@ -4346,16 +4444,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                         experience_bits,
                         cooking_time,
                     } => {
-                        if holder.serializer.id.as_str() != kind.serializer_id() {
-                            return Err(Error::Invalid("serializer mismatch for Cooking recipe"));
-                        }
-                        let exp = f32::from_bits(*experience_bits);
-                        if !exp.is_finite() || exp < 0.0 {
-                            return Err(Error::Invalid("cooking experience must be finite >= 0"));
-                        }
-                        if *cooking_time < 0 {
-                            return Err(Error::Invalid("negative cooking time"));
-                        }
                         w.write_string(group, self.limits.max_recipe_string_bytes)?;
                         w.write_varint(category.to_wire())?;
                         self.encode_ingredient(
@@ -4382,9 +4470,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                         ingredient,
                         result,
                     } => {
-                        if holder.serializer.id.as_str() != "minecraft:stonecutting" {
-                            return Err(Error::Invalid("serializer mismatch for Stonecutting"));
-                        }
                         w.write_string(group, self.limits.max_recipe_string_bytes)?;
                         self.encode_ingredient(
                             ingredient,
@@ -4409,11 +4494,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                         addition,
                         result,
                     } => {
-                        if holder.serializer.id.as_str() != "minecraft:smithing_transform" {
-                            return Err(Error::Invalid(
-                                "serializer mismatch for SmithingTransform",
-                            ));
-                        }
                         self.encode_ingredient(
                             template,
                             &mut w,
@@ -4454,9 +4534,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                         base,
                         addition,
                     } => {
-                        if holder.serializer.id.as_str() != "minecraft:smithing_trim" {
-                            return Err(Error::Invalid("serializer mismatch for SmithingTrim"));
-                        }
                         self.encode_ingredient(
                             template,
                             &mut w,
@@ -4486,20 +4563,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                         )?;
                     }
                     RecipeBody::SpecialCrafting { category } => {
-                        if !is_builtin_special_crafting_serializer(holder.serializer.id.as_str()) {
-                            return Err(Error::Invalid("serializer mismatch for SpecialCrafting"));
-                        }
                         w.write_varint(category.to_wire())?;
                     }
                     RecipeBody::Custom(val) => {
-                        if is_builtin_recipe_serializer(holder.serializer.id.as_str()) {
-                            return Err(Error::Invalid(
-                                "built-in recipe serializer cannot use Custom body",
-                            ));
-                        }
-                        if val.as_bytes().len() > self.limits.max_custom_recipe_bytes {
-                            return Err(Error::Limit("custom recipe payload"));
-                        }
                         let codec = self
                             .custom_codecs
                             .recipes
@@ -4523,7 +4589,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                 }
             }
             let wire = w.finish();
-            Ok((pub_id, wire, outbound_membership))
+            Ok((pub_id, wire))
         })
     }
 

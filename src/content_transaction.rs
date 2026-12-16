@@ -1195,7 +1195,13 @@ impl PacketPathEndpoint {
         }
     }
 
+    /// Return the currently active registry table once its owning publication
+    /// has been finalized.
     pub fn active_table(&self) -> Option<&PublishedRegistryTable> {
+        self.active.as_ref().filter(|t| t.is_finalized())
+    }
+
+    pub(crate) fn raw_active_table(&self) -> Option<&PublishedRegistryTable> {
         self.active.as_ref()
     }
 

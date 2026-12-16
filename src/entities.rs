@@ -1057,7 +1057,7 @@ impl CachedEndpoint {
         self.endpoint.activate(epoch)?;
         self.active = match self.staged.take() {
             Some((staged_epoch, table)) if staged_epoch == epoch => Some(table),
-            _ => self.endpoint.active_table().cloned().map(Rc::new),
+            _ => self.endpoint.raw_active_table().cloned().map(Rc::new),
         };
         Ok(())
     }
@@ -1067,7 +1067,7 @@ impl CachedEndpoint {
         if self.staged.as_ref().is_some_and(|(e, _)| *e == epoch) {
             self.staged = None;
         }
-        self.active = self.endpoint.active_table().cloned().map(Rc::new);
+        self.active = self.endpoint.raw_active_table().cloned().map(Rc::new);
     }
 
     fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
@@ -1079,7 +1079,7 @@ impl CachedEndpoint {
         {
             self.staged = None;
         }
-        self.active = self.endpoint.active_table().cloned().map(Rc::new);
+        self.active = self.endpoint.raw_active_table().cloned().map(Rc::new);
     }
 
     fn finalize_commit(&mut self, epoch: u64) {
@@ -1091,10 +1091,10 @@ impl CachedEndpoint {
         if !self.endpoint.has_staged() || self.staged.as_ref().is_some_and(|(e, _)| *e == epoch) {
             self.staged = None;
         }
-        if self.endpoint.active_table().is_none() {
+        if self.endpoint.raw_active_table().is_none() {
             self.active = None;
         } else if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
-            self.active = self.endpoint.active_table().cloned().map(Rc::new);
+            self.active = self.endpoint.raw_active_table().cloned().map(Rc::new);
         }
     }
 
@@ -1108,14 +1108,14 @@ impl CachedEndpoint {
         {
             self.staged = None;
         }
-        if self.endpoint.active_table().is_none() {
+        if self.endpoint.raw_active_table().is_none() {
             self.active = None;
         } else if self
             .active
             .as_ref()
             .is_some_and(|t| t.epoch() == epoch && t.publication_id() == publication_id)
         {
-            self.active = self.endpoint.active_table().cloned().map(Rc::new);
+            self.active = self.endpoint.raw_active_table().cloned().map(Rc::new);
         }
     }
 

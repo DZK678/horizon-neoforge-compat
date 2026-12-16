@@ -283,7 +283,7 @@ impl ItemEndpointHandle {
             .inner
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
-        let active = guard.active_table().ok_or(Error::State(
+        let active = guard.raw_active_table().ok_or(Error::State(
             "item translator endpoint is not active or has been revoked",
         ))?;
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
@@ -312,7 +312,7 @@ impl ItemEndpointHandle {
             .inner
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
-        let active = guard.active_table().ok_or(Error::State(
+        let active = guard.raw_active_table().ok_or(Error::State(
             "item translator endpoint is not active or has been revoked",
         ))?;
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
@@ -350,7 +350,7 @@ impl ItemEndpointHandle {
             .inner
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
-        let Some(active) = guard.active_table() else {
+        let Some(active) = guard.raw_active_table() else {
             return Ok(None);
         };
         if !active.is_valid_for(expected_epoch, expected_lifetime) {
@@ -1899,14 +1899,17 @@ enum TranslationBacking<'a> {
 ///
 /// # Single-Publication Pinning & Migration Contract
 /// All required endpoints (`minecraft:item` and `minecraft:data_component_type`
-/// in both `Inbound` and `Outbound` directions) and any optional auxiliary
-/// endpoints consulted during translation MUST be committed together in a
-/// single [`crate::content_transaction::ContentTransactionHost`] publication.
-/// A symmetric endpoint set split across independently committed hosts—even
-/// when all hosts are finalized and share identical `epoch`, `lifetime`, and
-/// mappings—is intentionally refused with [`Error::State`]. Embeddings using
-/// split bindings must publish the required tables together in one commit and
-/// construct (or rebind) the translator against that unified publication.
+/// in both `Inbound` and `Outbound` directions) and any declared optional
+/// auxiliary endpoints that are active MUST be committed together in a single
+/// [`crate::content_transaction::ContentTransactionHost`] publication.
+/// (Omitted optional auxiliary pairs may remain symmetrically inactive, while
+/// any active mismatched or partially active declared auxiliary pair fails
+/// closed.) A symmetric endpoint set split across independently committed
+/// hosts—even when all hosts are finalized and share identical `epoch`,
+/// `lifetime`, and mappings—is intentionally refused with [`Error::State`].
+/// Embeddings using split bindings must publish the bindings together in one
+/// commit and construct (or rebind) the translator against that unified
+/// publication.
 pub struct ItemSemanticTranslator<'a> {
     epoch: u64,
     lifetime: ContentLifetime,
@@ -1926,14 +1929,15 @@ impl<'a> ItemSemanticTranslator<'a> {
     /// `minecraft:mob_effect`, `minecraft:attribute`, or modded registries) must
     /// also be symmetric (`Inbound` and `Outbound`) if provided.
     ///
-    /// All required (and consulted optional) endpoints must be finalized under
-    /// the same atomic publication (`publication_id`); endpoints split across
-    /// independently committed hosts are rejected at pin/lookup time with
-    /// [`Error::State`]. If any required endpoint is already active at
-    /// construction time, live readiness and publication alignment are checked
-    /// eagerly, so embeddings preparing a successor translator for fresh
-    /// labels should construct it while endpoints are cleanly idle after
-    /// teardown or after the successor commits.
+    /// All required endpoints (and every active declared optional auxiliary
+    /// pair) must be finalized under the same atomic publication
+    /// (`publication_id`); endpoints split across independently committed hosts
+    /// are rejected at pin/lookup time with [`Error::State`]. If any required
+    /// endpoint is already active at construction time, live readiness and
+    /// publication alignment across all required and declared auxiliary
+    /// endpoints are checked eagerly, so embeddings preparing a successor
+    /// translator for fresh labels should construct it while endpoints are
+    /// cleanly idle after teardown or after the successor commits.
     pub fn from_endpoints(
         epoch: u64,
         lifetime: ContentLifetime,
@@ -2410,7 +2414,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         Ok(w.finish())
     }
 
-    pub(crate) fn decode_optional_stack(
+    fn decode_optional_stack(
         &self,
         r: &mut ComponentWireReader<'_>,
         depth: usize,
@@ -2471,7 +2475,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         Ok(NonEmptyItemStack { count, item, patch })
     }
 
-    pub(crate) fn encode_optional_stack(
+    fn encode_optional_stack(
         &self,
         stack: &ItemStack,
         w: &mut ComponentWireWriter,
@@ -3697,7 +3701,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         }
     }
 
-    pub(crate) fn decode_sound_event_holder(
+    fn decode_sound_event_holder(
         &self,
         r: &mut ComponentWireReader<'_>,
     ) -> Result<HolderOrInline<InlineSoundEvent>> {
@@ -3715,7 +3719,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         })
     }
 
-    pub(crate) fn encode_sound_event_holder(
+    fn encode_sound_event_holder(
         &self,
         holder: &HolderOrInline<InlineSoundEvent>,
         w: &mut ComponentWireWriter,

@@ -118,9 +118,9 @@ and cross-registry isolation across the shared content-transaction substrate:
 
 - **`src/content_transaction.rs`**:
   - Adds unique monotonic `publication_id` and `is_finalized()` gating to
-    `PublishedRegistryTable` and `PublishedContentSnapshot` (unfinalized tables
-    remain invisible to live packet-path lookups until post-activation
-    verification completes).
+    `PublishedRegistryTable`, `PublishedContentSnapshot`, and
+    `PacketPathEndpoint::active_table()` (unfinalized tables remain invisible to
+    live packet-path lookups until post-activation verification completes).
   - **Breaking trait contract (`ContentPacketPathConsumer`)**: adds required
     `rollback_publication`, `finalize_commit`, `revoke_publication`, and
     `verify_finalized` methods with no default body so exclusive vs. shared

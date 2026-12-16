@@ -9239,28 +9239,34 @@ fn interleaved_same_epoch_rollback_splices_exact_publication_predecessor() {
         item_ep.rollback(2);
         blk_ep.rollback(2);
 
-        assert_eq!(
-            item_ep.active_table().unwrap().publication_id(),
-            tbl_item_40.publication_id()
-        );
+        assert!(item_ep.active_table().is_none());
+        if finalize_40 {
+            assert!(item_ep
+                .verify_finalized(4, tbl_item_40.publication_id())
+                .is_ok());
+        } else {
+            assert!(item_ep
+                .verify_activated(4, tbl_item_40.publication_id())
+                .is_ok());
+        }
         assert_eq!(blk_ep.active_epoch(), Some(4));
 
         // Rolling back epoch 4 must restore (3, pub_30), never rolled-back (2, pub_21).
         item_ep.rollback(4);
         blk_ep.rollback(4);
-        assert_eq!(
-            item_ep.active_table().unwrap().publication_id(),
-            tbl_item_30.publication_id()
-        );
+        assert!(item_ep.active_table().is_none());
+        assert!(item_ep
+            .verify_finalized(3, tbl_item_30.publication_id())
+            .is_ok());
         assert_eq!(blk_ep.active_epoch(), Some(3));
 
         // Rolling back epoch 3 must restore earlier (2, pub_20), not self-loop to (3, pub_30).
         item_ep.rollback(3);
         blk_ep.rollback(3);
-        assert_eq!(
-            item_ep.active_table().unwrap().publication_id(),
-            tbl_item_20.publication_id()
-        );
+        assert!(item_ep.active_table().is_none());
+        assert!(item_ep
+            .verify_finalized(2, tbl_item_20.publication_id())
+            .is_ok());
         assert_eq!(blk_ep.active_epoch(), Some(2));
 
         // Rolling back remaining epoch 2 must restore finalized incumbent (1, pub_10).
@@ -9508,20 +9514,24 @@ fn same_epoch_older_publication_rollback_preserves_active_publication() {
         // active MUST NOT match `active` by epoch alone; `(2, pub_21)` must stay installed.
         item_ep.rollback_publication(2, tbl_item_20.publication_id());
         blk_ep.rollback_publication(2, tbl_blk_20.publication_id());
-        assert_eq!(
-            item_ep.active_table().unwrap().publication_id(),
-            tbl_item_21.publication_id()
-        );
+        assert!(item_ep
+            .verify_activated(2, tbl_item_21.publication_id())
+            .is_ok());
         assert!(blk_ep
             .verify_activated(2, tbl_blk_21.publication_id())
             .is_ok());
         if finalize_21 {
+            assert_eq!(
+                item_ep.active_table().unwrap().publication_id(),
+                tbl_item_21.publication_id()
+            );
             assert!(item_ep.translate_inbound(2, &lifetime, 21).is_ok());
             assert_eq!(active_block_identity(&blk_ep), (2, 21));
             assert!(blk_ep
                 .with_consumer(|c| c.translate_state_inbound(2, &lifetime, 0))
                 .is_ok());
         } else {
+            assert!(item_ep.active_table().is_none());
             assert!(blk_ep
                 .with_consumer(|c| Ok(c.active_table().is_none()))
                 .unwrap());
@@ -9599,4 +9609,616 @@ fn same_epoch_older_publication_rollback_preserves_active_publication() {
     assert_eq!(blk_ep.active_epoch(), None);
     assert!(item_ep.verify_clean_state().is_ok());
     assert!(blk_ep.verify_clean_state().is_ok());
+}
+
+#[test]
+fn review_regressions_active_table_gating_partial_core_and_local_recipe_body_invariants() {
+    use horizon_neoforge_compat::content_transaction::PublishedRegistryTable;
+
+    // Helper consumer allowing controlled unfinalized vs finalized table capture.
+    struct HoldFinalization {
+        inner: PacketPathEndpoint,
+        captured: std::sync::Arc<std::sync::Mutex<Option<PublishedRegistryTable>>>,
+        allow_finalize: bool,
+    }
+    impl ContentPacketPathConsumer for HoldFinalization {
+        fn path(&self) -> &PacketPath {
+            self.inner.path()
+        }
+        fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+            *self.captured.lock().unwrap() = Some(table.clone());
+            self.inner.stage(epoch, table)
+        }
+        fn activate(&mut self, epoch: u64) -> Result<()> {
+            self.inner.activate(epoch)
+        }
+        fn rollback(&mut self, epoch: u64) {
+            self.inner.rollback(epoch);
+        }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+        }
+        fn finalize_commit(&mut self, epoch: u64) {
+            self.inner.finalize_commit(epoch);
+        }
+        fn revoke_epoch(&mut self, epoch: u64) {
+            self.inner.revoke_epoch(epoch);
+        }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+        }
+        fn active_epoch(&self) -> Option<u64> {
+            self.inner.active_epoch()
+        }
+        fn has_staged(&self) -> bool {
+            self.inner.has_staged()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            if self.allow_finalize {
+                self.inner.verify_finalized(epoch, publication_id)
+            } else {
+                Err(Error::State("withheld finalization for test"))
+            }
+        }
+    }
+
+    // --- 1. PacketPathEndpoint::active_table() hides unfinalized tables and
+    //        active_publication_id_if_active rejects unfinalized auxiliary endpoints ---
+    let mut h_main = build_harness(1);
+    commit_epoch(&mut h_main, 1, 100);
+    let lifetime = h_main.lifetime.clone();
+
+    let aux_blk_in = PacketPath::new(
+        make_domain(REGISTRY_BLOCK),
+        PacketDirection::Inbound,
+        "horizon:aux_unfin_blk_in",
+    )
+    .unwrap();
+    let aux_blk_out = PacketPath::new(
+        make_domain(REGISTRY_BLOCK),
+        PacketDirection::Outbound,
+        "horizon:aux_unfin_blk_out",
+    )
+    .unwrap();
+    let aux_snd_in = PacketPath::new(
+        make_domain(REGISTRY_SOUND_EVENT),
+        PacketDirection::Inbound,
+        "horizon:aux_unfin_snd_in",
+    )
+    .unwrap();
+    let aux_snd_out = PacketPath::new(
+        make_domain(REGISTRY_SOUND_EVENT),
+        PacketDirection::Outbound,
+        "horizon:aux_unfin_snd_out",
+    )
+    .unwrap();
+
+    let inv_aux = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![
+            SupportedRegistrySpec::new(
+                make_domain(REGISTRY_BLOCK),
+                true,
+                vec![aux_blk_in.clone(), aux_blk_out.clone()],
+                vec![entry_spec("minecraft:stone", 1, 11)],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+            SupportedRegistrySpec::new(
+                make_domain(REGISTRY_SOUND_EVENT),
+                true,
+                vec![aux_snd_in.clone(), aux_snd_out.clone()],
+                vec![entry_spec("minecraft:entity.villager.yes", 500, 22)],
+                AliasPolicy::RejectAll,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let cap_blk = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let cap_snd = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut mint_host = ContentTransactionHost::new(
+        inv_aux,
+        vec![
+            Box::new(HoldFinalization {
+                inner: PacketPathEndpoint::new(aux_blk_in.clone()),
+                captured: std::sync::Arc::clone(&cap_blk),
+                allow_finalize: false,
+            }),
+            Box::new(PacketPathEndpoint::new(aux_blk_out.clone())),
+            Box::new(HoldFinalization {
+                inner: PacketPathEndpoint::new(aux_snd_in.clone()),
+                captured: std::sync::Arc::clone(&cap_snd),
+                allow_finalize: false,
+            }),
+            Box::new(PacketPathEndpoint::new(aux_snd_out.clone())),
+        ],
+    )
+    .unwrap();
+    let aux_snaps = BTreeMap::from([
+        (
+            id(REGISTRY_BLOCK),
+            Snapshot {
+                registry: id(REGISTRY_BLOCK),
+                ids: BTreeMap::from([(10, id("minecraft:stone"))]),
+                aliases: BTreeMap::new(),
+            },
+        ),
+        (
+            id(REGISTRY_SOUND_EVENT),
+            Snapshot {
+                registry: id(REGISTRY_SOUND_EVENT),
+                ids: BTreeMap::from([(50, id("minecraft:entity.villager.yes"))]),
+                aliases: BTreeMap::new(),
+            },
+        ),
+    ]);
+    let batch = mint_host.validate_content(1, &aux_snaps).unwrap();
+    assert!(mint_host.commit_atomically(1, batch).is_err());
+    let unfin_blk_tbl = cap_blk.lock().unwrap().take().unwrap();
+    let unfin_snd_tbl = cap_snd.lock().unwrap().take().unwrap();
+
+    let mut unfin_blk_ep = PacketPathEndpoint::new(aux_blk_in.clone());
+    unfin_blk_ep.stage(1, &unfin_blk_tbl).unwrap();
+    unfin_blk_ep.activate(1).unwrap();
+    assert!(unfin_blk_ep.active_table().is_none());
+    assert!(unfin_blk_ep
+        .verify_activated(1, unfin_blk_tbl.publication_id())
+        .is_ok());
+
+    let unfin_blk_handle = ItemEndpointHandle::new(aux_blk_in.clone());
+    {
+        let mut boxed: Box<dyn ContentPacketPathConsumer> = Box::new(unfin_blk_handle.clone());
+        boxed.stage(1, &unfin_blk_tbl).unwrap();
+        boxed.activate(1).unwrap();
+    }
+    let mut item_handles_with_unfin_aux = h_main.item_handles.clone();
+    item_handles_with_unfin_aux.push(unfin_blk_handle);
+    item_handles_with_unfin_aux.push(ItemEndpointHandle::new(aux_blk_out));
+    assert!(matches!(
+        ItemSemanticTranslator::from_endpoints(
+            1,
+            lifetime.clone(),
+            ItemCodecLimits::default(),
+            item_handles_with_unfin_aux,
+            CustomComponentRegistry::new(),
+        ),
+        Err(Error::State(_))
+    ));
+
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        ItemCodecLimits::default(),
+        h_main.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+
+    let unfin_snd_handle = RecipesTagsEndpointHandle::new(aux_snd_in);
+    let unfin_snd_reader = unfin_snd_handle.reader();
+    {
+        let mut boxed: Box<dyn ContentPacketPathConsumer> = Box::new(unfin_snd_handle);
+        boxed.stage(1, &unfin_snd_tbl).unwrap();
+        boxed.activate(1).unwrap();
+    }
+    let mut rt_with_unfin_aux: Vec<RecipesTagsEndpointReader> = h_main
+        .rt_handles
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.path().registry_id().unwrap().as_str(),
+                REGISTRY_RECIPE_TYPE | REGISTRY_RECIPE_SERIALIZER | REGISTRY_MENU
+            )
+        })
+        .cloned()
+        .collect();
+    rt_with_unfin_aux.push(unfin_snd_reader);
+    rt_with_unfin_aux.push(RecipesTagsEndpointHandle::new(aux_snd_out).reader());
+    assert!(matches!(
+        RecipesTagsTranslator::from_endpoints(
+            1,
+            lifetime.clone(),
+            RecipesTagsLimits::default(),
+            &item_tx,
+            None,
+            rt_with_unfin_aux,
+            RecipesTagsCustomCodecs::default(),
+        ),
+        Err(Error::State(_))
+    ));
+
+    // --- 2. RecipesTagsTranslator::core_endpoints_active() uses .any() / || so
+    //        partially active core endpoints fail fast on from_endpoints & rebind_epoch ---
+    let mut h_idle = build_harness(2);
+    let h_partial_core = build_harness(2);
+    let item_idle_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h_idle.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h_idle.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_rebind_src = RecipesTagsTranslator::from_endpoints(
+        1,
+        h_idle.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_idle_tx,
+        None,
+        h_idle.rt_handles.clone(),
+        RecipesTagsCustomCodecs::default(),
+    )
+    .unwrap();
+
+    // Activate all of h_idle EXCEPT leave h_partial_core cleanly idle; mix 1 active
+    // core endpoint from committed h_main with 5 cleanly idle core endpoints.
+    commit_epoch(&mut h_idle, 1, 100);
+    let partial_core_only: Vec<RecipesTagsEndpointReader> = [
+        recipe_type_inbound_path().unwrap(),
+        recipe_type_outbound_path().unwrap(),
+        recipe_serializer_inbound_path().unwrap(),
+        recipe_serializer_outbound_path().unwrap(),
+        menu_type_inbound_path().unwrap(),
+        menu_type_outbound_path().unwrap(),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(idx, p)| {
+        let src = if idx == 0 {
+            &h_main.rt_handles
+        } else {
+            &h_partial_core.rt_handles
+        };
+        src.iter().find(|r| r.path() == &p).unwrap().clone()
+    })
+    .collect();
+    assert!(matches!(
+        RecipesTagsTranslator::from_endpoints(
+            1,
+            lifetime.clone(),
+            RecipesTagsLimits::default(),
+            &item_tx,
+            None,
+            partial_core_only,
+            RecipesTagsCustomCodecs::default(),
+        ),
+        Err(Error::State(_))
+    ));
+
+    // Also test rebind_epoch failing fast when a single core endpoint is active in a host.
+    let single_core_path = recipe_type_inbound_path().unwrap();
+    let single_core_out_path = recipe_type_outbound_path().unwrap();
+    let single_core_inv = SupportedContentInventory::new(
+        lifetime.clone(),
+        ContentTransactionLimits::default(),
+        vec![SupportedRegistrySpec::new(
+            make_domain(REGISTRY_RECIPE_TYPE),
+            true,
+            vec![single_core_path.clone(), single_core_out_path.clone()],
+            vec![entry_spec("minecraft:crafting", 50, 5001)],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap()],
+    )
+    .unwrap();
+    let single_core_ep = RecipesTagsEndpointHandle::new(single_core_path);
+    let single_core_reader = single_core_ep.reader();
+    let mut single_core_host = ContentTransactionHost::new(
+        single_core_inv,
+        vec![
+            Box::new(single_core_ep),
+            Box::new(PacketPathEndpoint::new(single_core_out_path)),
+        ],
+    )
+    .unwrap();
+    let idle_for_rebind = build_harness(1);
+    let item_tx_for_rebind = ItemSemanticTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        ItemCodecLimits::default(),
+        idle_for_rebind.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let idle_core_handles: Vec<RecipesTagsEndpointReader> = [
+        (0, single_core_reader),
+        (
+            1,
+            idle_for_rebind
+                .rt_handles
+                .iter()
+                .find(|r| r.path() == &recipe_type_outbound_path().unwrap())
+                .unwrap()
+                .clone(),
+        ),
+        (
+            2,
+            idle_for_rebind
+                .rt_handles
+                .iter()
+                .find(|r| r.path() == &recipe_serializer_inbound_path().unwrap())
+                .unwrap()
+                .clone(),
+        ),
+        (
+            3,
+            idle_for_rebind
+                .rt_handles
+                .iter()
+                .find(|r| r.path() == &recipe_serializer_outbound_path().unwrap())
+                .unwrap()
+                .clone(),
+        ),
+        (
+            4,
+            idle_for_rebind
+                .rt_handles
+                .iter()
+                .find(|r| r.path() == &menu_type_inbound_path().unwrap())
+                .unwrap()
+                .clone(),
+        ),
+        (
+            5,
+            idle_for_rebind
+                .rt_handles
+                .iter()
+                .find(|r| r.path() == &menu_type_outbound_path().unwrap())
+                .unwrap()
+                .clone(),
+        ),
+    ]
+    .into_iter()
+    .map(|(_, r)| r)
+    .collect();
+    // Construct cleanly while all core endpoints are idle (including `rt_rebind_src` sanity check).
+    assert!(rt_rebind_src
+        .rebind_epoch(2, h_idle.lifetime.clone(), &item_idle_tx, None)
+        .is_err()); // different epoch while all 6 h_idle core endpoints are committed at epoch 1
+    let rebindable = RecipesTagsTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx_for_rebind,
+        None,
+        idle_core_handles,
+        RecipesTagsCustomCodecs::default(),
+    )
+    .unwrap();
+    // Now commit ONLY that single core endpoint at epoch 1 while the other 5 remain idle.
+    let single_batch = single_core_host
+        .validate_content(
+            1,
+            &BTreeMap::from([(
+                id(REGISTRY_RECIPE_TYPE),
+                Snapshot {
+                    registry: id(REGISTRY_RECIPE_TYPE),
+                    ids: BTreeMap::from([(77, id("minecraft:crafting"))]),
+                    aliases: BTreeMap::new(),
+                },
+            )]),
+        )
+        .unwrap();
+    single_core_host.commit_atomically(1, single_batch).unwrap();
+    assert!(matches!(
+        rebindable.rebind_epoch(1, lifetime.clone(), &item_tx_for_rebind, None),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        rebindable.rebind_epoch(1, lifetime.clone(), &item_tx, None),
+        Err(Error::State(_))
+    ));
+
+    // --- 3. build_local_recipe_index() enforces recipe body & ingredient invariants ---
+    let tight_limits = RecipesTagsLimits {
+        max_crafting_grid_dim: 2,
+        max_shapeless_ingredients: 2,
+        max_ingredient_items: 1,
+        max_recipe_string_bytes: 4,
+        ..Default::default()
+    };
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        lifetime.clone(),
+        tight_limits,
+        &item_tx,
+        None,
+        h_main.rt_handles.clone(),
+        custom_codecs(),
+    )
+    .unwrap();
+    let stick = NonEmptyItemStack {
+        count: 1,
+        item: lref("minecraft:stick", 12),
+        patch: DataComponentPatch::default(),
+    };
+    let valid_ing = Ingredient::Vanilla(vec![stick.clone()]);
+
+    let invalid_cases = vec![
+        RecipeHolder {
+            id: id("test:zero_width"),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                width: 0,
+                height: 1,
+                ingredients: vec![],
+                result: stick.clone(),
+                show_notification: false,
+            },
+        },
+        RecipeHolder {
+            id: id("test:grid_mismatch"),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                width: 2,
+                height: 2,
+                ingredients: vec![valid_ing.clone(); 3],
+                result: stick.clone(),
+                show_notification: false,
+            },
+        },
+        RecipeHolder {
+            id: id("test:grid_over_max"),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                width: 3,
+                height: 1,
+                ingredients: vec![valid_ing.clone(); 3],
+                result: stick.clone(),
+                show_notification: false,
+            },
+        },
+        RecipeHolder {
+            id: id("test:empty_shapeless"),
+            serializer: lref("minecraft:crafting_shapeless", 101),
+            body: RecipeBody::CraftingShapeless {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                ingredients: vec![],
+                result: stick.clone(),
+            },
+        },
+        RecipeHolder {
+            id: id("test:neg_exp"),
+            serializer: lref("minecraft:smelting", 116),
+            body: RecipeBody::Cooking {
+                kind: CookingRecipeKind::Smelting,
+                group: String::new(),
+                category: CookingBookCategory::Misc,
+                ingredient: valid_ing.clone(),
+                result: stick.clone(),
+                experience_bits: (-0.5f32).to_bits(),
+                cooking_time: 100,
+            },
+        },
+        RecipeHolder {
+            id: id("test:nan_exp"),
+            serializer: lref("minecraft:smelting", 116),
+            body: RecipeBody::Cooking {
+                kind: CookingRecipeKind::Smelting,
+                group: String::new(),
+                category: CookingBookCategory::Misc,
+                ingredient: valid_ing.clone(),
+                result: stick.clone(),
+                experience_bits: f32::NAN.to_bits(),
+                cooking_time: 100,
+            },
+        },
+        RecipeHolder {
+            id: id("test:neg_cook_time"),
+            serializer: lref("minecraft:smelting", 116),
+            body: RecipeBody::Cooking {
+                kind: CookingRecipeKind::Smelting,
+                group: String::new(),
+                category: CookingBookCategory::Misc,
+                ingredient: valid_ing.clone(),
+                result: stick.clone(),
+                experience_bits: 0.5f32.to_bits(),
+                cooking_time: -1,
+            },
+        },
+    ];
+    for holder in invalid_cases {
+        let pkt = UpdateRecipesPacket::new(vec![holder]);
+        assert!(matches!(
+            rt_tx.build_local_recipe_index(&pkt),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    let limit_cases = vec![
+        RecipeHolder {
+            id: id("test:shapeless_over_limit"),
+            serializer: lref("minecraft:crafting_shapeless", 101),
+            body: RecipeBody::CraftingShapeless {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                ingredients: vec![valid_ing.clone(); 3],
+                result: stick.clone(),
+            },
+        },
+        RecipeHolder {
+            id: id("test:group_over_limit"),
+            serializer: lref("minecraft:stonecutting", 120),
+            body: RecipeBody::Stonecutting {
+                group: "toolong".into(),
+                ingredient: valid_ing,
+                result: stick.clone(),
+            },
+        },
+        RecipeHolder {
+            id: id("test:ing_items_over_limit"),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                width: 1,
+                height: 1,
+                ingredients: vec![Ingredient::Vanilla(vec![stick.clone(), stick.clone()])],
+                result: stick.clone(),
+                show_notification: false,
+            },
+        },
+    ];
+    for holder in limit_cases {
+        let pkt = UpdateRecipesPacket::new(vec![holder]);
+        assert!(matches!(
+            rt_tx.build_local_recipe_index(&pkt),
+            Err(Error::Limit(_))
+        ));
+    }
+
+    let unreg_custom_ing_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("test:unreg_ing"),
+        serializer: lref("minecraft:crafting_shapeless", 101),
+        body: RecipeBody::CraftingShapeless {
+            group: String::new(),
+            category: CraftingBookCategory::Misc,
+            ingredients: vec![Ingredient::Custom {
+                serializer: lref("unregistered:bad_ingredient", 301),
+                payload: CustomIngredientValue::new(vec![0]).unwrap(),
+            }],
+            result: stick.clone(),
+        },
+    }]);
+    assert!(matches!(
+        rt_tx.build_local_recipe_index(&unreg_custom_ing_pkt),
+        Err(Error::UnsupportedTask(_))
+    ));
+
+    let valid_pkt = UpdateRecipesPacket::new(vec![
+        RecipeHolder {
+            id: id("test:ok_shaped"),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: "ok".into(),
+                category: CraftingBookCategory::Misc,
+                width: 1,
+                height: 1,
+                ingredients: vec![Ingredient::Custom {
+                    serializer: lref("neoforge:tag_intersection", 300),
+                    payload: CustomIngredientValue::new(13u32.to_be_bytes().to_vec()).unwrap(),
+                }],
+                result: stick,
+                show_notification: true,
+            },
+        },
+        RecipeHolder {
+            id: id("test:ok_special"),
+            serializer: lref("minecraft:crafting_special_armordye", 102),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Equipment,
+            },
+        },
+    ]);
+    assert!(rt_tx.build_local_recipe_index(&valid_pkt).is_ok());
+    assert!(rt_tx.encode_outbound_update_recipes(&valid_pkt).is_ok());
 }
