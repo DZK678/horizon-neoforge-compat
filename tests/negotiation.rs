@@ -59,12 +59,7 @@ fn server_query_empty_is_not_server_offer() {
     n.on_setup(vec![selected()]).unwrap();
     assert_eq!(n.state(), State::Configuring);
     n.receive_configuration(&id("test:task"), &[]).unwrap();
-    // GOAL.md step 7 preserves the selector's tip finish edit. This is
-    // deliberately distinct from the production Loader/engine boundary.
-    assert!(n.finish_configuration().is_ok());
-    assert_eq!(n.state(), State::Play);
-    assert_eq!(n.accepted().len(), 1);
-    assert!(n.receive_configuration(&id("test:task"), &[]).is_err());
+    assert!(n.finish_configuration().is_err());
     assert_eq!(n.state(), State::Failed);
     assert!(n.accepted().is_empty());
 }

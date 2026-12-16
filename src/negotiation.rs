@@ -240,12 +240,9 @@ impl Negotiation {
     }
     /// No build of this channel selector can authorize play by itself.
     pub fn finish_configuration(&mut self) -> Result<()> {
-        let result = if self.state == State::Configuring {
-            self.state = State::Play;
-            Ok(())
-        } else {
-            Err(Error::State("finish outside configuration"))
-        };
+        let result = Err(Error::UnsupportedTask(
+            "host task/semantic-registry barrier is not integrated".into(),
+        ));
         self.poison(result)
     }
     /// Test profile ONLY (`test-profile` Cargo feature): the caller (the
