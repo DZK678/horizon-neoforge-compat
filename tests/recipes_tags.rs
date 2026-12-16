@@ -9892,97 +9892,58 @@ fn review_regressions_active_table_gating_partial_core_and_local_recipe_body_inv
                 partial_core_only,
                 RecipesTagsCustomCodecs::default(),
             ),
-            Err(Error::State(_))
+            Err(Error::State(
+                "recipes/tags endpoint is not active or has been revoked"
+            ))
         ));
 
-        // Rebind: construct while all 6 core endpoints are idle, then activate ONLY
-        // the `active_idx` core endpoint (0 = inbound-only, 1 = outbound-only).
-        let single_core_in_path = recipe_type_inbound_path().unwrap();
-        let single_core_out_path = recipe_type_outbound_path().unwrap();
-        let single_core_inv = SupportedContentInventory::new(
-            lifetime.clone(),
-            ContentTransactionLimits::default(),
-            vec![SupportedRegistrySpec::new(
-                make_domain(REGISTRY_RECIPE_TYPE),
-                true,
-                vec![single_core_in_path.clone(), single_core_out_path.clone()],
-                vec![entry_spec("minecraft:crafting", 50, 5001)],
-                AliasPolicy::RejectAll,
-            )
-            .unwrap()],
-        )
-        .unwrap();
-        let single_core_in_ep = RecipesTagsEndpointHandle::new(single_core_in_path);
-        let single_core_out_ep = RecipesTagsEndpointHandle::new(single_core_out_path);
-        let single_reader = if active_idx == 0 {
-            single_core_in_ep.reader()
-        } else {
-            single_core_out_ep.reader()
-        };
-        let mut single_core_host = ContentTransactionHost::new(
-            single_core_inv,
-            vec![Box::new(single_core_in_ep), Box::new(single_core_out_ep)],
-        )
-        .unwrap();
-
-        let idle_for_rebind = build_harness(1);
-        let item_tx_for_rebind = ItemSemanticTranslator::from_endpoints(
+        // Rebind: construct while all 6 core endpoints are idle, then commit a
+        // single harness so `item_rebind_ready` and ONLY the `active_idx` core
+        // endpoint (0 = inbound-only, 1 = outbound-only) share the exact same
+        // finalized publication at epoch 1 while the other 5 core readers stay
+        // cleanly idle.
+        let mut h_rebind = build_harness(10 + active_idx as u64);
+        let h_rebind_idle = build_harness(20 + active_idx as u64);
+        let item_rebind_tx = ItemSemanticTranslator::from_endpoints(
             1,
-            lifetime.clone(),
+            h_rebind.lifetime.clone(),
             ItemCodecLimits::default(),
-            idle_for_rebind.item_handles.clone(),
+            h_rebind.item_handles.clone(),
             CustomComponentRegistry::new(),
         )
         .unwrap();
-        let idle_core_handles: Vec<RecipesTagsEndpointReader> = core_paths
+        let rebind_core_handles: Vec<RecipesTagsEndpointReader> = core_paths
             .iter()
             .enumerate()
             .map(|(idx, p)| {
-                if idx == active_idx {
-                    single_reader.clone()
+                let src = if idx == active_idx {
+                    &h_rebind.rt_handles
                 } else {
-                    idle_for_rebind
-                        .rt_handles
-                        .iter()
-                        .find(|r| r.path() == p)
-                        .unwrap()
-                        .clone()
-                }
+                    &h_rebind_idle.rt_handles
+                };
+                src.iter().find(|r| r.path() == p).unwrap().clone()
             })
             .collect();
         let rebindable = RecipesTagsTranslator::from_endpoints(
             1,
-            lifetime.clone(),
+            h_rebind.lifetime.clone(),
             RecipesTagsLimits::default(),
-            &item_tx_for_rebind,
+            &item_rebind_tx,
             None,
-            idle_core_handles,
+            rebind_core_handles,
             RecipesTagsCustomCodecs::default(),
         )
         .unwrap();
 
-        let single_batch = single_core_host
-            .validate_content(
-                1,
-                &BTreeMap::from([(
-                    id(REGISTRY_RECIPE_TYPE),
-                    Snapshot {
-                        registry: id(REGISTRY_RECIPE_TYPE),
-                        ids: BTreeMap::from([(77, id("minecraft:crafting"))]),
-                        aliases: BTreeMap::new(),
-                    },
-                )]),
-            )
+        commit_epoch(&mut h_rebind, 1, 0);
+        let item_rebind_ready = item_rebind_tx
+            .rebind_epoch(1, h_rebind.lifetime.clone())
             .unwrap();
-        single_core_host.commit_atomically(1, single_batch).unwrap();
-
         assert!(matches!(
-            rebindable.rebind_epoch(1, lifetime.clone(), &item_tx_for_rebind, None),
-            Err(Error::State(_))
-        ));
-        assert!(matches!(
-            rebindable.rebind_epoch(1, lifetime.clone(), &item_tx, None),
-            Err(Error::State(_))
+            rebindable.rebind_epoch(1, h_rebind.lifetime.clone(), &item_rebind_ready, None),
+            Err(Error::State(
+                "recipes/tags endpoint is not active or has been revoked"
+            ))
         ));
     }
 
@@ -10318,6 +10279,65 @@ fn review_regressions_active_table_gating_partial_core_and_local_recipe_body_inv
     assert!(matches!(
         rt_tx.build_local_recipe_index(&unreg_custom_ing_pkt),
         Err(Error::UnsupportedTask(_))
+    ));
+
+    let mut deep_nbt_list = ItemNbt::List {
+        element_type: 1,
+        values: vec![ItemNbt::Byte(1)],
+    };
+    for _ in 0..(horizon_neoforge_compat::items::MAX_NBT_DEPTH + 10) {
+        deep_nbt_list = ItemNbt::List {
+            element_type: 9,
+            values: vec![deep_nbt_list],
+        };
+    }
+    let deep_nbt_stick = NonEmptyItemStack {
+        count: 1,
+        item: lref("minecraft:stick", 12),
+        patch: DataComponentPatch {
+            added: vec![DataComponentEntry {
+                component_type: lref("minecraft:custom_name", 21),
+                value: DataComponentValue::CustomName(ItemNbt::Compound(vec![(
+                    ItemNbtString::from_utf8("extra").unwrap(),
+                    deep_nbt_list,
+                )])),
+            }],
+            removed: vec![],
+        },
+    };
+    let bad_dim_deep_nbt_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("test:bad_dim_deep_nbt"),
+        serializer: lref("minecraft:crafting_shaped", 100),
+        body: RecipeBody::CraftingShaped {
+            group: String::new(),
+            category: CraftingBookCategory::Misc,
+            width: 0,
+            height: 1,
+            ingredients: vec![],
+            result: deep_nbt_stick.clone(),
+            show_notification: false,
+        },
+    }]);
+    assert!(matches!(
+        rt_tx.build_local_recipe_index(&bad_dim_deep_nbt_pkt),
+        Err(Error::Invalid("shaped recipe grid dimensions"))
+    ));
+    let valid_dim_deep_nbt_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("test:valid_dim_deep_nbt"),
+        serializer: lref("minecraft:crafting_shaped", 100),
+        body: RecipeBody::CraftingShaped {
+            group: String::new(),
+            category: CraftingBookCategory::Misc,
+            width: 1,
+            height: 1,
+            ingredients: vec![Ingredient::Vanilla(vec![stick.clone()])],
+            result: deep_nbt_stick,
+            show_notification: false,
+        },
+    }]);
+    assert!(matches!(
+        rt_tx.build_local_recipe_index(&valid_dim_deep_nbt_pkt),
+        Err(Error::Limit("item NBT depth"))
     ));
 
     // Rejected builds above MUST leave `baseline_idx` active and usable.

@@ -3549,8 +3549,16 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// match the latest outbound-encoded recipe set on this publication, and
     /// advances the translator's recipe update sequence so earlier decoded
     /// packets or indexes cannot be reused.
+    ///
+    /// Because validation runs the outbound encoder (invoking any registered
+    /// custom recipe, ingredient, and data-component codecs) and discards the
+    /// resulting wire bytes, separately calling
+    /// [`Self::encode_outbound_update_recipes`] on the same packet invokes
+    /// those codecs again. Callers that need both the encoded wire bytes and
+    /// the active [`RecipeIndex`] should use
+    /// [`Self::encode_outbound_update_recipes_and_index`].
     pub fn build_local_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
-        let active_pub = self.verify_active_publication()?;
+        let _active_pub = self.verify_active_publication()?;
         if pkt.decoded_origin.is_some() {
             return Err(Error::State(
                 "decoded UpdateRecipesPacket must be indexed via build_recipe_index on its originating publication",
@@ -3559,15 +3567,22 @@ impl<'a> RecipesTagsTranslator<'a> {
         if pkt.recipes.len() > self.limits.max_recipes {
             return Err(Error::Limit("recipes"));
         }
-        let local_digest = recipe_set_sha256(&pkt.recipes);
         {
             let state = self
                 .recipe_index_state
                 .lock()
                 .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-            Self::check_local_recipe_update_state(&state, active_pub, local_digest)?;
+            if matches!(
+                &state.latest_update,
+                Some(LatestRecipeUpdate::Inbound { .. })
+            ) {
+                return Err(Error::State(
+                    "local UpdateRecipesPacket cannot supersede a newer inbound recipe update without encoding a new outbound recipe set",
+                ));
+            }
         }
         let (publication_id, _wire) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let local_digest = recipe_set_sha256(&pkt.recipes);
         let recipes: BTreeMap<Id, LocalRegistryRef> = pkt
             .recipes
             .iter()
