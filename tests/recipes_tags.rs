@@ -9590,4 +9590,13 @@ fn same_epoch_older_publication_rollback_preserves_active_publication() {
     assert!(blk_ep
         .with_consumer(|c| c.translate_state_inbound(2, &lifetime, 0))
         .is_ok());
+
+    // Calling `rollback(2)` again must now hit the epoch fallback and clear `(2, pub_21)`,
+    // proving the first `rollback(2)` actually removed the older `(2, pub_20)` backup.
+    item_ep.rollback(2);
+    blk_ep.rollback(2);
+    assert_eq!(item_ep.active_epoch(), None);
+    assert_eq!(blk_ep.active_epoch(), None);
+    assert!(item_ep.verify_clean_state().is_ok());
+    assert!(blk_ep.verify_clean_state().is_ok());
 }
