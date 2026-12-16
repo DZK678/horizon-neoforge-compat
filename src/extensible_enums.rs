@@ -1,12 +1,32 @@
-//! Exact-baseline extensible-enum equality task, not enum extension.
-//! The local inventory must come from the actual host, never copied from the peer.
-//! No global default, class loading, enum mutation or game semantics.
+//! Exact-baseline NeoForge 21.1.248 extensible-enum equality task and host
+//! contract (`GOAL.md` step 16).
+//!
+//! Audited against the official NeoForge 21.1.248 sources artifact (SHA-256
+//! `b4b912457549ff586873ce78b39b08af96f11a0e3a54c6b77576c6a25907083f`) and
+//! FancyModLoader `4.0.43` sources (SHA-256
+//! `e40201588b63cd475fe044894ab17fd0e9673bd4a9854eb19dc64678966f1dd3`). Source
+//! file hashes are pinned in `provenance/extensible-enums.json`.
 //!
 //! Wire layout is the NeoForge 21.1.248 `ExtensibleEnumDataPayload` collection of
 //! `CheckExtensibleEnums.EnumEntry`: class name `S`, `NetworkCheck` name `S`,
 //! optional `ExtensionData` (`V` vanilla, `V` total, list of added constant `S`).
-//! The ack is a unit codec (zero bytes). Bounds and a few malformed shapes are
-//! stricter than Java; rejecting input never skips the task.
+//! The ack (`ExtensibleEnumAcknowledgePayload`) is a unit codec (zero bytes).
+//!
+//! Local stricter safety policy:
+//! * The local inventory must come from the actual host via [`ExtensibleEnumHost`]
+//!   (backed by [`HostEnumRegistry`] or an equivalent host-owned catalog), never
+//!   copied from the peer and never fabricated as a silent empty default.
+//! * Bounds and malformed shapes are stricter than Java; rejecting input never
+//!   skips the task.
+//! * [`HostExtensibleEnumTask`] pins the host's validated inventory at epoch
+//!   construction, rejects mid-epoch inventory drift or unavailability, fails
+//!   closed on [`ConnectionLocality::LocalMemory`], poisons before decoding or
+//!   host callbacks so an unwinding panic cannot leave the task retryable,
+//!   commits atomically via [`ExtensibleEnumHost::commit_checked_epoch`] before
+//!   returning an [`ExtensibleEnumOutcome`], and invokes
+//!   [`ExtensibleEnumHost::clear_epoch`] at most once on [`HostExtensibleEnumTask::close`].
+//! * Completing this task permits only the empty `neoforge:extensible_enum_ack`
+//!   reply and never grants permission to finish configuration or join.
 use crate::{
     codec::{Id, Phase, Reader, Writer, MAX_BODY, MAX_STRING},
     negotiation::{Direction, Registration},
@@ -16,6 +36,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const DATA_CHANNEL: &str = "neoforge:extensible_enum_data";
 pub const ACK_CHANNEL: &str = "neoforge:extensible_enum_ack";
+pub const VERSION: &str = "1";
 /// Local cap on classes in one payload. Not a NeoForge limit.
 pub const MAX_ENUMS: usize = 256;
 /// Local cap on added constants of one class. Not a NeoForge limit.
@@ -123,47 +144,553 @@ impl ExtensibleEnumData {
     }
 }
 
+/// Validates that a local inventory map satisfies all wire bounds, identifier
+/// rules, and `MAX_BODY` encoding limits.
+pub fn validate_inventory(entries: &BTreeMap<String, EnumEntry>) -> Result<()> {
+    ExtensibleEnumData {
+        entries: entries.clone(),
+    }
+    .encode()
+    .map(|_| ())
+}
+
+/// Exact reason why `CheckExtensibleEnums.handleClientboundPayload` rejected an
+/// enum class during equality verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MismatchReason {
+    /// Server extended a class that is absent from the local host inventory.
+    MissingLocalClass,
+    /// Local host extended a class that is absent from the server inventory.
+    MissingRemoteClass,
+    /// Server extended a class that the local host has only as unextended.
+    LocalNotExtended,
+    /// Local host extended a class that the server has only as unextended.
+    RemoteNotExtended,
+    /// Both sides extended the class, but their `@NetworkedEnum` checks differ.
+    NetworkCheck {
+        local: NetworkCheck,
+        remote: NetworkCheck,
+    },
+    /// Both sides extended the class, but `vanilla_count` differs.
+    VanillaCount { local: u32, remote: u32 },
+    /// Both sides extended the class, but `total_count` differs.
+    TotalCount { local: u32, remote: u32 },
+    /// Both sides extended the class with matching counts, but added constant
+    /// names or declaration order differ.
+    AddedConstants,
+}
+
+/// Structured diagnostic for the first mismatching enum class in sorted class
+/// order. `class_name` is already validated as an ASCII Java binary class name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumMismatch {
+    pub class_name: String,
+    pub reason: MismatchReason,
+}
+
+/// Compares `local` and `remote` inventories using exact NeoForge 21.1.248
+/// `CheckExtensibleEnums.handleClientboundPayload` rules, returning the first
+/// mismatch in sorted class-name order.
+///
+/// Unextended classes may be missing on either side and do not compare
+/// `network_check`. Once either side is extended, both sides must carry the
+/// class, both must be extended, and `network_check`, `vanilla_count`,
+/// `total_count`, and added constant names (order-sensitive) must all match.
+pub fn compare_inventories(
+    local: &BTreeMap<String, EnumEntry>,
+    remote: &BTreeMap<String, EnumEntry>,
+) -> std::result::Result<(), EnumMismatch> {
+    let mut names = BTreeSet::new();
+    names.extend(local.keys().cloned());
+    names.extend(remote.keys().cloned());
+    for class_name in names {
+        let local_entry = local.get(&class_name);
+        let remote_entry = remote.get(&class_name);
+        match (local_entry, remote_entry) {
+            (None, Some(remote_entry)) => {
+                if remote_entry.data.is_some() {
+                    return Err(EnumMismatch {
+                        class_name,
+                        reason: MismatchReason::MissingLocalClass,
+                    });
+                }
+            }
+            (Some(local_entry), None) => {
+                if local_entry.data.is_some() {
+                    return Err(EnumMismatch {
+                        class_name,
+                        reason: MismatchReason::MissingRemoteClass,
+                    });
+                }
+            }
+            (Some(local_entry), Some(remote_entry)) => {
+                match (&local_entry.data, &remote_entry.data) {
+                    (None, None) => {}
+                    (None, Some(_)) => {
+                        return Err(EnumMismatch {
+                            class_name,
+                            reason: MismatchReason::LocalNotExtended,
+                        });
+                    }
+                    (Some(_), None) => {
+                        return Err(EnumMismatch {
+                            class_name,
+                            reason: MismatchReason::RemoteNotExtended,
+                        });
+                    }
+                    (Some(local_data), Some(remote_data)) => {
+                        if local_entry.network_check != remote_entry.network_check {
+                            return Err(EnumMismatch {
+                                class_name,
+                                reason: MismatchReason::NetworkCheck {
+                                    local: local_entry.network_check,
+                                    remote: remote_entry.network_check,
+                                },
+                            });
+                        }
+                        if local_data.vanilla_count != remote_data.vanilla_count {
+                            return Err(EnumMismatch {
+                                class_name,
+                                reason: MismatchReason::VanillaCount {
+                                    local: local_data.vanilla_count,
+                                    remote: remote_data.vanilla_count,
+                                },
+                            });
+                        }
+                        if local_data.total_count != remote_data.total_count {
+                            return Err(EnumMismatch {
+                                class_name,
+                                reason: MismatchReason::TotalCount {
+                                    local: local_data.total_count,
+                                    remote: remote_data.total_count,
+                                },
+                            });
+                        }
+                        if local_data.entries != remote_data.entries {
+                            return Err(EnumMismatch {
+                                class_name,
+                                reason: MismatchReason::AddedConstants,
+                            });
+                        }
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Java `CheckExtensibleEnums.handleClientboundPayload`, as a boolean.
 /// Unextended classes may be missing on either side. Network checks are compared
 /// only once at least one side is extended. Added names are order-sensitive.
 /// This is not permission to finish configuration.
 pub fn agrees(local: &BTreeMap<String, EnumEntry>, remote: &BTreeMap<String, EnumEntry>) -> bool {
-    let mut names = BTreeSet::new();
-    names.extend(local.keys().cloned());
-    names.extend(remote.keys().cloned());
-    for name in names {
-        let local_entry = local.get(&name);
-        let remote_entry = remote.get(&name);
-        let local_extended = local_entry.is_some_and(|entry| entry.data.is_some());
-        let remote_extended = remote_entry.is_some_and(|entry| entry.data.is_some());
-        if (local_entry.is_none() && remote_extended) || (remote_entry.is_none() && local_extended)
-        {
-            return false;
-        }
-        if !local_extended && !remote_extended {
-            continue;
-        }
-        let (Some(local_entry), Some(remote_entry)) = (local_entry, remote_entry) else {
-            return false;
-        };
-        if local_entry.network_check != remote_entry.network_check
-            || local_extended != remote_extended
-        {
-            return false;
-        }
-        let (Some(local_data), Some(remote_data)) = (&local_entry.data, &remote_entry.data) else {
-            return false;
-        };
-        if local_data != remote_data {
-            return false;
-        }
-    }
-    true
+    compare_inventories(local, remote).is_ok()
 }
 
 /// Unit codec under strict complete-payload framing. Not an acknowledgment sender.
 pub fn validate_ack(bytes: &[u8]) -> Result<()> {
     Reader::new(bytes)?.finish()
+}
+
+/// Host-owned semantic definition of one `@NetworkedEnum` class implemented by
+/// the host: exact vanilla constants (`0..vanilla_count`) followed by any
+/// host-implemented extended constants (`vanilla_count..total_count`).
+///
+/// Deriving wire [`EnumEntry`] values from [`RegisteredEnum`] guarantees that
+/// `vanilla_count`, `total_count`, declaration order, and constant uniqueness
+/// match the host's actual ordinal/name semantics by construction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredEnum {
+    class_name: String,
+    network_check: NetworkCheck,
+    vanilla_constants: Vec<String>,
+    extended_constants: Vec<String>,
+}
+impl RegisteredEnum {
+    pub fn new<V, E>(
+        class_name: impl Into<String>,
+        network_check: NetworkCheck,
+        vanilla_constants: V,
+        extended_constants: E,
+    ) -> Result<Self>
+    where
+        V: IntoIterator,
+        V::Item: AsRef<str>,
+        E: IntoIterator,
+        E::Item: AsRef<str>,
+    {
+        let class_name = parse_class_name(class_name.into())?;
+        let mut seen = BTreeSet::new();
+        let mut vanilla = Vec::new();
+        for item in vanilla_constants {
+            let name = parse_constant(item.as_ref())?;
+            if vanilla.len() >= MAX_ENUM_CONSTANTS as usize {
+                return Err(Error::Limit("enum constants"));
+            }
+            if !seen.insert(name.clone()) {
+                return Err(Error::Duplicate(name));
+            }
+            vanilla.push(name);
+        }
+        if vanilla.is_empty() {
+            return Err(Error::Invalid("extensible enum vanilla constants empty"));
+        }
+        let mut extended = Vec::new();
+        for item in extended_constants {
+            let name = parse_constant(item.as_ref())?;
+            if extended.len() >= MAX_ADDED {
+                return Err(Error::Limit("enum constants"));
+            }
+            let next_total = vanilla
+                .len()
+                .checked_add(extended.len())
+                .and_then(|n| n.checked_add(1))
+                .ok_or(Error::Limit("enum constants"))?;
+            if next_total > MAX_ENUM_CONSTANTS as usize {
+                return Err(Error::Limit("enum constants"));
+            }
+            if !seen.insert(name.clone()) {
+                return Err(Error::Duplicate(name));
+            }
+            extended.push(name);
+        }
+        Ok(Self {
+            class_name,
+            network_check,
+            vanilla_constants: vanilla,
+            extended_constants: extended,
+        })
+    }
+
+    pub fn class_name(&self) -> &str {
+        &self.class_name
+    }
+    pub fn network_check(&self) -> NetworkCheck {
+        self.network_check
+    }
+    pub fn vanilla_constants(&self) -> &[String] {
+        &self.vanilla_constants
+    }
+    pub fn extended_constants(&self) -> &[String] {
+        &self.extended_constants
+    }
+    pub fn vanilla_count(&self) -> u32 {
+        self.vanilla_constants.len() as u32
+    }
+    pub fn total_count(&self) -> u32 {
+        (self.vanilla_constants.len() + self.extended_constants.len()) as u32
+    }
+    pub fn is_extended(&self) -> bool {
+        !self.extended_constants.is_empty()
+    }
+    /// Resolves a zero-based enum ordinal (`0..total_count`) to its constant
+    /// name across vanilla and extended constants.
+    pub fn constant_by_ordinal(&self, ordinal: usize) -> Option<&str> {
+        if ordinal < self.vanilla_constants.len() {
+            Some(&self.vanilla_constants[ordinal])
+        } else {
+            self.extended_constants
+                .get(ordinal - self.vanilla_constants.len())
+                .map(String::as_str)
+        }
+    }
+    /// Resolves an enum constant name to its zero-based ordinal.
+    pub fn ordinal_by_constant(&self, name: &str) -> Option<usize> {
+        if let Some(index) = self.vanilla_constants.iter().position(|c| c == name) {
+            return Some(index);
+        }
+        self.extended_constants
+            .iter()
+            .position(|c| c == name)
+            .map(|offset| self.vanilla_constants.len() + offset)
+    }
+    /// Returns `true` if `ordinal` refers to a mod-added extended constant.
+    pub fn is_extended_ordinal(&self, ordinal: usize) -> bool {
+        ordinal >= self.vanilla_constants.len()
+            && ordinal < self.vanilla_constants.len() + self.extended_constants.len()
+    }
+    /// Derives the exact NeoForge 21.1.248 wire [`EnumEntry`] for this class.
+    pub fn to_enum_entry(&self) -> EnumEntry {
+        let data = if self.extended_constants.is_empty() {
+            None
+        } else {
+            Some(ExtensionData {
+                vanilla_count: self.vanilla_count(),
+                total_count: self.total_count(),
+                entries: self.extended_constants.clone(),
+            })
+        };
+        EnumEntry {
+            network_check: self.network_check,
+            data,
+        }
+    }
+}
+
+/// Host-owned registry of implemented `@NetworkedEnum` classes.
+///
+/// Starts empty and never fabricates stock or modded entries on behalf of the
+/// host. Every registration is validated against [`MAX_ENUMS`] and [`MAX_BODY`]
+/// so [`HostEnumRegistry::wire_inventory`] is always wire-encodable.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostEnumRegistry {
+    enums: BTreeMap<String, RegisteredEnum>,
+    wire_inventory: BTreeMap<String, EnumEntry>,
+}
+impl HostEnumRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn register(&mut self, entry: RegisteredEnum) -> Result<()> {
+        if self.enums.contains_key(&entry.class_name) {
+            return Err(Error::Duplicate(entry.class_name));
+        }
+        if self.enums.len() >= MAX_ENUMS {
+            return Err(Error::Limit("enum classes"));
+        }
+        let mut next_wire = self.wire_inventory.clone();
+        next_wire.insert(entry.class_name.clone(), entry.to_enum_entry());
+        validate_inventory(&next_wire)?;
+        self.wire_inventory = next_wire;
+        self.enums.insert(entry.class_name.clone(), entry);
+        Ok(())
+    }
+    pub fn get(&self, class_name: &str) -> Option<&RegisteredEnum> {
+        self.enums.get(class_name)
+    }
+    pub fn len(&self) -> usize {
+        self.enums.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.enums.is_empty()
+    }
+    pub fn resolve_ordinal(&self, class_name: &str, ordinal: usize) -> Option<&str> {
+        self.enums.get(class_name)?.constant_by_ordinal(ordinal)
+    }
+    pub fn resolve_name(&self, class_name: &str, constant: &str) -> Option<usize> {
+        self.enums.get(class_name)?.ordinal_by_constant(constant)
+    }
+    /// Derived wire inventory matching the registered host enums.
+    pub fn wire_inventory(&self) -> &BTreeMap<String, EnumEntry> {
+        &self.wire_inventory
+    }
+    pub fn encode_wire_payload(&self) -> Result<Vec<u8>> {
+        ExtensibleEnumData {
+            entries: self.wire_inventory.clone(),
+        }
+        .encode()
+    }
+}
+
+/// Whether the connection is a remote TCP connection or a local in-memory
+/// connection. Upstream `CheckExtensibleEnums.start` skips in-memory
+/// connections (`!listener.getConnection().isMemoryConnection()`); this task
+/// fails closed on `LocalMemory`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionLocality {
+    Remote,
+    LocalMemory,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostTaskState {
+    AwaitData,
+    Checked,
+    Poisoned,
+    Closed,
+}
+
+/// Host contract for providing the real local networked-enum inventory and
+/// atomically committing epoch-scoped agreement. There is deliberately no
+/// blanket or default implementation.
+///
+/// CONTRACT (enforced by the implementor):
+/// * `local_inventory` returns the host's complete, verified networked-enum
+///   inventory for `epoch`. It MUST return `Err` if the host inventory is
+///   unavailable or uninitialized — never fabricate an empty map as a fallback.
+///   The inventory must remain stable across `epoch`.
+/// * `commit_checked_epoch` is invoked only after wire decoding AND exact
+///   NeoForge equality succeed. Returning `Err` aborts the task without
+///   emitting `neoforge:extensible_enum_ack` and must leave visible host state
+///   unchanged.
+/// * `clear_epoch` revokes any epoch-local verification state on disconnect or
+///   reconfiguration. [`HostExtensibleEnumTask::close`] invokes `clear_epoch`
+///   at most once per task instance.
+pub trait ExtensibleEnumHost {
+    fn local_inventory(&self, epoch: u64) -> Result<&BTreeMap<String, EnumEntry>>;
+    fn commit_checked_epoch(&mut self, epoch: u64, remote: &ExtensibleEnumData) -> Result<()>;
+    fn clear_epoch(&mut self, epoch: u64);
+}
+
+/// Evidence that `neoforge:extensible_enum_data` passed exact equality and was
+/// atomically committed on the host for `epoch`, permitting only the zero-byte
+/// `neoforge:extensible_enum_ack` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "send neoforge:extensible_enum_ack (zero bytes) only after recording this outcome"]
+pub struct ExtensibleEnumOutcome {
+    epoch: u64,
+    remote_class_count: usize,
+    agreed_extended_classes: BTreeSet<String>,
+}
+impl ExtensibleEnumOutcome {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn ack_channel(&self) -> &'static str {
+        ACK_CHANNEL
+    }
+    pub fn ack_body(&self) -> &'static [u8] {
+        &[]
+    }
+    pub fn remote_class_count(&self) -> usize {
+        self.remote_class_count
+    }
+    pub fn agreed_extended_classes(&self) -> &BTreeSet<String> {
+        &self.agreed_extended_classes
+    }
+}
+
+/// Epoch-scoped `CheckExtensibleEnums` task owning its [`ExtensibleEnumHost`]
+/// so callers cannot swap hosts between inventory pinning and epoch commit.
+///
+/// Every error or unwinding panic transitions the task to
+/// [`HostTaskState::Poisoned`] and refuses further deliveries in this epoch.
+/// Calling [`Self::close`] transitions any state (including `Poisoned`) to
+/// [`HostTaskState::Closed`] and revokes epoch-local host state at most once;
+/// `Closed` remains terminal.
+pub struct HostExtensibleEnumTask<H: ExtensibleEnumHost> {
+    epoch: u64,
+    locality: ConnectionLocality,
+    host: H,
+    pinned_inventory: BTreeMap<String, EnumEntry>,
+    state: HostTaskState,
+    failure: Option<Error>,
+    last_mismatch: Option<EnumMismatch>,
+}
+impl<H: ExtensibleEnumHost> HostExtensibleEnumTask<H> {
+    pub fn new(epoch: u64, locality: ConnectionLocality, host: H) -> Result<Self> {
+        let inventory = host.local_inventory(epoch)?;
+        validate_inventory(inventory)?;
+        let pinned_inventory = inventory.clone();
+        Ok(Self {
+            epoch,
+            locality,
+            host,
+            pinned_inventory,
+            state: HostTaskState::AwaitData,
+            failure: None,
+            last_mismatch: None,
+        })
+    }
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    pub fn locality(&self) -> ConnectionLocality {
+        self.locality
+    }
+    pub fn state(&self) -> HostTaskState {
+        self.state
+    }
+    /// First returned processing error; `None` if poisoned by an unwinding panic.
+    pub fn failure(&self) -> Option<&Error> {
+        self.failure.as_ref()
+    }
+    /// Structured mismatch diagnostic if the epoch failed due to enum inequality.
+    pub fn last_mismatch(&self) -> Option<&EnumMismatch> {
+        self.last_mismatch.as_ref()
+    }
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+    pub fn into_host(self) -> H {
+        self.host
+    }
+
+    /// Receive one complete, negotiated `neoforge:extensible_enum_data` payload
+    /// body. Duplicate delivery is terminal and revokes [`HostTaskState::Checked`].
+    pub fn receive(&mut self, body: &[u8]) -> Result<ExtensibleEnumOutcome> {
+        self.step(HostTaskState::AwaitData, HostTaskState::Checked, |this| {
+            if this.locality != ConnectionLocality::Remote {
+                return Err(Error::State(
+                    "extensible enum check refused on local memory connection",
+                ));
+            }
+            let current = this.host.local_inventory(this.epoch)?;
+            if current != &this.pinned_inventory {
+                return Err(Error::State(
+                    "extensible enum host inventory changed mid-epoch",
+                ));
+            }
+            let remote = ExtensibleEnumData::decode(body)?;
+            if let Err(mismatch) = compare_inventories(&this.pinned_inventory, &remote.entries) {
+                this.last_mismatch = Some(mismatch);
+                return Err(Error::Invalid("extensible enum inventory mismatch"));
+            }
+            let agreed_extended_classes = this
+                .pinned_inventory
+                .iter()
+                .filter_map(|(name, entry)| entry.data.as_ref().map(|_| name.clone()))
+                .collect();
+            let remote_class_count = remote.entries.len();
+            this.host.commit_checked_epoch(this.epoch, &remote)?;
+            validate_ack(&[])?;
+            Ok(ExtensibleEnumOutcome {
+                epoch: this.epoch,
+                remote_class_count,
+                agreed_extended_classes,
+            })
+        })
+    }
+
+    /// Close this epoch on disconnect or reconfiguration, discarding pinned
+    /// state and revoking epoch-local host state at most once.
+    pub fn close(&mut self) {
+        if self.state == HostTaskState::Closed {
+            return;
+        }
+        self.pinned_inventory.clear();
+        self.host.clear_epoch(self.epoch);
+        self.state = HostTaskState::Closed;
+    }
+
+    fn step<T>(
+        &mut self,
+        required: HostTaskState,
+        next: HostTaskState,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.state == HostTaskState::Closed {
+            return Err(Error::State("extensible enum task closed"));
+        }
+        if self.state == HostTaskState::Poisoned {
+            self.pinned_inventory.clear();
+            return Err(self
+                .failure
+                .clone()
+                .unwrap_or(Error::State("extensible enum task poisoned by panic")));
+        }
+        let correct = self.state == required;
+        // Poison BEFORE decoding or host callbacks so an unwinding panic cannot retry.
+        self.state = HostTaskState::Poisoned;
+        let result = if correct {
+            f(self)
+        } else {
+            Err(Error::State("extensible enum task ordering"))
+        };
+        match result {
+            Ok(value) => {
+                self.state = next;
+                Ok(value)
+            }
+            Err(error) => {
+                self.pinned_inventory.clear();
+                self.failure = Some(error.clone());
+                Err(error)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,10 +711,7 @@ pub struct ExtensibleEnumTask {
 }
 impl ExtensibleEnumTask {
     pub fn new(local: BTreeMap<String, EnumEntry>) -> Result<Self> {
-        ExtensibleEnumData {
-            entries: local.clone(),
-        }
-        .encode()?;
+        validate_inventory(&local)?;
         Ok(Self {
             local,
             state: State::AwaitData,
@@ -229,8 +753,10 @@ impl ExtensibleEnumTask {
     }
 }
 
-/// Real wire validators for Loader's private task-backed offers.
-pub(crate) fn registrations() -> Result<Vec<Registration>> {
+/// Real wire validators for `neoforge:extensible_enum_data` (configuration,
+/// clientbound, optional, version `"1"`) and `neoforge:extensible_enum_ack`
+/// (configuration, serverbound, optional, version `"1"`, zero bytes).
+pub fn registrations() -> Result<Vec<Registration>> {
     fn validate_data(body: &[u8]) -> Result<()> {
         ExtensibleEnumData::decode(body).map(|_| ())
     }
@@ -238,7 +764,7 @@ pub(crate) fn registrations() -> Result<Vec<Registration>> {
         Registration {
             phase: Phase::Configuration,
             id: Id::parse(DATA_CHANNEL)?,
-            version: "1".into(),
+            version: VERSION.into(),
             direction: Direction::Clientbound,
             optional: true,
             max_body: MAX_BODY,
@@ -248,7 +774,7 @@ pub(crate) fn registrations() -> Result<Vec<Registration>> {
         Registration {
             phase: Phase::Configuration,
             id: Id::parse(ACK_CHANNEL)?,
-            version: "1".into(),
+            version: VERSION.into(),
             direction: Direction::Serverbound,
             optional: true,
             max_body: 0,

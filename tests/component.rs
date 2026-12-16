@@ -374,6 +374,48 @@ fn nbtops_heterogeneous_list_wrapper_unwraps() {
             ..
         } if s.modified_utf8() == b"bar" && style.bold == Some(true)
     ));
+
+    let extra_hetero = compound(&[
+        (b"text", string(b"a")),
+        (
+            b"extra",
+            list(
+                10,
+                &[
+                    compound(&[(b"", string(b"b"))])[1..].to_vec(),
+                    compound(&[(b"text", string(b"c")), (b"bold", byte(1))])[1..].to_vec(),
+                ],
+            ),
+        ),
+    ]);
+    let Component::Object { extra, .. } = component(extra_hetero) else {
+        panic!("expected object");
+    };
+    assert_eq!(extra.len(), 2);
+    assert!(matches!(&extra[0], Component::Literal(s) if s.modified_utf8() == b"b"));
+    assert!(matches!(
+        &extra[1],
+        Component::Object {
+            content: Content::Text(s),
+            style,
+            ..
+        } if s.modified_utf8() == b"c" && style.bold == Some(true)
+    ));
+
+    let root_wrapper = compound(&[(b"", string(b"foo"))]);
+    assert!(matches!(
+        Component::decode(&raw(root_wrapper)),
+        Err(Error::Invalid("component without content"))
+    ));
+
+    let double_wrapped = list(
+        10,
+        &[compound(&[(b"", compound(&[(b"", string(b"foo"))]))])[1..].to_vec()],
+    );
+    assert!(matches!(
+        Component::decode(&raw(double_wrapped)),
+        Err(Error::Invalid("component without content"))
+    ));
 }
 
 #[test]
@@ -486,6 +528,30 @@ fn typed_discriminator_and_nbt_source_are_validated() {
     assert!(matches!(
         Component::decode(&raw(nbt_mismatch)),
         Err(Error::Invalid("component nbt source mismatch"))
+    ));
+
+    let translatable_typed = compound(&[
+        (b"type", string(b"translatable")),
+        (b"translate", string(b"demo.key")),
+    ]);
+    let Component::Object {
+        content: Content::Translatable { key, .. },
+        style,
+        ..
+    } = component(translatable_typed)
+    else {
+        panic!("expected translatable");
+    };
+    assert_eq!(key.modified_utf8(), b"demo.key");
+    assert!(style.opaque.is_empty());
+
+    let translatable_bad_type = compound(&[
+        (b"type", string(b"translate")),
+        (b"translate", string(b"demo.key")),
+    ]);
+    assert!(matches!(
+        Component::decode(&raw(translatable_bad_type)),
+        Err(Error::Invalid("component type mismatch"))
     ));
 }
 

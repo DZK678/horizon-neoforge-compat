@@ -3,8 +3,8 @@
 Read this before `NEXT_AGENT.md`, `AGENTS.md`, `README.md`, or `docs/HANDOFF.md`.
 Where those disagree with this file, this file wins. Older checkpoints are
 history. This file changes the goal only. It does not make the client able to
-join, and it awards no tracker points. **34/100. CANNOT JOIN.** Step 8 is
-done. Step 9 is in progress.
+join, and it awards no tracker points. **78/100. CANNOT JOIN.** Steps 12–22
+are done. Step 23 (`recipes-tags`, Alone), Step 24 (`resource-semantics`, parallel), and Step 25 (`launcher`, Alone) are next.
 
 ## What to build
 
@@ -36,17 +36,18 @@ is not shipped, and it is not put on a real server.
 
 ## Work in this order
 
-**Target modpack scope (`docs/MODPACK_PROTOCOL_AUDIT.md`).** Prioritize only the
-protocols and compatibility features required by the target 128-mod pack
-(play-phase `CustomPacketPayload` transport/split routing, stock NeoForge
-21.1.248 configuration tasks, bidirectional semantic content compatibility, and
-the launcher/join/adapter API). Start individual mod rewrites as separate
-projects once the plug/join path is ready. Defer anything not required by these
-mods (such as mod-specific custom `IConfigurationTask` handlers) until after the
-user can play on the server.
+**Target modpack scope (`docs/MODPACK_PROTOCOL_AUDIT.md`).** Prioritize the
+protocols that pack needs: play-phase custom payloads **and split** (steps
+9–12), stock configuration tasks (14–18), blocks/items/entities/recipes
+(19–24), then launcher and join (25–30). Do not start Create, Sable, or any
+other mod rewrite from this repo. Content mods wait until 19–24 exist.
+`neoforge:split` stays in steps 9–12 even though no mod names that channel.
+Step 13 (Java split) is done. Fabric payloads through Sinytra
+and Simple Voice Chat's UDP voice path are outside this plug. Defer only
+custom `IConfigurationTask` handlers.
 
-34/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
-Steps 1–6 and 8 do not mean the rest is close. Do not add another no-point
+78/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
+Steps 1–6 and 8–22 do not mean the rest is close. Do not add another no-point
 owner regression, timer, or opted-out codec unless it is the current step.
 
 **Server rule.** A step marked **No server** is unit tests, a scripted peer,
@@ -69,12 +70,12 @@ Hosted GitHub Actions is not a Minecraft server.
 
 **One connection agent.** Steps 9–12, 18, 25, and 26–29 touch the owner, the
 loader, or the Horizon patch. Those are **Alone** and not parallel with each
-other. While step 9 is open, no other agent edits those files.
+other. Steps 9–12, 18, and 19 are done; the next **Alone** connection step is 25 (`launcher`).
 
 **Done as local or test-profile work (not tracker-complete):**
 
 1. **Enum inventory for the test profile.** Done locally. **No server.**
-   The `enums` row is still open (step 16).
+   The `enums` row is now closed by step 16 (hosted run 48959252916).
 2. **Stock configuration on the test profile.** Done locally. **No server.**
 3. **Test-only play.** Done against a scripted peer. **No server.**
 4. **The plug.** Public API exists. **No server.**
@@ -90,43 +91,33 @@ other. While step 9 is open, no other agent edits those files.
    implements this. Production finish is step 29.
 8. **`routing` (2).** Done. Hosted run credited the row. **No server.**
    Do not redo it.
-9. **`owner` play half (4).** **Now. No server. Strong. Alone.** Play split
-   both ways, play-phase accounting, generic prepared jobs. Accounting is
-   started. Configuration-only proof does not close this row.
-10. **`split-authority` (2).** **No server. Strong. Alone.** After 9. Both
-    directions from the selected setup, including play. Do not infer a grant
-    from registration.
-11. **`transport-budgets` (3).** **No server. Strong. Alone.** After 9, not
-    beside 10. Connection-wide budgets and idle expiry in play.
-12. **`transport-runtime` (3).** **No server. Strong. Alone.** After 10 and
-    11. Awaited writes. Failure closes the socket and resets the loader
-    with no ack.
-13. **`java-split` (2).** **No server. Parallel with 9–17**, in
-    `tests/reference` and the Java split harness only. **Strong** to open
-    the harness. **Weak ok** to add malformed and oversized cases after that.
-14. **`config-files` (3).** **No server. Strong. Parallel with 13, 15, 16,
-    17.** New task files only, not the owner or the patch. Known names only.
-    Refuse semantics the host cannot enforce.
-15. **`data-maps` (3).** **No server. Strong. Parallel with 13, 14, 16, 17.**
-    New task files only. "None mandatory on stock" does not close the row.
-16. **`enums` (3).** **No server. Strong. Parallel with 13, 14, 15, 17.**
-    Stay in the enum task files. Hosted CI, not a live world. The
-    test-profile inventory does not close this row.
-17. **`host-flags` (3).** **No server. Strong. Parallel with 13–16.** Flag
-    files only. Tied to what the host implements, not a hand-written empty set.
-18. **`task-order` (2).** **No server. Strong. Alone.** After 12 and 14–17.
-    Failure, duplicates, out-of-order, timeout, epoch reset. No silent ack.
-19. **`content-transaction` (4).** **No server. Strong. Alone.** After 9.
-    Can start beside 10–12 only in new content files, not in the owner.
-    Both ways or refused, with rollback. A decoded chunk is not this.
-20. **`items` (4).** **No server. Strong. Parallel with 21, 22, 24** after
-    19, in item files only. **Weak ok** to add fixture vectors after the
-    codec and the refusal rules exist.
-21. **`blocks` (5).** **No server. Strong. Parallel with 20, 22, 24** after
-    19. **Weak ok** for extra fixtures only. The empty-world decode is not
-    this row.
-22. **`entities` (3).** **No server. Strong. Parallel with 20, 21, 24**
-    after 19. **Weak ok** for extra fixtures only.
+9. **`owner` play half (4).** Done (hosted run 47715098048). **No server.**
+   Do not redo it.
+10. **`split-authority` (2).** Done (hosted run 47733949661). **No server.**
+    Do not redo it.
+11. **`transport-budgets` (3).** Done (hosted run 47811163134). **No server.**
+    Do not redo it.
+12. **`transport-runtime` (3).** Done (hosted run 48773459781). **No server.**
+    Do not redo it.
+13. **`java-split` (2).** Done (`4eab2df`). **No server.** Do not redo it.
+14. **`config-files` (3).** Done (hosted run 48906740172). **No server.**
+    Do not redo it.
+15. **`data-maps` (3).** Done (hosted run 48958436817). **No server.**
+    Do not redo it.
+16. **`enums` (3).** Done (hosted run 48959252916). **No server.**
+    Do not redo it.
+17. **`host-flags` (3).** Done (hosted run 48959252916). **No server.**
+    Do not redo it.
+18. **`task-order` (2).** Done (hosted run 48981374910). **No server.**
+    Do not redo it.
+19. **`content-transaction` (4).** Done (hosted run 49037604786). **No server.**
+    Do not redo it.
+20. **`items` (4).** Done (hosted run 49053906774). **No server.**
+    Do not redo it.
+21. **`blocks` (5).** Done (hosted run 49053906774). **No server.**
+    Do not redo it.
+22. **`entities` (3).** Done (hosted run 49053906774). **No server.**
+    Do not redo it.
 23. **`recipes-tags` (4).** **No server. Strong. Alone** after 20–22.
     **Weak ok** to fill an audit table. Not ok to decide implement versus
     reject.

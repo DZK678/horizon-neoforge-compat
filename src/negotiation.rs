@@ -101,6 +101,11 @@ impl Negotiation {
             ) {
                 return Err(Error::Invalid("reserved bootstrap channel"));
             }
+            if registration.id.as_str() == crate::split::CHANNEL
+                && registration.version != crate::split::PROTOCOL_VERSION
+            {
+                return Err(Error::Invalid("split channel requires version 1"));
+            }
             let key = (registration.phase, registration.id.clone());
             if entries.insert(key.clone(), registration).is_some() {
                 return Err(Error::Duplicate(key.1.to_string()));
@@ -117,6 +122,24 @@ impl Negotiation {
     }
     pub fn accepted(&self) -> &BTreeSet<(Phase, Id)> {
         &self.accepted
+    }
+    /// Direction of an active server-selected channel in `phase`. Returns
+    /// `None` outside active Configuring/Play states, if unselected, or once
+    /// revoked, failed, or closed.
+    pub fn accepted_direction(&self, phase: Phase, id: &Id) -> Option<Direction> {
+        if !matches!(self.state, State::Configuring | State::Play) {
+            return None;
+        }
+        let key = (phase, id.clone());
+        if !self.accepted.contains(&key) {
+            return None;
+        }
+        self.registrations.get(&key).map(|r| r.direction)
+    }
+    /// Revoke an active grant in `phase` without modifying `registrations`.
+    /// A revoked grant is never revived within this epoch.
+    pub fn revoke(&mut self, phase: Phase, id: &Id) -> bool {
+        self.accepted.remove(&(phase, id.clone()))
     }
     fn poison<T>(&mut self, result: Result<T>) -> Result<T> {
         if result.is_err() {

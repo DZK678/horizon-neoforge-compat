@@ -5,14 +5,81 @@
 //! split payload bodies or an unchanged borrowed original. The host must decode
 //! originals exactly once in the same protocol/phase, forbid recursive splitting,
 //! and await handling before accepting configuration completion. This module
-//! grants no channel authority; Loader does not advertise neoforge:split yet.
-use crate::{Error, Result};
+//! grants no channel authority; Loader does not advertise neoforge:split by
+//! default, and registering or offering it grants nothing without selected setup
+//! plus real host handlers.
+use crate::{
+    codec::{Id, Phase, MAX_BODY},
+    negotiation::{Direction, Registration},
+    Error, Result,
+};
 
 pub const CHANNEL: &str = "neoforge:split";
+/// Exact NeoForge 21.1.248 `GenericPacketSplitter` channel version.
+pub const PROTOCOL_VERSION: &str = "1";
 pub const MAX_PART_BYTES: usize = 1_048_576;
 pub const MAX_PACKET_BYTES: usize = 8 * 1_048_576;
 pub const MAX_PARTS: usize = 256;
 pub const MAX_ASSEMBLY_MILLIS: u64 = 30_000;
+
+/// Server-relative negotiated `neoforge:split` direction for one protocol phase.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SplitGrant {
+    #[default]
+    None,
+    Clientbound,
+    Serverbound,
+    Bidirectional,
+}
+impl SplitGrant {
+    pub fn from_direction(direction: Direction) -> Self {
+        match direction {
+            Direction::Clientbound => Self::Clientbound,
+            Direction::Serverbound => Self::Serverbound,
+            Direction::Bidirectional => Self::Bidirectional,
+        }
+    }
+    pub fn inbound(self) -> bool {
+        matches!(self, Self::Clientbound | Self::Bidirectional)
+    }
+    pub fn outbound(self) -> bool {
+        matches!(self, Self::Serverbound | Self::Bidirectional)
+    }
+    pub fn intersect(self, other: Self) -> Self {
+        match (
+            self.inbound() && other.inbound(),
+            self.outbound() && other.outbound(),
+        ) {
+            (false, false) => Self::None,
+            (true, false) => Self::Clientbound,
+            (false, true) => Self::Serverbound,
+            (true, true) => Self::Bidirectional,
+        }
+    }
+}
+
+fn validate_split_part(body: &[u8]) -> Result<()> {
+    Part::decode(body).map(|_| ())
+}
+
+/// Handler-backed optional `neoforge:split` registration matching NeoForge
+/// 21.1.248 (`GenericPacketSplitter`, version `"1"`, optional). Offering this
+/// grants nothing by itself; actual authority requires the server's selected
+/// setup for that phase AND matching installed host handlers.
+pub fn registration(phase: Phase, direction: Direction) -> Registration {
+    Registration {
+        phase,
+        id: Id::parse(CHANNEL).expect("constant split channel id"),
+        version: PROTOCOL_VERSION.into(),
+        direction,
+        optional: true,
+        max_body: MAX_BODY,
+        receive: (direction != Direction::Serverbound)
+            .then_some(validate_split_part as fn(&[u8]) -> Result<()>),
+        validate_send: (direction != Direction::Clientbound)
+            .then_some(validate_split_part as fn(&[u8]) -> Result<()>),
+    }
+}
 
 /// First/middle/last markers are separate values, not combinable flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,10 +267,11 @@ pub enum OutboundPacket<'a> {
     Split(Vec<Vec<u8>>),
 }
 
-/// Concrete bounded encoder for configuration and play originals, not an enabled
-/// channel or a host writer. Construct per host protocol/flow/size-limit epoch.
-/// The host supplies the original-packet threshold from its real compression/framing
-/// path; no guessed compressor constants or default transport profile are used.
+/// Concrete bounded encoder for configuration and play originals, not an
+/// enabled channel or a host writer. Construct per host protocol/flow/size-limit
+/// epoch. The host supplies the original-packet threshold from its real
+/// compression/framing path; no guessed compressor constants or default
+/// transport profile are used.
 #[derive(Debug)]
 pub struct OutboundSplitter {
     packet_limit: usize,
@@ -247,8 +315,8 @@ impl OutboundSplitter {
 
     /// `original` is the full encoded wire packet ID + body, BEFORE framing,
     /// compression or encryption. No IDs are translated here. The caller must
-    /// bind bytes to the actual configuration codec, reject recursive split and
-    /// phase-changing/unsupported packets, and possess negotiated authority.
+    /// bind bytes to the actual configuration or play codec, reject recursive split
+    /// and phase-changing/unsupported packets, and possess negotiated authority.
     /// Only the nonnegative packet-ID VarInt is structurally validated here.
     ///
     /// All size/count arithmetic is preflighted before output allocation. Every

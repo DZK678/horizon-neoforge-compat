@@ -1,0 +1,28 @@
+{
+  "baseline": "NeoForge 21.1.248 / Minecraft 1.21.1 / protocol 767",
+  "artifact_sha256": "b4b912457549ff586873ce78b39b08af96f11a0e3a54c6b77576c6a25907083f",
+  "source_files": {
+    "net/neoforged/neoforge/network/payload/KnownRegistryDataMapsPayload.java": "d1ed59c7b44ef95021d6a83c85bb6bd2f4cc03033aa4873357787910f57fe76e",
+    "net/neoforged/neoforge/network/payload/KnownRegistryDataMapsReplyPayload.java": "4cf9aa1f5ee370d6beb6e5ca569e5e2915b4e84a9473cc424b51771e6076e6e8",
+    "net/neoforged/neoforge/network/payload/RegistryDataMapSyncPayload.java": "454bb559036c515e9ac67103c27cfd76648e1c89165c006b7486d3352e6156f2",
+    "net/neoforged/neoforge/network/configuration/RegistryDataMapNegotiation.java": "63f43277e95e61edacb200cb745404ec5e5e04e3777b09458f63ef126954ee75",
+    "net/neoforged/neoforge/network/ConfigurationInitialization.java": "1a6c6c85af5e234035e003cd87d621c7dc238813d26254bd9112391658611f03",
+    "net/neoforged/neoforge/network/NetworkInitialization.java": "b321425176641f7c90864055e3895919364f2397bf0284e00b9a13909750d570",
+    "net/neoforged/neoforge/network/codec/NeoForgeStreamCodecs.java": "a2de86a00f85a3be554b759c72716afdcbda5bfdd6f539b5fa81f846be46c616",
+    "net/neoforged/neoforge/registries/ClientRegistryManager.java": "75a8dc469b1bdd639291305c41c797e9ff78f0d3e6931b089a616707cc1cf66e",
+    "net/neoforged/neoforge/registries/RegistryManager.java": "b0052fa5f541d03f82b62127c6fae5123799c3d1fee5615ec4d7205313232653",
+    "net/neoforged/neoforge/common/NeoForgeEventHandler.java": "0b0e5ff0af64cc6ac0b209c1a675ade40670b44ba1f0f510565ff3f3b9c1380d",
+    "net/neoforged/neoforge/registries/datamaps/DataMapType.java": "d8200657eef32d5bd58cde3c89c548b68fd7fa2518e3b9318860493f9fccde7b",
+    "net/neoforged/neoforge/registries/datamaps/builtin/NeoForgeDataMaps.java": "595f7159b113ab59de4c77b8cae524a3bc32647c3fd1c0e8b8aa3abeb49c2ec9",
+    "net/neoforged/neoforge/registries/datamaps/builtin/BiomeVillagerType.java": "ed669e2994144cc10de8fb9e30d45eea67fd214e03e25d71bea4350cbc6d0dfb",
+    "net/neoforged/neoforge/registries/datamaps/builtin/Compostable.java": "581b2558c0ff8ab09eac2bc326accb26f582c01f56b9502111fb77da4ff95409",
+    "net/neoforged/neoforge/registries/datamaps/builtin/FurnaceFuel.java": "71e2842ed33bba884ea8f4d0daa0ec72a7b1ee6dae1b010f05d8f860050c75c2",
+    "net/neoforged/neoforge/registries/datamaps/builtin/MonsterRoomMob.java": "5a203f4d0918b34e952577929a179df62938a9ad62f820c832d647c16c1ec8cd",
+    "net/neoforged/neoforge/registries/datamaps/builtin/Oxidizable.java": "94e2c09f329ab572d5d6b01050a74e34b3b9a2c970b2c7736fe52606a6943b56",
+    "net/neoforged/neoforge/registries/datamaps/builtin/ParrotImitation.java": "e5690852155cbf2349f080186dd75ea543c2beba2ea53c9292e47472981f22bc",
+    "net/neoforged/neoforge/registries/datamaps/builtin/RaidHeroGift.java": "32bb074d5cbbee290319471c63cab11ef57d4583146d78797a708763a1f5d686",
+    "net/neoforged/neoforge/registries/datamaps/builtin/Strippable.java": "d00eca98f7d7619687ff63be02e79df6e35958ad70ff59a973c016454e0e6850",
+    "net/neoforged/neoforge/registries/datamaps/builtin/VibrationFrequency.java": "b25c5704434954d6570f5ac08c1a2f2adf4ad8a1c004e69c931dc2a223b6b301",
+    "net/neoforged/neoforge/registries/datamaps/builtin/Waxable.java": "0ece8623a643eb2edbd4a13d5fbd52efca2bec22bc5e990a29565cce76fa7717"
+  }
+}

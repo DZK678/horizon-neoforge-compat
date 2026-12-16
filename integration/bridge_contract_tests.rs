@@ -299,7 +299,7 @@ fn companion_split_handler_round_trips_serverbound_originals() {
     let parts = splitter.encode(&original).unwrap();
     assert!(parts.len() >= 2);
     assert!(parts.iter().all(|part| part.len() <= MAX_BODY));
-    let mut reassembler = handler.reassembler();
+    let mut reassembler = handler.reassembler().expect("config reassembler installed");
     let mut restored = None;
     for part in &parts {
         assert!(restored.is_none(), "completes only on the last fragment");
@@ -311,86 +311,296 @@ fn companion_split_handler_round_trips_serverbound_originals() {
 }
 
 #[test]
-fn companion_play_splitter_round_trips_serverbound_play_originals() {
-    let handler = super::CompatSplitHandler;
-    let splitter = handler
-        .play_splitter()
-        .expect("serverbound play splitter installed");
-    let mut original = vec![2u8];
-    original.extend((0..40_000u32).map(|i| (i % 251) as u8));
-    let parts = splitter.encode(&original).unwrap();
-    assert!(parts.len() >= 2);
-    assert!(parts.iter().all(|part| part.len() <= MAX_BODY));
-    let mut reassembler = handler.reassembler();
-    let mut restored = None;
-    for part in &parts {
-        restored = reassembler.receive(part, 0).unwrap();
-    }
-    assert_eq!(restored, Some(original));
-    assert!(splitter.encode(&[2, 0]).is_err());
-}
-
-#[test]
-fn configuration_and_play_split_grants_are_independent() {
+fn play_split_grant_requires_selected_play_channel_and_not_configuration_alone() {
     use horizon_neoforge_compat::{
         codec::{Id, Phase},
         modded::{ConnectionProtocol, ModdedSetup, NetworkChannel},
         negotiation::{Direction, Registration},
+        split,
     };
     use std::collections::BTreeMap;
 
-    fn accept(_: &[u8]) -> horizon_neoforge_compat::Result<()> {
-        Ok(())
+    fn config_only() -> Vec<Registration> {
+        vec![split::registration(
+            Phase::Configuration,
+            Direction::Bidirectional,
+        )]
     }
-    fn play_only_split_registration() -> Vec<Registration> {
-        vec![Registration {
-            phase: Phase::Play,
-            id: Id::parse("neoforge:split").unwrap(),
-            version: "1".into(),
-            direction: Direction::Bidirectional,
-            optional: true,
-            max_body: 32_767,
-            receive: Some(accept),
-            validate_send: Some(accept),
-        }]
+    let config_factory = CompatFactory {
+        pack_sha256: [7; 32],
+        registrations: config_only,
+    };
+    let mut bridge = config_factory.create([7; 32]).unwrap();
+    bridge.receive("neoforge:register", &[0]).unwrap();
+    bridge.receive("neoforge:network", &split_setup_body()).unwrap();
+    assert_eq!(bridge.split_grant(), SplitGrant::Bidirectional);
+    assert_eq!(bridge.play_split_grant(), SplitGrant::None);
+
+    fn play_only_clientbound() -> Vec<Registration> {
+        vec![split::registration(Phase::Play, Direction::Clientbound)]
     }
-    fn play_split_setup_body() -> Vec<u8> {
-        let id = Id::parse("neoforge:split").unwrap();
-        let channels = BTreeMap::from([(id.clone(), NetworkChannel { id, chosen_version: "1".into() })]);
-        ModdedSetup {
-            phases: BTreeMap::from([(ConnectionProtocol::Play, channels)]),
+    fn play_only_serverbound() -> Vec<Registration> {
+        vec![split::registration(Phase::Play, Direction::Serverbound)]
+    }
+    fn play_only_bidirectional() -> Vec<Registration> {
+        vec![split::registration(Phase::Play, Direction::Bidirectional)]
+    }
+    let id = Id::parse("neoforge:split").unwrap();
+    let channels = BTreeMap::from([(
+        id.clone(),
+        NetworkChannel {
+            id,
+            chosen_version: "1".into(),
+        },
+    )]);
+    let play_setup = ModdedSetup {
+        phases: BTreeMap::from([(ConnectionProtocol::Play, channels)]),
+    }
+    .encode()
+    .unwrap();
+
+    for (registrations, expected) in [
+        (play_only_clientbound as fn() -> Vec<Registration>, SplitGrant::Clientbound),
+        (play_only_serverbound as fn() -> Vec<Registration>, SplitGrant::Serverbound),
+        (play_only_bidirectional as fn() -> Vec<Registration>, SplitGrant::Bidirectional),
+    ] {
+        let factory = CompatFactory {
+            pack_sha256: [7; 32],
+            registrations,
+        };
+        let mut bridge = factory.create([7; 32]).unwrap();
+        assert_eq!(bridge.play_split_grant(), SplitGrant::None);
+        bridge.receive("neoforge:register", &[0]).unwrap();
+        assert_eq!(bridge.play_split_grant(), SplitGrant::None);
+        bridge.receive("neoforge:network", &play_setup).unwrap();
+        assert_eq!(bridge.split_grant(), SplitGrant::None);
+        assert_eq!(bridge.play_split_grant(), expected);
+        bridge.reset();
+        assert_eq!(bridge.play_split_grant(), SplitGrant::None);
+
+        let mut unselected = factory.create([7; 32]).unwrap();
+        unselected.receive("neoforge:register", &[0]).unwrap();
+        unselected.receive("neoforge:network", &[0]).unwrap();
+        assert_eq!(unselected.play_split_grant(), SplitGrant::None);
+    }
+}
+
+#[test]
+fn companion_split_handler_round_trips_serverbound_play_originals() {
+    let handler = super::CompatSplitHandler;
+    let splitter = handler
+        .play_splitter()
+        .expect("serverbound play splitter installed");
+    let mut original = vec![18u8];
+    original.extend((0..40_000u32).map(|i| (i % 251) as u8));
+    let parts = splitter.encode(&original).unwrap();
+    assert!(parts.len() >= 2);
+    assert!(parts.iter().all(|part| part.len() <= MAX_BODY));
+    let mut reassembler = handler
+        .play_reassembler()
+        .expect("play reassembler installed");
+    let mut restored = None;
+    for part in &parts {
+        assert!(restored.is_none(), "completes only on the last fragment");
+        restored = reassembler.receive(part, 0).unwrap();
+    }
+    assert_eq!(restored, Some(original));
+    assert!(!reassembler.pending());
+    assert!(
+        splitter.encode(&[18, 0]).is_err(),
+        "an original that fits is never split"
+    );
+}
+
+#[test]
+fn split_registrations_for_matches_exact_installed_host_handlers() {
+    use super::split_registrations_for;
+    use horizon_neoforge_compat::{codec::Phase, negotiation::Direction, split};
+
+    struct CustomHandler {
+        cfg_in: bool,
+        cfg_out: bool,
+        play_in: bool,
+        play_out: bool,
+    }
+    impl SplitHandler for CustomHandler {
+        fn reassembler(&self) -> Option<Box<dyn Reassembly>> {
+            self.cfg_in
+                .then(|| super::CompatSplitHandler.reassembler().unwrap())
         }
-        .encode()
-        .unwrap()
+        fn splitter(&self) -> Option<Box<dyn Splitting>> {
+            self.cfg_out
+                .then(|| super::CompatSplitHandler.splitter().unwrap())
+        }
+        fn play_reassembler(&self) -> Option<Box<dyn Reassembly>> {
+            self.play_in
+                .then(|| super::CompatSplitHandler.play_reassembler().unwrap())
+        }
+        fn play_splitter(&self) -> Option<Box<dyn Splitting>> {
+            self.play_out
+                .then(|| super::CompatSplitHandler.play_splitter().unwrap())
+        }
     }
 
-    // Configuration-only registration never grants play split.
-    let cfg_factory = CompatFactory {
-        pack_sha256: [7; 32],
-        registrations: split_registration,
+    let empty = CustomHandler {
+        cfg_in: false,
+        cfg_out: false,
+        play_in: false,
+        play_out: false,
     };
-    let mut cfg_bridge = cfg_factory.create([7; 32]).unwrap();
-    cfg_bridge.receive("neoforge:register", &[0]).unwrap();
-    cfg_bridge
-        .receive("neoforge:network", &split_setup_body())
-        .unwrap();
-    assert_eq!(cfg_bridge.split_grant(), SplitGrant::Clientbound);
-    assert_eq!(cfg_bridge.play_split_grant(), SplitGrant::None);
+    assert!(split_registrations_for(&empty).is_empty());
 
-    // Play-only registration grants play split without granting configuration split.
-    let play_factory = CompatFactory {
-        pack_sha256: [7; 32],
-        registrations: play_only_split_registration,
+    let cases = [
+        (true, false, false, false, vec![(Phase::Configuration, Direction::Clientbound)]),
+        (false, true, false, false, vec![(Phase::Configuration, Direction::Serverbound)]),
+        (true, true, false, false, vec![(Phase::Configuration, Direction::Bidirectional)]),
+        (false, false, true, false, vec![(Phase::Play, Direction::Clientbound)]),
+        (false, false, false, true, vec![(Phase::Play, Direction::Serverbound)]),
+        (false, false, true, true, vec![(Phase::Play, Direction::Bidirectional)]),
+        (
+            true,
+            false,
+            false,
+            true,
+            vec![
+                (Phase::Configuration, Direction::Clientbound),
+                (Phase::Play, Direction::Serverbound),
+            ],
+        ),
+    ];
+    for (cfg_in, cfg_out, play_in, play_out, expected) in cases {
+        let handler = CustomHandler {
+            cfg_in,
+            cfg_out,
+            play_in,
+            play_out,
+        };
+        let regs = split_registrations_for(&handler);
+        let actual: Vec<(Phase, Direction)> =
+            regs.iter().map(|r| (r.phase, r.direction)).collect();
+        assert_eq!(actual, expected);
+        assert!(regs.iter().all(|r| {
+            r.id.as_str() == split::CHANNEL && r.version == split::PROTOCOL_VERSION && r.optional
+        }));
+    }
+
+    let full = split_registrations_for(&super::CompatSplitHandler);
+    assert_eq!(
+        full.iter().map(|r| (r.phase, r.direction)).collect::<Vec<_>>(),
+        vec![
+            (Phase::Configuration, Direction::Bidirectional),
+            (Phase::Play, Direction::Bidirectional),
+        ]
+    );
+}
+
+#[test]
+fn compat_bridge_split_grants_follow_loader_unregister_failure_and_announcements() {
+    use horizon_neoforge_compat::{
+        codec::{self, CommonRegister, CommonVersion, Id, Phase},
+        modded::{ConnectionProtocol, ModdedSetup, NetworkChannel},
+        negotiation::Registration,
     };
-    let mut play_bridge = play_factory.create([7; 32]).unwrap();
-    play_bridge.receive("neoforge:register", &[0]).unwrap();
-    play_bridge
-        .receive("neoforge:network", &play_split_setup_body())
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn full_split_regs() -> Vec<Registration> {
+        super::split_registrations_for(&super::CompatSplitHandler)
+    }
+
+    let split_id = Id::parse("neoforge:split").unwrap();
+    let cfg_only_setup = ModdedSetup {
+        phases: BTreeMap::from([(
+            ConnectionProtocol::Configuration,
+            BTreeMap::from([(
+                split_id.clone(),
+                NetworkChannel {
+                    id: split_id.clone(),
+                    chosen_version: "1".into(),
+                },
+            )]),
+        )]),
+    }
+    .encode()
+    .unwrap();
+
+    let factory = CompatFactory {
+        pack_sha256: [7; 32],
+        registrations: full_split_regs,
+    };
+    let mut bridge = factory.create([7; 32]).unwrap();
+    // Opening unregister before query does not prevent setup.
+    bridge
+        .receive(
+            "minecraft:unregister",
+            &codec::encode_dinnerbone(&BTreeSet::from([split_id.clone()])).unwrap(),
+        )
         .unwrap();
-    assert_eq!(play_bridge.split_grant(), SplitGrant::None);
-    assert_eq!(play_bridge.play_split_grant(), SplitGrant::Bidirectional);
-    play_bridge.reset();
-    assert_eq!(play_bridge.play_split_grant(), SplitGrant::None);
+    bridge
+        .receive(
+            "minecraft:register",
+            &codec::encode_dinnerbone(&BTreeSet::from([split_id.clone()])).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(bridge.split_grant(), SplitGrant::None);
+    assert_eq!(bridge.play_split_grant(), SplitGrant::None);
+    bridge.receive("neoforge:register", &[0]).unwrap();
+    assert_eq!(bridge.split_grant(), SplitGrant::None);
+    assert_eq!(bridge.play_split_grant(), SplitGrant::None);
+    bridge.receive("neoforge:network", &cfg_only_setup).unwrap();
+    assert_eq!(bridge.split_grant(), SplitGrant::Bidirectional);
+    assert_eq!(bridge.play_split_grant(), SplitGrant::None);
+
+    // c:register announcing play neoforge:split does not grant play split.
+    bridge
+        .receive("c:version", &CommonVersion { versions: vec![1] }.encode().unwrap())
+        .unwrap();
+    bridge
+        .receive(
+            "c:register",
+            &CommonRegister {
+                version: 1,
+                phase: Phase::Play,
+                channels: BTreeSet::from([split_id.clone()]),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(bridge.play_split_grant(), SplitGrant::None);
+
+    // Post-setup minecraft:unregister revokes config split and minecraft:register cannot revive it.
+    bridge
+        .receive(
+            "minecraft:unregister",
+            &codec::encode_dinnerbone(&BTreeSet::from([split_id.clone()])).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(bridge.split_grant(), SplitGrant::None);
+    bridge
+        .receive(
+            "minecraft:register",
+            &codec::encode_dinnerbone(&BTreeSet::from([split_id.clone()])).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(bridge.split_grant(), SplitGrant::None);
+
+    // Raw neoforge:split into bridge.receive fails terminally.
+    let mut raw_bridge = factory.create([7; 32]).unwrap();
+    raw_bridge.receive("neoforge:register", &[0]).unwrap();
+    raw_bridge.receive("neoforge:network", &cfg_only_setup).unwrap();
+    assert_eq!(raw_bridge.split_grant(), SplitGrant::Bidirectional);
+    assert!(raw_bridge.receive("neoforge:split", &[2, 1, 7]).is_err());
+    assert_eq!(raw_bridge.split_grant(), SplitGrant::None);
+    assert_eq!(raw_bridge.play_split_grant(), SplitGrant::None);
+
+    // Production finish refusal clears all grants.
+    let mut finish_bridge = factory.create([7; 32]).unwrap();
+    finish_bridge.receive("neoforge:register", &[0]).unwrap();
+    finish_bridge.receive("neoforge:network", &cfg_only_setup).unwrap();
+    assert_eq!(finish_bridge.split_grant(), SplitGrant::Bidirectional);
+    assert!(finish_bridge.finish().is_err());
+    assert_eq!(finish_bridge.split_grant(), SplitGrant::None);
+    assert_eq!(finish_bridge.play_split_grant(), SplitGrant::None);
 }
 
 /// GOAL.md step 3: a profile on the companion's test-play factory, with or
@@ -405,6 +615,7 @@ fn test_play_profile(play: bool) -> Profile {
         Arc::new(super::TestPlayFactory {
             pack_sha256: [7; 32],
             split_direction: None,
+            play_split_direction: None,
         }),
     )
     .unwrap();
@@ -538,6 +749,7 @@ fn test_play_factory_checks_inventory_and_starts_fresh_epochs() {
     let factory = super::TestPlayFactory {
         pack_sha256: [7; 32],
         split_direction: None,
+        play_split_direction: None,
     };
     assert_eq!(
         factory.create([8; 32]).err(),
@@ -546,6 +758,7 @@ fn test_play_factory_checks_inventory_and_starts_fresh_epochs() {
     let zero = super::TestPlayFactory {
         pack_sha256: [0; 32],
         split_direction: None,
+        play_split_direction: None,
     };
     assert_eq!(
         zero.create([0; 32]).err(),
@@ -556,21 +769,6 @@ fn test_play_factory_checks_inventory_and_starts_fresh_epochs() {
     first.reset();
     assert!(first.finish().is_err());
     assert!(first.receive("neoforge:network", &[0]).is_err());
-
-    use horizon_neoforge_compat::negotiation::Direction;
-    for direction in [
-        Direction::Clientbound,
-        Direction::Serverbound,
-        Direction::Bidirectional,
-    ] {
-        let dir_factory = super::TestPlayFactory {
-            pack_sha256: [7; 32],
-            split_direction: Some(direction),
-        };
-        let mut bridge = dir_factory.create([7; 32]).unwrap();
-        let query = bridge.receive("neoforge:register", &[0]).unwrap();
-        assert_eq!(query.len(), 1);
-    }
 }
 
 /// GOAL.md steps 4-5: a test-play profile on the companion's plug factory for

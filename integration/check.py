@@ -67,6 +67,8 @@ def main():
         print('PASS: clean application, reverse check, duplicate application refused')
         net = (root / NET).read_text()
         early = (root / EARLY).read_text()
+        early_tests = (root / 'crates/horizon-client/src/net/early_configuration_tests.rs').read_text()
+        conn_src = (root / 'crates/horizon-protocol/src/connection.rs').read_text()
         writer_src = (root / 'crates/horizon-client/src/net/queued_writer.rs').read_text()
         owner_src = (root / 'crates/horizon-client/src/net/ordered_owner.rs').read_text()
         owner_tests = (root / 'crates/horizon-client/src/net/ordered_owner_tests.rs').read_text()
@@ -94,7 +96,8 @@ def main():
                 self.assertEqual(positions, sorted(positions))
                 # Early replies and keepalives admit under the epoch fence, never a
                 # fresh capture; the fresh-capture route is only the fence-less case.
-                self.assertIn('Some(fence) => writer.send_epoch_batch(bodies, fence)', net)
+                self.assertIn('Some(fence) => writer.prepare_epoch_batch(bodies, fence)', net)
+                self.assertIn('.send_prepared_batch(prepared)', net)
                 self.assertEqual(body.count('.admission_fence()'), 4)
                 self.assertIn('owner_fence.as_ref()', body)
             def test_explicit_profile_survives_play_reconfiguration_and_transfer(self):
@@ -152,18 +155,66 @@ def main():
                     'owner_splits_negotiated_serverbound_play_reply_as_one_batch',
                     'owner_play_split_both_directions_cross_tcp_compression_encryption_matrix',
                     'owner_generic_play_jobs_are_phase_fenced_and_accounted_on_tcp_matrix',
+                    'owner_play_split_refuses_wrong_phase_direction_recursive_and_phase_change',
+                    'owner_play_split_idle_deadline_and_reconfiguration_reset',
                 ):
                     self.assertIn(f'fn {name}()', owner_tests)
                 self.assertIn('fn play_splitter(&self)', early)
+                self.assertIn('fn play_split_grant(&self)', early)
                 self.assertIn('prepare_play_outbound', owner_src)
+                self.assertIn('serverbound_id(State::Play, sb::CUSTOM_PAYLOAD)', owner_src)
                 self.assertIn('verify_fragments(&original, &fragments)', owner_src)
+                self.assertIn('decode_reassembled_play', net)
+                self.assertIn('incomplete_split_at_reconfiguration', net)
                 self.assertIn('.prepare_play_batch(bodies, fence)', net)
                 self.assertIn('.send_prepared_batch(prepared)', net)
                 self.assertIn('pub(crate) fn prepare_packet(', writer_src)
+                self.assertIn('capture_configuration_transition', writer_src)
                 self.assertIn('configuration_order.capture_play()', writer_src)
                 self.assertIn('preframed contents bypass ordered adapter routing', writer_src)
                 self.assertIn('ledger.charge_play(1, bytes)', writer_src)
                 self.assertIn('for wire in TCP_MATRIX', owner_tests)
+            def test_transport_budgets_are_enforced_across_all_phases(self):
+                # GOAL.md step 11: raw-wire observation + idle polling in
+                # login/config/play (including unknown wire ids and empty
+                # compressed frames), host pending byte ceiling bypassing blocked
+                # heads, fallible envelope caps, and permit reservation before
+                # ledger/budget debits.
+                self.assertIn('pub fn recv_observed_polling(', conn_src)
+                self.assertIn('Next::Empty => {', conn_src)
+                self.assertIn('MAX_HOST_PENDING_BYTES', early)
+                self.assertIn('Failure("host_pending_budget_exceeded")', early)
+                self.assertIn(
+                    'host_completions_enforce_pending_byte_budget_and_bypass_blocked_head',
+                    early_tests,
+                )
+                self.assertIn('pub(crate) const MAX_BATCH_ENVELOPES: usize = 256;', owner_src)
+                self.assertIn('"reply_envelope_limit"', owner_src)
+                for needle in (
+                    'pub(crate) fn prepare_epoch_batch(',
+                    'fn reserve_bytes(',
+                    'fn publish_batch(',
+                    '"prepared batch from another writer"',
+                ):
+                    self.assertIn(needle, writer_src)
+                emit_play = net[net.index('fn emit_play_bodies('):net.index('fn emit_early_bodies(')]
+                self.assertLess(
+                    emit_play.index('.prepare_play_batch(bodies, fence)'),
+                    emit_play.index('ledger.charge_play('),
+                )
+                emit_early = net[net.index('fn emit_early_bodies('):net.index('fn emit_reply_batch(')]
+                self.assertLess(
+                    emit_early.index('prepare_epoch_batch(bodies, fence)'),
+                    emit_early.index('budget.outbound('),
+                )
+                for name in (
+                    'owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play',
+                    'owner_play_split_idle_deadline_matrix_covers_slow_drip_fragments_and_replacement',
+                    'owner_whole_batch_atomic_admission_under_backpressure_and_budget_limits',
+                    'owner_batch_envelope_limit_and_fallible_admission_expose_zero_fragments',
+                    'owner_play_serialized_split_emission_never_interleaves_concurrent_game_writes',
+                ):
+                    self.assertIn(f'fn {name}()', owner_tests)
             def test_host_completion_is_epoch_owned_and_awaited(self):
                 # Asynchronous host work is begun through the epoch's own sink,
                 # drained (fenced and charged) every loop iteration without further
@@ -198,6 +249,41 @@ def main():
                 self.assertIn('(SplitAuthority::Ungranted, true)', sync)
                 self.assertIn('if let Some(handler) = &self.split', sync)
                 self.assertIn('split_grant_revoked_during_assembly', sync)
+            def test_split_authority_is_per_phase_handler_backed_and_never_inferred(self):
+                # GOAL.md step 10: every phase/direction split handler defaults to
+                # None, play exit clears the committed grant, incomplete config
+                # split refuses at finish, sticky play revocations and post-finish
+                # grant re-reads hold, prepare_play_outbound validates batches,
+                # and the three phase/direction/inference tests are present.
+                for needle in (
+                    'fn reassembler(&self) -> Option<Box<dyn Reassembly>>',
+                    'fn play_reassembler(&self) -> Option<Box<dyn Reassembly>>',
+                    'fn play_splitter(&self) -> Option<Box<dyn Splitting>>',
+                    'pub(crate) fn committed_play_split_grant(&self) -> SplitGrant',
+                ):
+                    self.assertIn(needle, early)
+                for needle in (
+                    '.and_then(|handler| handler.play_reassembler())',
+                    'play_split_handler_not_installed',
+                    'struct PlayGrantDropGuard',
+                ):
+                    self.assertIn(needle, net)
+                for needle in (
+                    'incomplete_split_at_finish',
+                    'play_inbound_revoked',
+                    'play_outbound_revoked',
+                    'committed_play_split_grant()',
+                    'reply_count_limit',
+                    'reply_split_size_limit',
+                    'valid_id(&reply.channel)',
+                ):
+                    self.assertIn(needle, owner_src)
+                for name in (
+                    'owner_split_authority_requires_matching_phase_and_direction_host_handlers',
+                    'owner_split_authority_never_infers_from_registration_common_or_threshold',
+                    'owner_split_authority_refuses_incomplete_config_split_at_finish_and_sticky_play_revocation',
+                ):
+                    self.assertIn(f'fn {name}()', owner_tests)
             def test_outbound_split_is_negotiated_verified_and_atomic(self):
                 # Over-limit replies need the negotiated serverbound grant AND an
                 # installed splitter (none by default); bridges never emit raw
@@ -320,6 +406,71 @@ def main():
                 self.assertIn('let registries = configure_with_profile(', body)
                 self.assertIn('if early_profile.is_none()\n        && payloads.local.has_mod_declarations()', net)
                 self.assertIn('resources,\n        payloads,\n        initial,\n        None,', net)
+            def test_transport_runtime_direct_framing_and_awaited_write_failure_cleanup(self):
+                # GOAL.md step 12 (transport-runtime): pre-mapped split/prepared
+                # batches enter direct framing ONLY with authority and a phase
+                # fence (never ordinary adapter translation twice), writes are
+                # awaited, and worker/write failures fail the ledger and close
+                # the socket without ack.
+                for needle in [
+                    'pub fn send_configuration_direct_batch(',
+                    'pub fn send_play_direct_batch(',
+                    'direct configuration batch cannot finish',
+                    'direct play batch cannot change phase',
+                    'direct_configuration_and_play_batches_frame_without_second_translation_and_refuse_phase_changes',
+                    'direct_batch_mid_write_failure_closes_transport_and_blocks_later_writes',
+                ]:
+                    self.assertIn(needle, conn_src)
+                for needle in [
+                    'pub(crate) fn prepare_direct_epoch_batch(',
+                    'pub(crate) fn prepare_direct_play_batch(',
+                    'writer.send_configuration_direct_batch(&bodies, fence)',
+                    'writer.send_play_direct_batch(&bodies, fence)',
+                    'unfenced direct batch',
+                    'ledger.fail();',
+                ]:
+                    self.assertIn(needle, writer_src)
+                for needle in [
+                    'pub(crate) enum PreparedOutbound {',
+                    'encode_wire_configuration_custom_payload(',
+                    'encode_wire_play_custom_payload(',
+                    'Ok(PreparedOutbound::Direct(out))',
+                    'Ok(PreparedOutbound::Direct(output))',
+                ]:
+                    self.assertIn(needle, owner_src)
+                for needle in [
+                    'fn emit_direct_early_bodies(',
+                    'fn emit_direct_play_bodies(',
+                    'ordered_owner::PreparedOutbound::Direct(bodies)',
+                ]:
+                    self.assertIn(needle, net)
+                direct_early = net[net.index('fn emit_direct_early_bodies('):net.index('fn emit_reply_batch(')]
+                self.assertLess(
+                    direct_early.index('prepare_direct_epoch_batch('),
+                    direct_early.index('budget.outbound('),
+                )
+                self.assertLess(
+                    direct_early.index('budget.outbound('),
+                    direct_early.index('send_prepared_batch('),
+                )
+                self.assertIn('receipt.wait(timeout)', direct_early)
+                direct_play = net[net.index('fn emit_direct_play_bodies('):net.index('fn emit_direct_early_bodies(')]
+                self.assertLess(
+                    direct_play.index('prepare_direct_play_batch('),
+                    direct_play.index('ledger.charge_play('),
+                )
+                self.assertLess(
+                    direct_play.index('ledger.charge_play('),
+                    direct_play.index('send_prepared_batch('),
+                )
+                self.assertIn('receipt.wait(EARLY_WRITE_TIMEOUT)', direct_play)
+                for test_name in [
+                    'owner_direct_framing_route_requires_authority_and_never_double_translates',
+                    'owner_awaited_write_failure_in_configuration_closes_socket_and_resets_loader_without_ack',
+                    'owner_awaited_write_failure_in_play_closes_socket_and_revokes_play_split_without_ack',
+                    'owner_direct_batch_admission_refuses_unfenced_stale_and_wrong_writer_batches',
+                ]:
+                    self.assertIn(f'fn {test_name}()', owner_tests)
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Structure)
         assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
         flags = []

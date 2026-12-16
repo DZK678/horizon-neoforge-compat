@@ -9,7 +9,7 @@ pub const MAX_ID: usize = 256;
 pub const MAX_STRING: usize = 1_024;
 pub const MAX_VERSIONS: usize = 32;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(String);
 impl Id {
     /// ResourceLocation shorthand is normalized to minecraft:. ASCII grammar only.

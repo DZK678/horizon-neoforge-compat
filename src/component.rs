@@ -126,22 +126,22 @@ impl Component {
         budget.node()?;
         match value {
             NbtData::String(text) => Ok(Component::Literal(text.clone())),
-            NbtData::List { values, .. } => {
+            NbtData::List {
+                element_type,
+                values,
+            } => {
                 if values.is_empty() {
                     return Err(Error::Invalid("component empty list"));
                 }
                 let mut siblings = Vec::new();
                 for value in values {
-                    siblings.push(Self::decode_with(value, depth + 1, budget)?);
+                    let (inner, inner_depth) =
+                        unwrap_list_element(*element_type, value, depth + 1, budget)?;
+                    siblings.push(Self::decode_with(inner, inner_depth, budget)?);
                 }
                 Ok(Component::Siblings(siblings))
             }
-            NbtData::Compound(entries) => {
-                if is_nbt_ops_wrapper(entries) {
-                    return Self::decode_with(&entries[0].1, depth + 1, budget);
-                }
-                Self::object(entries, depth, budget)
-            }
+            NbtData::Compound(entries) => Self::object(entries, depth, budget),
             _ => Err(Error::Invalid("component root kind")),
         }
     }
@@ -166,7 +166,7 @@ impl Component {
             return Err(Error::Invalid("component without content"));
         };
         if let Some(kind) = find_opt(entries, "type") {
-            if !key_is(string(kind)?, content_name) {
+            if !key_is(string(kind)?, expected_type_name(content_name)) {
                 return Err(Error::Invalid("component type mismatch"));
             }
         }
@@ -329,7 +329,11 @@ fn decode_separator(
 
 /// Decode a non-empty `extra` list of child components.
 fn decode_children(value: &NbtData, depth: usize, budget: &mut Budget) -> Result<Vec<Component>> {
-    let NbtData::List { values, .. } = value else {
+    let NbtData::List {
+        element_type,
+        values,
+    } = value
+    else {
         return Err(Error::Invalid("component child list"));
     };
     if values.is_empty() {
@@ -337,7 +341,8 @@ fn decode_children(value: &NbtData, depth: usize, budget: &mut Budget) -> Result
     }
     let mut children = Vec::new();
     for value in values {
-        children.push(Component::decode_with(value, depth + 1, budget)?);
+        let (inner, inner_depth) = unwrap_list_element(*element_type, value, depth + 1, budget)?;
+        children.push(Component::decode_with(inner, inner_depth, budget)?);
     }
     Ok(children)
 }
@@ -349,12 +354,17 @@ fn decode_translatable_args(
     depth: usize,
     budget: &mut Budget,
 ) -> Result<Vec<TranslatableArg>> {
-    let NbtData::List { values, .. } = value else {
+    let NbtData::List {
+        element_type,
+        values,
+    } = value
+    else {
         return Err(Error::Invalid("component child list"));
     };
     let mut args = Vec::new();
     for value in values {
-        args.push(decode_translatable_arg(value, depth + 1, budget)?);
+        let (inner, inner_depth) = unwrap_list_element(*element_type, value, depth + 1, budget)?;
+        args.push(decode_translatable_arg(inner, inner_depth, budget)?);
     }
     Ok(args)
 }
@@ -392,18 +402,43 @@ fn decode_translatable_arg(
             budget.node()?;
             Ok(TranslatableArg::DoubleBits(*v))
         }
-        NbtData::Compound(entries) if is_nbt_ops_wrapper(entries) => {
-            budget.node()?;
-            decode_translatable_arg(&entries[0].1, depth + 1, budget)
-        }
         _ => Ok(TranslatableArg::Component(Component::decode_with(
             value, depth, budget,
         )?)),
     }
 }
 
+/// Unwrap one layer of `NbtOps` heterogeneous-list compound wrapping (`{"": <value>}`)
+/// for elements inside a `TAG_List` of `TAG_Compound` (`element_type == 10`).
+fn unwrap_list_element<'a>(
+    element_type: u8,
+    value: &'a NbtData,
+    depth: usize,
+    budget: &mut Budget,
+) -> Result<(&'a NbtData, usize)> {
+    if element_type == 10 {
+        if let NbtData::Compound(entries) = value {
+            if is_nbt_ops_wrapper(entries) {
+                if depth > MAX_COMPONENT_DEPTH {
+                    return Err(Error::Limit("component depth"));
+                }
+                budget.node()?;
+                return Ok((&entries[0].1, depth + 1));
+            }
+        }
+    }
+    Ok((value, depth))
+}
+
 fn is_nbt_ops_wrapper(entries: &[(NbtString, NbtData)]) -> bool {
     entries.len() == 1 && entries[0].0.modified_utf8().is_empty()
+}
+
+fn expected_type_name(content_name: &'static str) -> &'static str {
+    match content_name {
+        "translate" => "translatable",
+        other => other,
+    }
 }
 
 /// The keys consumed by each content variant; everything else on a compound is

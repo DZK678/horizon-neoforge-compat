@@ -37,7 +37,8 @@
 //! splitting, transport, global epoch allocator, or Horizon content implementation.
 
 use crate::{
-    codec::{Id, Reader, Writer},
+    codec::{Id, Phase, Reader, Writer, MAX_BODY},
+    negotiation::{Direction, Registration},
     registry::Snapshot,
     Error, Result,
 };
@@ -46,6 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const START_CHANNEL: &str = "neoforge:frozen_registry_sync_start";
 pub const SNAPSHOT_CHANNEL: &str = "neoforge:frozen_registry";
 pub const COMPLETED_CHANNEL: &str = "neoforge:frozen_registry_sync_completed";
+pub const VERSION: &str = "1";
 /// Hard local ceiling for the start list, independent of configurable budgets.
 pub const MAX_SYNC_REGISTRIES: usize = 256;
 
@@ -162,6 +164,9 @@ pub trait RegistrySyncHost {
         snapshots: &BTreeMap<Id, Snapshot>,
     ) -> Result<Self::Prepared>;
     fn commit_atomically(&mut self, epoch: u64, prepared: Self::Prepared) -> Result<()>;
+    /// Optional teardown hook invoked at most once when this epoch fails,
+    /// closes, or is poisoned by the surrounding task runner.
+    fn clear_epoch(&mut self, _epoch: u64) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +211,7 @@ pub struct RegistrySync<H: RegistrySyncHost> {
     expected: BTreeSet<Id>,
     staged: BTreeMap<Id, Snapshot>,
     usage: SyncUsage,
+    host_cleared: bool,
 }
 impl<H: RegistrySyncHost> RegistrySync<H> {
     pub fn new(epoch: u64, host: H, limits: SyncLimits) -> Result<Self> {
@@ -221,6 +227,7 @@ impl<H: RegistrySyncHost> RegistrySync<H> {
             expected: BTreeSet::new(),
             staged: BTreeMap::new(),
             usage: SyncUsage::default(),
+            host_cleared: false,
         })
     }
     pub fn epoch(&self) -> u64 {
@@ -236,6 +243,26 @@ impl<H: RegistrySyncHost> RegistrySync<H> {
     /// Accepted usage so far; failed inputs may be charged before their rejection.
     pub fn usage(&self) -> SyncUsage {
         self.usage
+    }
+    fn clear_host_once(&mut self) {
+        if !self.host_cleared {
+            self.host_cleared = true;
+            self.host.clear_epoch(self.epoch);
+        }
+    }
+    /// Close and poison this epoch, revoking host state at most once.
+    pub fn close(&mut self) {
+        self.poison();
+    }
+    pub(crate) fn poison(&mut self) {
+        let was_poisoned = self.state == SyncState::Poisoned;
+        self.state = SyncState::Poisoned;
+        self.staged.clear();
+        self.expected.clear();
+        if !was_poisoned && self.failure.is_none() {
+            self.failure = Some(Error::State("registry sync epoch closed"));
+        }
+        self.clear_host_once();
     }
     pub fn expected_registries(&self) -> &BTreeSet<Id> {
         &self.expected
@@ -356,11 +383,31 @@ impl<H: RegistrySyncHost> RegistrySync<H> {
         let correct = self.state == required;
         // Set BEFORE any parsing or host callback, so a caught panic cannot retry.
         self.state = SyncState::Poisoned;
+        struct StepGuard<'a, H: RegistrySyncHost> {
+            sync: &'a mut RegistrySync<H>,
+            completed: bool,
+        }
+        impl<H: RegistrySyncHost> Drop for StepGuard<'_, H> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    self.sync.staged.clear();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.sync.clear_host_once();
+                    }));
+                }
+            }
+        }
+        let mut guard = StepGuard {
+            sync: self,
+            completed: false,
+        };
         let result = if correct {
-            f(self)
+            f(guard.sync)
         } else {
             Err(Error::State("registry sync task ordering"))
         };
+        guard.completed = true;
+        drop(guard);
         match result {
             Ok(value) => {
                 self.state = next;
@@ -369,6 +416,7 @@ impl<H: RegistrySyncHost> RegistrySync<H> {
             Err(error) => {
                 self.staged.clear();
                 self.failure = Some(error.clone());
+                self.clear_host_once();
                 Err(error)
             }
         }
@@ -379,4 +427,54 @@ fn bounded_add(current: usize, added: usize, max: usize, name: &'static str) -> 
         .checked_add(added)
         .filter(|n| *n <= max)
         .ok_or(Error::Limit(name))
+}
+
+/// Exact baseline channel registrations for `SyncRegistries`
+/// (`neoforge:frozen_registry_sync_start`, `neoforge:frozen_registry`,
+/// `neoforge:frozen_registry_sync_completed`, configuration, optional, v1).
+pub fn registrations() -> Result<Vec<Registration>> {
+    fn validate_start(bytes: &[u8]) -> Result<()> {
+        FrozenRegistrySyncStartPayload::decode(bytes)?;
+        Ok(())
+    }
+    fn validate_snapshot(bytes: &[u8]) -> Result<()> {
+        Snapshot::decode(bytes)?;
+        Ok(())
+    }
+    fn validate_completed(bytes: &[u8]) -> Result<()> {
+        FrozenRegistrySyncCompletedPayload::decode(bytes)?;
+        Ok(())
+    }
+    Ok(vec![
+        Registration {
+            phase: Phase::Configuration,
+            id: Id::parse(START_CHANNEL)?,
+            version: VERSION.into(),
+            direction: Direction::Clientbound,
+            optional: true,
+            max_body: MAX_BODY,
+            receive: Some(validate_start),
+            validate_send: None,
+        },
+        Registration {
+            phase: Phase::Configuration,
+            id: Id::parse(SNAPSHOT_CHANNEL)?,
+            version: VERSION.into(),
+            direction: Direction::Clientbound,
+            optional: true,
+            max_body: MAX_BODY,
+            receive: Some(validate_snapshot),
+            validate_send: None,
+        },
+        Registration {
+            phase: Phase::Configuration,
+            id: Id::parse(COMPLETED_CHANNEL)?,
+            version: VERSION.into(),
+            direction: Direction::Bidirectional,
+            optional: true,
+            max_body: 0,
+            receive: Some(validate_completed),
+            validate_send: Some(validate_completed),
+        },
+    ])
 }

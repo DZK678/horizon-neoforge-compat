@@ -295,7 +295,7 @@ fn outbound_rejects_empty_truncated_negative_and_overflow_ids_even_unsplit() {
 }
 
 #[test]
-fn outbound_configuration_or_play_only_and_invalid_thresholds_refuse() {
+fn outbound_configuration_and_play_only_and_invalid_thresholds_refuse() {
     for flow in [Flow::Clientbound, Flow::Serverbound] {
         for protocol in [
             ConnectionProtocol::Handshaking,
@@ -311,6 +311,25 @@ fn outbound_configuration_or_play_only_and_invalid_thresholds_refuse() {
             assert!(OutboundSplitter::new(flow, protocol, 27).is_ok());
             assert!(OutboundSplitter::new(flow, protocol, MAX_PACKET_BYTES).is_ok());
         }
+    }
+}
+
+#[test]
+fn outbound_play_splits_and_roundtrips_both_directions() {
+    for (flow, threshold) in [
+        (Flow::Clientbound, 1_048_576),
+        (Flow::Serverbound, SERVERBOUND_BODY_BYTES),
+    ] {
+        let encoder = OutboundSplitter::new(flow, ConnectionProtocol::Play, threshold).unwrap();
+        let small = vec![0x12; threshold];
+        assert_eq!(
+            encoder.encode(&small).unwrap(),
+            OutboundPacket::Unsplit(&small)
+        );
+        let large = vec![0x34; threshold + 1];
+        let bodies = split_bodies(encoder.encode(&large).unwrap());
+        assert!(bodies.len() >= 2);
+        roundtrip_bodies(&bodies, &large);
     }
 }
 
@@ -612,6 +631,101 @@ fn outbound_adjacent_thresholds_at_directional_content_saturation() {
             assert_eq!(&bodies[0][4..], &original[..width]);
             assert_eq!(&bodies[1][2..], &original[width..]);
             roundtrip_bodies(&bodies, &original);
+        }
+    }
+}
+
+#[test]
+fn split_grant_directions_and_intersection_match_per_phase_semantics() {
+    use horizon_neoforge_compat::negotiation::Direction;
+
+    assert_eq!(SplitGrant::default(), SplitGrant::None);
+    assert!(!SplitGrant::None.inbound() && !SplitGrant::None.outbound());
+    assert_eq!(
+        SplitGrant::from_direction(Direction::Clientbound),
+        SplitGrant::Clientbound
+    );
+    assert!(SplitGrant::Clientbound.inbound() && !SplitGrant::Clientbound.outbound());
+    assert_eq!(
+        SplitGrant::from_direction(Direction::Serverbound),
+        SplitGrant::Serverbound
+    );
+    assert!(!SplitGrant::Serverbound.inbound() && SplitGrant::Serverbound.outbound());
+    assert_eq!(
+        SplitGrant::from_direction(Direction::Bidirectional),
+        SplitGrant::Bidirectional
+    );
+    assert!(SplitGrant::Bidirectional.inbound() && SplitGrant::Bidirectional.outbound());
+
+    assert_eq!(
+        SplitGrant::Bidirectional.intersect(SplitGrant::Clientbound),
+        SplitGrant::Clientbound
+    );
+    assert_eq!(
+        SplitGrant::Bidirectional.intersect(SplitGrant::Serverbound),
+        SplitGrant::Serverbound
+    );
+    assert_eq!(
+        SplitGrant::Clientbound.intersect(SplitGrant::Serverbound),
+        SplitGrant::None
+    );
+    assert_eq!(
+        SplitGrant::Bidirectional.intersect(SplitGrant::None),
+        SplitGrant::None
+    );
+}
+
+#[test]
+fn split_registration_matches_baseline_and_validates_part_frames() {
+    use horizon_neoforge_compat::{
+        codec::{Phase, MAX_BODY},
+        negotiation::Direction,
+    };
+
+    for phase in [Phase::Configuration, Phase::Play] {
+        for direction in [
+            Direction::Clientbound,
+            Direction::Serverbound,
+            Direction::Bidirectional,
+        ] {
+            let reg = registration(phase, direction);
+            assert_eq!(reg.phase, phase);
+            assert_eq!(reg.id.as_str(), CHANNEL);
+            assert_eq!(reg.version, PROTOCOL_VERSION);
+            assert_eq!(reg.version, "1");
+            assert!(reg.optional);
+            assert_eq!(reg.max_body, MAX_BODY);
+
+            let valid_part = frame(1, &[0x2a]);
+            let invalid_empty = vec![1, 1];
+            let invalid_marker = frame(3, &[0x2a]);
+
+            match direction {
+                Direction::Clientbound => {
+                    let rx = reg.receive.expect("clientbound needs receive validator");
+                    assert!(reg.validate_send.is_none());
+                    assert!(rx(&valid_part).is_ok());
+                    assert!(rx(&invalid_empty).is_err());
+                    assert!(rx(&invalid_marker).is_err());
+                }
+                Direction::Serverbound => {
+                    assert!(reg.receive.is_none());
+                    let tx = reg.validate_send.expect("serverbound needs send validator");
+                    assert!(tx(&valid_part).is_ok());
+                    assert!(tx(&invalid_empty).is_err());
+                    assert!(tx(&invalid_marker).is_err());
+                }
+                Direction::Bidirectional => {
+                    let rx = reg.receive.expect("bidirectional needs receive validator");
+                    let tx = reg
+                        .validate_send
+                        .expect("bidirectional needs send validator");
+                    assert!(rx(&valid_part).is_ok());
+                    assert!(tx(&valid_part).is_ok());
+                    assert!(rx(&invalid_marker).is_err());
+                    assert!(tx(&invalid_marker).is_err());
+                }
+            }
         }
     }
 }

@@ -10,11 +10,11 @@ use crate::net::early_configuration::{
     Splitting,
 };
 use horizon_neoforge_compat::{
-    codec::{Id, Phase},
+    codec::Phase,
     loader::Loader,
     modded::{ConnectionProtocol, Flow},
     negotiation::{Direction, Registration},
-    split::{OutboundPacket, OutboundSplitter, Reassembler},
+    split::{self, OutboundPacket, OutboundSplitter, Reassembler, SplitGrant as CompatSplitGrant},
 };
 #[cfg(test)]
 use crate::net::early_configuration::PlugRoute;
@@ -23,7 +23,42 @@ use horizon_neoforge_compat::plug::{ActivePlug, Plug, Routed};
 #[cfg(test)]
 use std::sync::Arc;
 
-const SPLIT_CHANNEL: &str = "neoforge:split";
+fn to_engine_grant(grant: CompatSplitGrant) -> SplitGrant {
+    match grant {
+        CompatSplitGrant::None => SplitGrant::None,
+        CompatSplitGrant::Clientbound => SplitGrant::Clientbound,
+        CompatSplitGrant::Serverbound => SplitGrant::Serverbound,
+        CompatSplitGrant::Bidirectional => SplitGrant::Bidirectional,
+    }
+}
+
+/// Derive exact `neoforge:split` offers strictly from the host handlers
+/// actually installed on `handler`, per phase and per direction. Offering this
+/// still grants nothing without the server's selected setup in that phase.
+pub fn split_registrations_for(handler: &dyn SplitHandler) -> Vec<Registration> {
+    let mut registrations = Vec::new();
+    for (phase, inbound, outbound) in [
+        (
+            Phase::Configuration,
+            handler.reassembler().is_some(),
+            handler.splitter().is_some(),
+        ),
+        (
+            Phase::Play,
+            handler.play_reassembler().is_some(),
+            handler.play_splitter().is_some(),
+        ),
+    ] {
+        let direction = match (inbound, outbound) {
+            (false, false) => continue,
+            (true, false) => Direction::Clientbound,
+            (false, true) => Direction::Serverbound,
+            (true, true) => Direction::Bidirectional,
+        };
+        registrations.push(split::registration(phase, direction));
+    }
+    registrations
+}
 
 /// Constructs fresh handler state for each connection. This version only accepts
 /// stateless body callbacks; no stateful required mod/task adapters are supplied.
@@ -37,59 +72,32 @@ impl Factory for CompatFactory {
             return Err(Failure("inventory_mismatch"));
         }
         let registrations = (self.registrations)();
-        let (config_split, play_split) = split_directions(&registrations);
         let loader = Loader::new("1.21.1", 767, "21.1.248", registrations)
             .map_err(|_| Failure("invalid_compatibility_registrations"))?;
         Ok(Box::new(CompatBridge {
             loader: Some(loader),
-            config_split,
-            play_split,
         }))
     }
 }
-fn split_directions(registrations: &[Registration]) -> (Option<Direction>, Option<Direction>) {
-    let find = |phase| {
-        registrations
-            .iter()
-            .find(|r| r.phase == phase && r.id.as_str() == SPLIT_CHANNEL)
-            .map(|r| r.direction)
-    };
-    (find(Phase::Configuration), find(Phase::Play))
-}
 struct CompatBridge {
     loader: Option<Loader>,
-    config_split: Option<Direction>,
-    play_split: Option<Direction>,
-}
-impl CompatBridge {
-    fn phase_split_grant(&self, phase: Phase, direction: Option<Direction>) -> SplitGrant {
-        let (Some(loader), Some(direction)) = (self.loader.as_ref(), direction) else {
-            return SplitGrant::None;
-        };
-        let Ok(id) = Id::parse(SPLIT_CHANNEL) else {
-            return SplitGrant::None;
-        };
-        if !loader.accepted().contains(&(phase, id)) {
-            return SplitGrant::None;
-        }
-        match direction {
-            Direction::Clientbound => SplitGrant::Clientbound,
-            Direction::Serverbound => SplitGrant::Serverbound,
-            Direction::Bidirectional => SplitGrant::Bidirectional,
-        }
-    }
 }
 impl Bridge for CompatBridge {
     /// Granted only while the server's selected setup accepted the host's own
     /// handler-backed configuration split registration in this live epoch.
-    /// Failure, close and reset clear the loader's accepted set.
+    /// Failure, close, unregister, and reset clear the loader's accepted set.
     fn split_grant(&self) -> SplitGrant {
-        self.phase_split_grant(Phase::Configuration, self.config_split)
+        self.loader.as_ref().map_or(SplitGrant::None, |loader| {
+            to_engine_grant(loader.split_grant(Phase::Configuration))
+        })
     }
     /// Granted only while the server's selected setup accepted the host's own
-    /// handler-backed play split registration in this live epoch.
+    /// handler-backed play split registration in this live epoch. Never
+    /// inferred from a configuration grant or registration list.
     fn play_split_grant(&self) -> SplitGrant {
-        self.phase_split_grant(Phase::Play, self.play_split)
+        self.loader.as_ref().map_or(SplitGrant::None, |loader| {
+            to_engine_grant(loader.split_grant(Phase::Play))
+        })
     }
     fn receive(&mut self, channel: &str, body: &[u8]) -> Result<Vec<Reply>> {
         let loader = self
@@ -132,6 +140,7 @@ impl Bridge for CompatBridge {
 pub struct TestPlayFactory {
     pub pack_sha256: [u8; 32],
     pub split_direction: Option<Direction>,
+    pub play_split_direction: Option<Direction>,
 }
 #[cfg(test)]
 impl Factory for TestPlayFactory {
@@ -139,43 +148,24 @@ impl Factory for TestPlayFactory {
         if self.pack_sha256 == [0; 32] || inventory != self.pack_sha256 {
             return Err(Failure("inventory_mismatch"));
         }
-        let split = self.split_direction;
-        let registrations = split.map_or_else(Vec::new, |direction| {
-            let receive = (direction != Direction::Serverbound)
-                .then_some(validate_split_body as fn(&[u8]) -> horizon_neoforge_compat::Result<()>);
-            let validate_send = (direction != Direction::Clientbound)
-                .then_some(validate_split_body as fn(&[u8]) -> horizon_neoforge_compat::Result<()>);
-            [Phase::Configuration, Phase::Play]
-                .into_iter()
-                .map(|phase| Registration {
-                    phase,
-                    id: Id::parse(SPLIT_CHANNEL).expect("constant split id"),
-                    version: "1".into(),
-                    direction,
-                    optional: true,
-                    max_body: MAX_BODY,
-                    receive,
-                    validate_send,
-                })
-                .collect()
-        });
+        let mut registrations = Vec::new();
+        if let Some(direction) = self.split_direction {
+            registrations.push(split::registration(Phase::Configuration, direction));
+        }
+        if let Some(direction) = self.play_split_direction {
+            registrations.push(split::registration(Phase::Play, direction));
+        }
         let loader =
             Loader::new_test_profile_stock_configuration("1.21.1", 767, "21.1.248", registrations)
                 .map_err(|_| Failure("invalid_compatibility_registrations"))?;
         Ok(Box::new(TestPlayBridge {
             inner: CompatBridge {
                 loader: Some(loader),
-                config_split: split,
-                play_split: split,
             },
             plug: None,
             activated: None,
         }))
     }
-}
-#[cfg(test)]
-fn validate_split_body(_: &[u8]) -> horizon_neoforge_compat::Result<()> {
-    Ok(())
 }
 /// Delegates everything to [`CompatBridge`] except the finish. With a plug
 /// (GOAL.md steps 4-5), a successful finish also activates the mod's plug
@@ -259,8 +249,6 @@ impl Factory for TestPlugFactory {
         Ok(Box::new(TestPlayBridge {
             inner: CompatBridge {
                 loader: Some(loader),
-                config_split: None,
-                play_split: None,
             },
             plug: Some((plug, self.route.clone())),
             activated: None,
@@ -627,11 +615,14 @@ pub(crate) mod stock_script {
 /// negotiated grant covers the direction. Not installed by default.
 pub struct CompatSplitHandler;
 impl SplitHandler for CompatSplitHandler {
-    fn reassembler(&self) -> Box<dyn Reassembly> {
-        Box::new(CompatReassembly(Reassembler::new()))
+    fn reassembler(&self) -> Option<Box<dyn Reassembly>> {
+        Some(Box::new(CompatReassembly(Reassembler::new())))
     }
     fn splitter(&self) -> Option<Box<dyn Splitting>> {
         Some(Box::new(CompatSplitter))
+    }
+    fn play_reassembler(&self) -> Option<Box<dyn Reassembly>> {
+        Some(Box::new(CompatReassembly(Reassembler::new())))
     }
     fn play_splitter(&self) -> Option<Box<dyn Splitting>> {
         Some(Box::new(CompatPlaySplitter))

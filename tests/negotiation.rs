@@ -152,3 +152,110 @@ fn bootstrap_channel_cannot_be_replaced() {
     r.id = id("neoforge:register");
     assert!(Negotiation::new(vec![r]).is_err());
 }
+
+#[test]
+fn accepted_direction_tracks_selected_setup_and_clears_on_revoke_fail_or_close() {
+    use horizon_neoforge_compat::split;
+
+    let split_id = id(split::CHANNEL);
+    let mut n = Negotiation::new(vec![
+        split::registration(Phase::Configuration, Direction::Clientbound),
+        split::registration(Phase::Play, Direction::Serverbound),
+    ])
+    .unwrap();
+
+    assert_eq!(n.accepted_direction(Phase::Configuration, &split_id), None);
+    assert_eq!(n.accepted_direction(Phase::Play, &split_id), None);
+
+    n.on_query().unwrap();
+    assert_eq!(n.accepted_direction(Phase::Configuration, &split_id), None);
+    assert_eq!(n.accepted_direction(Phase::Play, &split_id), None);
+
+    // Optional channels absent from setup stay None.
+    let mut unselected = Negotiation::new(vec![
+        split::registration(Phase::Configuration, Direction::Bidirectional),
+        split::registration(Phase::Play, Direction::Bidirectional),
+    ])
+    .unwrap();
+    unselected.on_query().unwrap();
+    unselected.on_setup(vec![]).unwrap();
+    assert_eq!(
+        unselected.accepted_direction(Phase::Configuration, &split_id),
+        None
+    );
+    assert_eq!(unselected.accepted_direction(Phase::Play, &split_id), None);
+
+    n.on_setup(vec![
+        Selection {
+            phase: Phase::Configuration,
+            key: split_id.clone(),
+            id: split_id.clone(),
+            version: "1".into(),
+        },
+        Selection {
+            phase: Phase::Play,
+            key: split_id.clone(),
+            id: split_id.clone(),
+            version: "1".into(),
+        },
+    ])
+    .unwrap();
+    assert_eq!(
+        n.accepted_direction(Phase::Configuration, &split_id),
+        Some(Direction::Clientbound)
+    );
+    assert_eq!(
+        n.accepted_direction(Phase::Play, &split_id),
+        Some(Direction::Serverbound)
+    );
+
+    // Revoking configuration removes only configuration; play stays intact.
+    assert!(n.revoke(Phase::Configuration, &split_id));
+    assert!(!n.revoke(Phase::Configuration, &split_id));
+    assert_eq!(n.accepted_direction(Phase::Configuration, &split_id), None);
+    assert_eq!(
+        n.accepted_direction(Phase::Play, &split_id),
+        Some(Direction::Serverbound)
+    );
+
+    // Fail clears remaining accepted directions.
+    n.fail();
+    assert_eq!(n.accepted_direction(Phase::Play, &split_id), None);
+
+    // Close also clears accepted directions.
+    let mut closing = Negotiation::new(vec![split::registration(
+        Phase::Play,
+        Direction::Bidirectional,
+    )])
+    .unwrap();
+    closing.on_query().unwrap();
+    closing
+        .on_setup(vec![Selection {
+            phase: Phase::Play,
+            key: split_id.clone(),
+            id: split_id.clone(),
+            version: "1".into(),
+        }])
+        .unwrap();
+    assert_eq!(
+        closing.accepted_direction(Phase::Play, &split_id),
+        Some(Direction::Bidirectional)
+    );
+    closing.close();
+    assert_eq!(closing.accepted_direction(Phase::Play, &split_id), None);
+}
+
+#[test]
+fn split_channel_registration_requires_protocol_version_one() {
+    use horizon_neoforge_compat::split;
+
+    for bad_version in ["0", "2", "1.0"] {
+        let mut r = split::registration(Phase::Configuration, Direction::Bidirectional);
+        r.version = bad_version.into();
+        assert_eq!(
+            Negotiation::new(vec![r]).err(),
+            Some(Error::Invalid("split channel requires version 1")),
+            "version {bad_version} must be rejected"
+        );
+    }
+}

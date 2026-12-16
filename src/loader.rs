@@ -257,11 +257,77 @@ impl Loader {
     pub fn accepted(&self) -> &BTreeSet<(Phase, Id)> {
         self.negotiation.accepted()
     }
+    /// Negotiated `neoforge:split` grant for `phase` in this live epoch.
+    /// `Phase::Configuration` is valid only while configuring; `Phase::Play`
+    /// is valid after setup through active play. Failures, revocation, and
+    /// closing always return `SplitGrant::None`.
+    pub fn split_grant(&self, phase: Phase) -> crate::split::SplitGrant {
+        if self.failed {
+            return crate::split::SplitGrant::None;
+        }
+        let phase_live = match phase {
+            Phase::Configuration => self.negotiation.state() == State::Configuring,
+            Phase::Play => matches!(self.negotiation.state(), State::Configuring | State::Play),
+        };
+        if !phase_live {
+            return crate::split::SplitGrant::None;
+        }
+        let Ok(id) = Id::parse(crate::split::CHANNEL) else {
+            return crate::split::SplitGrant::None;
+        };
+        self.negotiation.accepted_direction(phase, &id).map_or(
+            crate::split::SplitGrant::None,
+            crate::split::SplitGrant::from_direction,
+        )
+    }
     pub fn peer_common(&self) -> &BTreeSet<Id> {
         &self.peer_common
     }
     pub fn peer_dinnerbone(&self) -> &BTreeSet<Id> {
         &self.peer_dinnerbone
+    }
+    pub fn common_version_done(&self) -> bool {
+        !self.failed && self.common_version
+    }
+    pub fn common_register_done(&self) -> bool {
+        !self.failed && self.common_registered
+    }
+    /// Validate an outbound configuration payload against this epoch's
+    /// server-selected serverbound/bidirectional authority. Any failure
+    /// poisons the epoch and revokes grants.
+    pub fn validate_configuration_send(&mut self, channel: &Id, body: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err(Error::State("loader epoch failed"));
+        }
+        struct FailEpochGuard<'a> {
+            loader: &'a mut Loader,
+            disarmed: bool,
+        }
+        impl Drop for FailEpochGuard<'_> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    self.loader.fail_epoch();
+                }
+            }
+        }
+        self.failed = true;
+        let mut guard = FailEpochGuard {
+            loader: self,
+            disarmed: false,
+        };
+        let result = guard
+            .loader
+            .negotiation
+            .validate_configuration_send(channel, body);
+        if result.is_ok() {
+            guard.loader.failed = false;
+            guard.disarmed = true;
+        }
+        result
+    }
+    pub(crate) fn poison(&mut self) {
+        self.failed = true;
+        self.fail_epoch();
     }
     /// Whole payload body only. Every error is terminal. Outputs are a validated
     /// bounded batch; the host must disconnect if any queued send subsequently fails.
@@ -444,6 +510,11 @@ impl Loader {
             "minecraft:unregister" => {
                 for id in codec::decode_dinnerbone(bytes)? {
                     self.peer_dinnerbone.remove(&id);
+                    if self.negotiation.state() == State::Configuring
+                        && id.as_str() == crate::split::CHANNEL
+                    {
+                        self.negotiation.revoke(Phase::Configuration, &id);
+                    }
                 }
                 Ok(vec![])
             }
@@ -489,6 +560,9 @@ impl Loader {
                     .encode()?,
                 )
             }
+            crate::split::CHANNEL => Err(Error::State(
+                "raw neoforge:split payload belongs to the transport owner, not loader dispatch",
+            )),
             _ => {
                 self.negotiation.receive_configuration(&channel, bytes)?;
                 Ok(vec![])

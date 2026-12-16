@@ -1,0 +1,2014 @@
+Local negative mutation checks for connection-wide transport budgets & serialization (Step 11)
+Scratch workspace: /home/antigravity/work/full-step11 (horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc)
+
+========================================================================
+Mutation 1: Disable per-iteration poll() in ConnReader::recv_observed_polling
+File: crates/horizon-protocol/src/connection.rs
+--- original ---
+        loop {
+            if let Err(error) = poll() {
+                self.shutdown();
+                return Err(error);
+            }
+            self.check_read_deadline()?;
++++ mutated +++
+        loop {
+            let _ = &mut poll;
+            self.check_read_deadline()?;
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_matrix_covers_slow_drip_fragments_and_replacement
+exit_code=101
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+    Blocking waiting for file lock on build directory
+   Compiling horizon-protocol v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-protocol)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+   Compiling horizon-command v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-command)
+   Compiling horizon-client-render v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-render)
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+   Compiling horizon-server-files v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-server-files)
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 4m 34s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_matrix_covers_slow_drip_fragments_and_replacement ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_matrix_covers_slow_drip_fragments_and_replacement stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_matrix_covers_slow_drip_fragments_and_replacement' (41395) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:7339:25:
+Tcp { compressed: false, encrypted: false }/slow_drip_partial: unexpected expiry timing 8.876096299s
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_matrix_covers_slow_drip_fragments_and_replacement
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 10.02s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+Restored crates/horizon-protocol/src/connection.rs byte-for-byte (sha256=446c686fd455af35d47ef3260b35e7f3b56f2f27a5b0746accf28765e6ed3081)
+[post-restore] $ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_matrix_covers_slow_drip_fragments_and_replacement
+exit_code=0
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+   Compiling horizon-protocol v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-protocol)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+   Compiling horizon-command v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-command)
+   Compiling horizon-client-render v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-render)
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+   Compiling horizon-server-files v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-server-files)
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 3m 45s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_matrix_covers_slow_drip_fragments_and_replacement ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 10.04s
+========================================================================
+Mutation 2: Ignore Next::Empty without calling observe(5) in ConnReader::recv_observed_polling
+File: crates/horizon-protocol/src/connection.rs
+--- original ---
+                Next::Empty => {
+                    if let Err(error) = observe(5) {
+                        self.shutdown();
+                        return Err(error);
+                    }
+                }
++++ mutated +++
+                Next::Empty => {}
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play
+exit_code=101
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+   Compiling horizon-protocol v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-protocol)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+   Compiling horizon-command v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-command)
+   Compiling horizon-client-render v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-render)
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+   Compiling horizon-server-files v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-server-files)
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 3m 57s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play' (43031) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6891:13:
+empty frames must not hang login until lifetime
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 3.02s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+Restored crates/horizon-protocol/src/connection.rs byte-for-byte (sha256=446c686fd455af35d47ef3260b35e7f3b56f2f27a5b0746accf28765e6ed3081)
+[post-restore] $ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play
+exit_code=0
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+   Compiling horizon-protocol v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-protocol)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+   Compiling horizon-command v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-command)
+   Compiling horizon-client-render v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-render)
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+   Compiling horizon-server-files v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-server-files)
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 3m 54s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.17s
+========================================================================
+Mutation 3: Revert explicit-profile login and configuration loops in net.rs from recv_observed_polling to recv() + post-recv charge
+File: crates/horizon-client/src/net.rs
+--- original ---
+            Some(explicit) => loop {
+                let login_policy_err = std::cell::RefCell::new(None);
+                let received = c.reader.recv_observed_polling(
+                    || {
+                        if explicit.ledger.login_expired() {
+                            let msg = "login lifetime exceeded".to_owned();
+                            *login_policy_err.borrow_mut() = Some(msg.clone());
+                            return Err(horizon_protocol::Error::new(msg));
+                        }
+                        if let Err(error) = explicit.ledger.poll() {
+                            let msg = error.to_string();
+                            *login_policy_err.borrow_mut() = Some(msg.clone());
+                            return Err(horizon_protocol::Error::new(msg));
+                        }
+                        Ok(())
+                    },
+                    |bytes| {
+                        // Five bytes conservatively charge the decoded packet-id
+                        // prefix (or an empty compressed frame). Every wire
+                        // packet counts, including ignored, unknown, and empty
+                        // ones before decoding or adapter filtering.
+                        explicit.ledger.charge_login(bytes).map_err(|error| {
+                            let msg = error.to_string();
+                            *login_policy_err.borrow_mut() = Some(msg.clone());
+                            horizon_protocol::Error::new(msg)
+                        })
+                    },
+                );
+                match received {
+                    Ok(packet) => break packet,
+                    Err(_) if login_policy_err.borrow().is_some() => {
+                        return Err(Reason::plain(format!(
+                            "connection/login: {}",
+                            login_policy_err.into_inner().expect("checked Some")
+                        )));
+                    }
+                    Err(_) if explicit.ledger.login_expired() => {
+                        c.reader.shutdown();
+                        return Err(Reason::plain("connection/login: login lifetime exceeded"));
+                    }
+                    // The absolute deadline bounds each read to at most 500 ms;
+                    // only the login lifetime (or a real error) ends the login.
+                    Err(error) if error.is_timed_out() => {}
+                    Err(error) => return Err(e(error)),
+                }
+            },
+        };
++++ mutated +++
+            Some(explicit) => loop {
+                match c.recv() {
+                    Ok(packet) => break packet,
+                    Err(_) if explicit.ledger.login_expired() => {
+                        return Err(Reason::plain("connection/login: login lifetime exceeded"));
+                    }
+                    // The absolute deadline bounds each read to at most 500 ms;
+                    // only the login lifetime (or a real error) ends the login.
+                    Err(error) if error.is_timed_out() => {}
+                    Err(error) => return Err(e(error)),
+                }
+            },
+        };
+        if let Some(explicit) = &explicit {
+            explicit
+                .ledger
+                .charge_login(payload.len().saturating_add(5))
+                .map_err(|error| Reason::plain(format!("connection/login: {error}")))?;
+        }
+--- original ---
+        enum ConfigRecvError {
+            Budget(String),
+            Idle(String),
+        }
+        let cfg_recv_err = std::cell::RefCell::new(None);
+        let received = if let Some(budget) = &budget {
+            let poll_owner = &mut owner;
+            reader.recv_observed_polling(
+                || {
+                    if let Err(error) = budget.poll() {
+                        let msg = error.to_string();
+                        *cfg_recv_err.borrow_mut() = Some(ConfigRecvError::Budget(msg.clone()));
+                        return Err(horizon_protocol::Error::new(msg));
+                    }
+                    if let Some(owner) = poll_owner.as_mut()
+                        && let Err(error) = owner.poll_idle()
+                    {
+                        let msg = error.to_string();
+                        *cfg_recv_err.borrow_mut() = Some(ConfigRecvError::Idle(msg.clone()));
+                        return Err(horizon_protocol::Error::new(msg));
+                    }
+                    Ok(())
+                },
+                |bytes| {
+                    // Five bytes conservatively charge the decoded packet-id
+                    // prefix (or an empty compressed frame). Every wire packet
+                    // counts, including brand, keepalive, empty and ignored data.
+                    budget.charge(1, bytes).map_err(|error| {
+                        let msg = error.to_string();
+                        *cfg_recv_err.borrow_mut() = Some(ConfigRecvError::Budget(msg.clone()));
+                        horizon_protocol::Error::new(msg)
+                    })
+                },
+            )
+        } else {
+            reader.recv()
+        };
+        let (id, payload) = match received {
+            Ok(packet) => packet,
+            Err(_) if cfg_recv_err.borrow().is_some() => {
+                return Err(match cfg_recv_err.into_inner().expect("checked Some") {
+                    ConfigRecvError::Budget(msg) => Reason::plain(msg),
+                    ConfigRecvError::Idle(msg) => {
+                        Reason::plain(format!("configuration/idle: {msg}"))
+                    }
+                });
+            }
+            // Early path only: a read timeout drives the owner's idle deadline so
+            // a partial split assembly expires without any further input.
+            Err(error) if owner.is_some() && error.is_timed_out() => {
+                let owner = owner.as_mut().expect("guarded owner");
+                owner
+                    .poll_idle()
+                    .map_err(|error| Reason::plain(format!("configuration/idle: {error}")))?;
+                continue;
+            }
+            Err(error) => return Err(Reason::plain(connection_lost(error, lang))),
+        };
++++ mutated +++
+        let (id, payload) = match reader.recv() {
+            Ok(packet) => packet,
+            // Early path only: a read timeout drives the owner's idle deadline so
+            // a partial split assembly expires without any further input.
+            Err(error) if owner.is_some() && error.is_timed_out() => {
+                let owner = owner.as_mut().expect("guarded owner");
+                owner
+                    .poll_idle()
+                    .map_err(|error| Reason::plain(format!("configuration/idle: {error}")))?;
+                continue;
+            }
+            Err(error) => return Err(Reason::plain(connection_lost(error, lang))),
+        };
+        if let Some(budget) = &budget {
+            budget
+                .charge(1, payload.len().saturating_add(5))
+                .map_err(|error| Reason::plain(error.to_string()))?;
+        }
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play
+exit_code=101
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 2m 49s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play' (45302) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6863:13:
+assertion failed: started.elapsed() < Duration::from_secs(2)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 3.04s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+Restored crates/horizon-client/src/net.rs byte-for-byte (sha256=f35192b0dfc9d78ebc7bf4941f5a134e01c3e2dbe89ac432657d91fdaf5467af)
+[post-restore] $ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play
+exit_code=0
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 2m 55s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_unknown_wire_ids_and_empty_frames_charge_login_configuration_and_play ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.21s
+========================================================================
+Mutation 4: Disable MAX_HOST_PENDING_BYTES check in early_configuration::settle
+File: crates/horizon-client/src/net/early_configuration.rs
+--- original ---
+    let bytes = host_batch_bytes(result.as_ref().expect("checked Ok"));
+    let next_pending = state.pending_bytes.checked_add(bytes);
+    if next_pending.is_none_or(|total| total > MAX_HOST_PENDING_BYTES) {
+        let failure = Failure("host_pending_budget_exceeded");
+        state.failure = Some(failure.clone());
+        state.done.clear();
+        state.pending_bytes = 0;
+        return Err(failure);
+    }
+    state.pending_bytes = next_pending.expect("checked Some");
++++ mutated +++
+    let _ = (host_batch_bytes, MAX_HOST_PENDING_BYTES);
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::early_configuration::tests::host_completions_enforce_pending_byte_budget_and_bypass_blocked_head
+exit_code=101
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+   Compiling horizon-protocol v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-protocol)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+   Compiling horizon-command v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-command)
+   Compiling horizon-client-render v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-render)
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+   Compiling horizon-server-files v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-server-files)
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 3m 52s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::early_configuration::tests::host_completions_enforce_pending_byte_budget_and_bypass_blocked_head ... FAILED
+
+failures:
+
+---- net::early_configuration::tests::host_completions_enforce_pending_byte_budget_and_bypass_blocked_head stdout ----
+
+thread 'net::early_configuration::tests::host_completions_enforce_pending_byte_budget_and_bypass_blocked_head' (47171) panicked at crates/horizon-client-lib/../horizon-client/src/net/early_configuration_tests.rs:411:5:
+assertion `left == right` failed
+  left: 0
+ right: 2097152
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::early_configuration::tests::host_completions_enforce_pending_byte_budget_and_bypass_blocked_head
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+Restored crates/horizon-client/src/net/early_configuration.rs byte-for-byte (sha256=2d22fe222ca45370fb8b3ba09e29940c9be8ee1be5eb718bad795efb14832695)
+[post-restore] $ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::early_configuration::tests::host_completions_enforce_pending_byte_budget_and_bypass_blocked_head
+exit_code=0
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 2m 41s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::early_configuration::tests::host_completions_enforce_pending_byte_budget_and_bypass_blocked_head ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.00s
+========================================================================
+Mutation 5: Disable MAX_BATCH_ENVELOPES check in ordered_owner::prepare_outbound and prepare_play_outbound
+File: crates/horizon-client/src/net/ordered_owner.rs
+--- original ---
+                if out.len() >= MAX_BATCH_ENVELOPES {
+                    return Err(self.fail(Error::new("reply_envelope_limit")));
+                }
++++ mutated +++
+                let _ = MAX_BATCH_ENVELOPES;
+--- original ---
+            if out.len().saturating_add(fragments.len()) > MAX_BATCH_ENVELOPES {
+                return Err(self.fail(Error::new("reply_envelope_limit")));
+            }
++++ mutated +++
+            let _ = MAX_BATCH_ENVELOPES;
+--- original ---
+                if output.len() >= MAX_BATCH_ENVELOPES {
+                    return Err(Error::new("reply_envelope_limit"));
+                }
++++ mutated +++
+                let _ = MAX_BATCH_ENVELOPES;
+--- original ---
+            if output.len().saturating_add(fragments.len()) > MAX_BATCH_ENVELOPES {
+                return Err(Error::new("reply_envelope_limit"));
+            }
++++ mutated +++
+            let _ = MAX_BATCH_ENVELOPES;
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_batch_envelope_limit_and_fallible_admission_expose_zero_fragments
+exit_code=101
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 2m 48s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_batch_envelope_limit_and_fallible_admission_expose_zero_fragments ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_batch_envelope_limit_and_fallible_admission_expose_zero_fragments stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_batch_envelope_limit_and_fallible_admission_expose_zero_fragments' (47763) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:7771:21:
+expected config envelope limit error, got configuration lifetime exceeded
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_batch_envelope_limit_and_fallible_admission_expose_zero_fragments
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 10.08s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+Restored crates/horizon-client/src/net/ordered_owner.rs byte-for-byte (sha256=96bf67c55724a982dc9c552d032826548add86c3ea106a2a95e2b26de5db513b)
+[post-restore] $ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_batch_envelope_limit_and_fallible_admission_expose_zero_fragments
+exit_code=0
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 3m 06s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_batch_envelope_limit_and_fallible_admission_expose_zero_fragments ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.16s
+========================================================================
+Mutation 6: Charge ConnectionLedger before reserving queue permit in net.rs::emit_play_bodies
+File: crates/horizon-client/src/net.rs
+--- original ---
+    let prepared = writer
+        .prepare_play_batch(bodies, fence)
+        .map_err(|error| Reason::plain(format!("play/admission: {error}")))?;
+    if let Err(error) = ledger.charge_play(prepared.bodies().len(), bytes) {
+        drop(prepared);
+        writer.shutdown();
+        return Err(Reason::plain(format!("play/policy: {error}")));
+    }
++++ mutated +++
+    ledger
+        .charge_play(bodies.len(), bytes)
+        .map_err(|error| Reason::plain(format!("play/policy: {error}")))?;
+    let prepared = writer
+        .prepare_play_batch(bodies, fence)
+        .map_err(|error| Reason::plain(format!("play/admission: {error}")))?;
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_whole_batch_atomic_admission_under_backpressure_and_budget_limits
+exit_code=101
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+   Compiling horizon-protocol v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-protocol)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+   Compiling horizon-command v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-command)
+   Compiling horizon-client-render v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-render)
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+   Compiling horizon-server-files v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-server-files)
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 4m 02s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_whole_batch_atomic_admission_under_backpressure_and_budget_limits ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_whole_batch_atomic_admission_under_backpressure_and_budget_limits stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_whole_batch_atomic_admission_under_backpressure_and_budget_limits' (49600) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:7483:17:
+assertion `left == right` failed: refused backpressure batch must not debit outbound packets/bytes from ledger
+  left: (23, 16800143)
+ right: (18, 16640024)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_whole_batch_atomic_admission_under_backpressure_and_budget_limits
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+Restored crates/horizon-client/src/net.rs byte-for-byte (sha256=f35192b0dfc9d78ebc7bf4941f5a134e01c3e2dbe89ac432657d91fdaf5467af)
+[post-restore] $ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_whole_batch_atomic_admission_under_backpressure_and_budget_limits
+exit_code=0
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 3m 17s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_whole_batch_atomic_admission_under_backpressure_and_budget_limits ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.05s
+========================================================================
+Mutation 7: Emit play replies individually via writer.send(&body) instead of single atomic batch in emit_play_bodies
+File: crates/horizon-client/src/net.rs
+--- original ---
+    let prepared = writer
+        .prepare_play_batch(bodies, fence)
+        .map_err(|error| Reason::plain(format!("play/admission: {error}")))?;
+    if let Err(error) = ledger.charge_play(prepared.bodies().len(), bytes) {
+        drop(prepared);
+        writer.shutdown();
+        return Err(Reason::plain(format!("play/policy: {error}")));
+    }
+    writer
+        .send_prepared_batch(prepared)
+        .and_then(|receipt| receipt.wait(EARLY_WRITE_TIMEOUT))
+        .map_err(|error| Reason::plain(format!("play/write: {}", connection_lost(error, lang))))?;
++++ mutated +++
+    let _ = fence;
+    ledger
+        .charge_play(bodies.len(), bytes)
+        .map_err(|error| Reason::plain(format!("play/policy: {error}")))?;
+    for body in bodies {
+        writer
+            .send(&body)
+            .map_err(|error| Reason::plain(format!("play/write: {}", connection_lost(error, lang))))?;
+    }
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_play_serialized_split_emission_never_interleaves_concurrent_game_writes
+exit_code=101
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+   Compiling horizon-protocol v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-protocol)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+   Compiling horizon-command v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-command)
+   Compiling horizon-client-render v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-render)
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+   Compiling horizon-server-files v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-server-files)
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: method `prepare_play_batch` is never used
+   --> crates/horizon-client-lib/../horizon-client/src/net/queued_writer.rs:617:19
+    |
+208 | impl QueuedWriter {
+    | ----------------- method in this implementation
+...
+617 |     pub(crate) fn prepare_play_batch(
+    |                   ^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 4 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 4m 10s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_play_serialized_split_emission_never_interleaves_concurrent_game_writes ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_play_serialized_split_emission_never_interleaves_concurrent_game_writes stdout ----
+
+thread '<unnamed>' (51429) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:8020:49:
+Tcp { compressed: false, encrypted: false }: concurrent game packet interleaved mid-split!
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_play_serialized_split_emission_never_interleaves_concurrent_game_writes' (51427) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:8134:44:
+called `Result::unwrap()` on an `Err` value: Any { .. }
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_play_serialized_split_emission_never_interleaves_concurrent_game_writes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 3.55s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+Restored crates/horizon-client/src/net.rs byte-for-byte (sha256=f35192b0dfc9d78ebc7bf4941f5a134e01c3e2dbe89ac432657d91fdaf5467af)
+[post-restore] $ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_play_serialized_split_emission_never_interleaves_concurrent_game_writes
+exit_code=0
+warning: missing `[lints]` to inherit `[workspace.lints]`
+  --> /home/antigravity/horizon-rust-mod-rewrites/horizon-neoforge-compat/Cargo.toml
+   = note: `cargo::missing_lints_inheritance` is set to `warn` by default
+help: to inherit `workspace.lints, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+20 + workspace = true
+   |
+help: to clarify your intent to not inherit, add:
+   |
+18 ~ horizon-neoforge-compat = { path = ".", features = ["test-profile"] }
+19 + [lints]
+   |
+warning: `horizon-neoforge-compat` (manifest) generated 1 warning
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:185:18
+    |
+185 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+185 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+185 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: use of deprecated method `std::sync::atomic::Atomic::<u64>::fetch_update`: renamed to `try_update` for consistency
+   --> crates/horizon-protocol/src/adapter/session.rs:196:18
+    |
+196 |                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |                  ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+196 -                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+196 +                 .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+    |
+
+warning: `horizon-protocol` (lib) generated 2 warnings (run `cargo fix --lib -p horizon-protocol` to apply 2 suggestions)
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/home/antigravity/work/full-step11/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 34 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:6305:17
+     |
+6305 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: `horizon-client-lib` (lib test) generated 3 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 2m 49s
+     Running unittests ../horizon-client/src/client_lib.rs (target/x86_64-unknown-linux-gnu/debug/build/horizon-client-lib/2cc0fbbef98e8927/out/horizon_client_lib-2cc0fbbef98e8927)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_play_serialized_split_emission_never_interleaves_concurrent_game_writes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.56s

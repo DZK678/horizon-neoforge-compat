@@ -1,4 +1,4 @@
-# Extensible-enum equality task — exact baseline only
+# Extensible-enum equality task — exact baseline only (`GOAL.md` step 16)
 
 Targets MC 1.21.1 / protocol 767 / NeoForge 21.1.248.
 `provenance/extensible-enums.json` pins the source files this codec was read
@@ -33,24 +33,70 @@ on a real server was not re-checked here; see `docs/configuration-task-audit.md`
 
 ## Equality
 
-`agrees` follows `handleClientboundPayload`:
+`compare_inventories` and `agrees` follow `handleClientboundPayload`:
 
-- A class missing on one side is a mismatch only when the other side is extended.
+- A class missing on one side is a mismatch only when the other side is extended
+  (`MismatchReason::MissingLocalClass` / `MismatchReason::MissingRemoteClass`).
 - If neither side is extended, the class matches and the network check is not compared.
-- Otherwise the network check, both counts, and the added names (order-sensitive) must be equal.
+- If only one side is extended, it is a mismatch
+  (`MismatchReason::LocalNotExtended` / `MismatchReason::RemoteNotExtended`).
+- Otherwise the network check, both counts, and the added names (order-sensitive)
+  must be equal (`MismatchReason::NetworkCheck`, `VanillaCount`, `TotalCount`,
+  `AddedConstants`).
 - A mismatch or a malformed body produces no acknowledgment and fails the epoch.
 
 An empty map is an **explicit** host assertion that it has no networked
 extensible enums. It is not a default, and it still disagrees with any extended
 remote class. The default `Loader::new` does not install the task, does not
 advertise the channels, and still refuses `neoforge:extensible_enum_data`.
-`Loader::new_with_extensible_enums` is the only opt-in. It does not opt into
-feature flags, does not load classes, and does not add enum constants.
-`extensible_enums_checked()` is task-local and is cleared by failure, close,
-and `finish_configuration`. Finish stays refused.
+`Loader::new_with_extensible_enums` is the only legacy `Loader` opt-in. It does
+not opt into feature flags, does not load classes, and does not add enum
+constants. `extensible_enums_checked()` is task-local and is cleared by failure,
+close, and `finish_configuration`. Finish stays refused.
 
 The Horizon companion is unchanged aside from a contract test that a peer
 cannot select these channels when the host never attested an inventory.
+
+## Host semantics and epoch-scoped task (`GOAL.md` step 16)
+
+`src/extensible_enums.rs` provides the standalone host-backed task layer without
+modifying `Loader`, the ordered owner, or the Horizon patch (full task-graph
+wiring belongs to `GOAL.md` step 18, `task-order`):
+
+- **`RegisteredEnum` and `HostEnumRegistry`**: bind each host-implemented
+  `@NetworkedEnum` class to its exact `NetworkCheck`, vanilla constant names
+  (`0..vanilla_count`), and mod-added constant names
+  (`vanilla_count..total_count`). Rejects empty vanilla lists, invalid Java
+  class/constant identifiers, duplicates within or across vanilla and extended
+  constants, and counts/wire sizes exceeding `MAX_ENUMS`, `MAX_ADDED`,
+  `MAX_ENUM_CONSTANTS`, or `MAX_BODY`. Provides ordinal/constant lookup
+  (`resolve_ordinal`, `resolve_name`, `is_extended_ordinal`) and derives the
+  exact wire inventory (`wire_inventory`, `encode_wire_payload`). Starts empty
+  and never fabricates stock or modded entries.
+- **`ExtensibleEnumHost` trait** (no blanket or default implementation):
+  - `local_inventory(epoch)` returns the host's verified inventory for `epoch`
+    and must return `Err` when unavailable (never fabricating an empty map).
+  - `commit_checked_epoch(epoch, remote)` atomically commits the verified
+    agreement on the host; returning `Err` aborts without emitting an ack.
+  - `clear_epoch(epoch)` revokes epoch-local state on teardown.
+- **`HostExtensibleEnumTask<H: ExtensibleEnumHost>`**:
+  - Owns `H` so callers cannot swap hosts between inventory pinning and commit.
+  - Validates and pins `host.local_inventory(epoch)` at construction, and
+    re-checks it on `receive()` to fail closed on mid-epoch drift or
+    unavailability.
+  - Fails closed on `ConnectionLocality::LocalMemory` (matching upstream's
+    `!isMemoryConnection()` boundary) without committing or acknowledging.
+  - Poisons before decoding or host callbacks so an unwinding panic cannot
+    leave the task retryable; duplicate delivery revokes `Checked` and poisons.
+  - Emits `ExtensibleEnumOutcome` (`#[must_use]`, `ack_channel() == ACK_CHANNEL`,
+    `ack_body() == &[]`) only after equality succeeds and `commit_checked_epoch`
+    returns `Ok(())`.
+  - `close()` is idempotent (calling `clear_epoch` at most once) and leaves
+    `HostTaskState::Closed` terminal.
+- **Public channel registrations**: `extensible_enums::registrations()` exposes
+  the exact configuration-phase optional version-`"1"` channel pair
+  (`neoforge:extensible_enum_data` clientbound + `neoforge:extensible_enum_ack`
+  serverbound zero-byte).
 
 ## Local policy, stricter than the audited Java
 
@@ -61,7 +107,17 @@ cannot select these channels when the host never attested an inventory.
 - The added-name list length must equal `totalCount - vanillaCount`. A short list throws in Java; a longer list is only partly compared. Both fail here.
 - Trailing bytes fail. Encoding sorts by class name. Decoding accepts any order, which is what the server's map collector does.
 
-No tracker point. The `enums` row stays `not_started` until a hosted run of this exact source exists and the row's "actual host enum semantics" are real, not this explicit inventory argument. **32/100. CANNOT JOIN.** Both finish refusals and the default split/flag/enum opt-outs remain.
+## Scope and limits
+
+- Standalone enum task files only (`src/extensible_enums.rs`,
+  `tests/extensible_enums_host.rs`, `docs/EXTENSIBLE_ENUMS.md`, `SHA256SUMS`).
+  Does **not** modify `Loader`, the ordered owner, the Horizon patch, or either
+  production finish refusal.
+- Offline synthetic tests only; no Minecraft server was started. Closed on
+  verified hosted run `48959252916` (commit `9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78`;
+  see `docs/validation-extensible-enums-hosted.md`). Tracker moves to **57/100;
+  CANNOT JOIN.** Both finish refusals and the default split/flag/enum opt-outs
+  remain.
 
 ## Test-profile stock inventory (GOAL.md step 1)
 
@@ -121,5 +177,6 @@ Limits, stated plainly:
   is that the test profile now answers from a sourced list, not an invented one.
 - Vanilla constant counts are not recorded: unextended entries carry no
   `ExtensionData`, and the patches do not list whole enums.
-- Not executed against Java or a real 21.1.248 server. The `enums` tracker row
-  stays `not_started`.
+- Not executed against Java or a real 21.1.248 server. This test-profile
+  inventory alone did not close the `enums` row; `enums` was closed by the
+  host-backed semantics above on verified hosted run `48959252916`.

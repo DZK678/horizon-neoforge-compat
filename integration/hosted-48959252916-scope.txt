@@ -1,0 +1,3 @@
+Commit: 9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78
+Run: 48959252916
+This job does not test a NeoForge server join or semantic content application.

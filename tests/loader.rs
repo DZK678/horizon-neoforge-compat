@@ -288,3 +288,379 @@ fn production_finish_revokes_grants_and_announcements_before_returning_error() {
         assert!(l.receive(QUERY_CHANNEL, &[0]).is_err());
     }
 }
+
+#[test]
+fn split_grant_comes_only_from_selected_setup_per_phase_and_direction() {
+    use horizon_neoforge_compat::{
+        codec::CommonRegister,
+        split::{self, SplitGrant},
+    };
+    use std::collections::BTreeSet;
+
+    let split_id = id(split::CHANNEL);
+    let dinner =
+        |names: &[&str]| codec::encode_dinnerbone(&names.iter().map(|n| id(n)).collect()).unwrap();
+    let make_setup = |cfg: bool, play: bool| {
+        let mut phases = BTreeMap::new();
+        if cfg {
+            phases.insert(
+                ConnectionProtocol::Configuration,
+                BTreeMap::from([(
+                    split_id.clone(),
+                    NetworkChannel {
+                        id: split_id.clone(),
+                        chosen_version: "1".into(),
+                    },
+                )]),
+            );
+        }
+        if play {
+            phases.insert(
+                ConnectionProtocol::Play,
+                BTreeMap::from([(
+                    split_id.clone(),
+                    NetworkChannel {
+                        id: split_id.clone(),
+                        chosen_version: "1".into(),
+                    },
+                )]),
+            );
+        }
+        ModdedSetup { phases }.encode().unwrap()
+    };
+
+    // Default empty loader grants nothing in either phase.
+    let mut empty_loader = loader();
+    assert_eq!(
+        empty_loader.split_grant(Phase::Configuration),
+        SplitGrant::None
+    );
+    assert_eq!(empty_loader.split_grant(Phase::Play), SplitGrant::None);
+    configure(&mut empty_loader);
+    assert_eq!(
+        empty_loader.split_grant(Phase::Configuration),
+        SplitGrant::None
+    );
+    assert_eq!(empty_loader.split_grant(Phase::Play), SplitGrant::None);
+
+    // Offered in both phases, unselected in setup: announcements alone grant nothing.
+    let mut unselected = Loader::new(
+        "1.21.1",
+        767,
+        "21.1.248",
+        vec![
+            split::registration(Phase::Configuration, Direction::Bidirectional),
+            split::registration(Phase::Play, Direction::Bidirectional),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        unselected.split_grant(Phase::Configuration),
+        SplitGrant::None
+    );
+    assert_eq!(unselected.split_grant(Phase::Play), SplitGrant::None);
+    unselected
+        .receive("minecraft:register", &dinner(&[split::CHANNEL]))
+        .unwrap();
+    unselected.receive(QUERY_CHANNEL, &[0]).unwrap();
+    assert_eq!(
+        unselected.split_grant(Phase::Configuration),
+        SplitGrant::None
+    );
+    assert_eq!(unselected.split_grant(Phase::Play), SplitGrant::None);
+    unselected
+        .receive(SETUP_CHANNEL, &make_setup(false, false))
+        .unwrap();
+    unselected.receive("c:version", &[1, 1]).unwrap();
+    unselected
+        .receive(
+            "c:register",
+            &CommonRegister {
+                version: 1,
+                phase: Phase::Play,
+                channels: BTreeSet::from([split_id.clone()]),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        unselected.split_grant(Phase::Configuration),
+        SplitGrant::None
+    );
+    assert_eq!(unselected.split_grant(Phase::Play), SplitGrant::None);
+
+    // Opening unregister before query does not block subsequent setup;
+    // asymmetric directions stay strictly isolated by phase.
+    let mut asymmetric = Loader::new(
+        "1.21.1",
+        767,
+        "21.1.248",
+        vec![
+            split::registration(Phase::Configuration, Direction::Clientbound),
+            split::registration(Phase::Play, Direction::Serverbound),
+        ],
+    )
+    .unwrap();
+    asymmetric
+        .receive("minecraft:unregister", &dinner(&[split::CHANNEL]))
+        .unwrap();
+    asymmetric.receive(QUERY_CHANNEL, &[0]).unwrap();
+    asymmetric
+        .receive(SETUP_CHANNEL, &make_setup(true, false))
+        .unwrap();
+    assert_eq!(
+        asymmetric.split_grant(Phase::Configuration),
+        SplitGrant::Clientbound
+    );
+    assert_eq!(asymmetric.split_grant(Phase::Play), SplitGrant::None);
+
+    // Play-only selection grants only Play, never Configuration.
+    let mut play_only = Loader::new(
+        "1.21.1",
+        767,
+        "21.1.248",
+        vec![
+            split::registration(Phase::Configuration, Direction::Bidirectional),
+            split::registration(Phase::Play, Direction::Serverbound),
+        ],
+    )
+    .unwrap();
+    play_only.receive(QUERY_CHANNEL, &[0]).unwrap();
+    play_only
+        .receive(SETUP_CHANNEL, &make_setup(false, true))
+        .unwrap();
+    assert_eq!(
+        play_only.split_grant(Phase::Configuration),
+        SplitGrant::None
+    );
+    assert_eq!(play_only.split_grant(Phase::Play), SplitGrant::Serverbound);
+
+    // Post-setup minecraft:unregister revokes configuration split, and a later
+    // minecraft:register never revives it; play grant remains separate until failure/close.
+    let mut both = Loader::new(
+        "1.21.1",
+        767,
+        "21.1.248",
+        vec![
+            split::registration(Phase::Configuration, Direction::Clientbound),
+            split::registration(Phase::Play, Direction::Serverbound),
+        ],
+    )
+    .unwrap();
+    both.receive(QUERY_CHANNEL, &[0]).unwrap();
+    both.receive(SETUP_CHANNEL, &make_setup(true, true))
+        .unwrap();
+    assert_eq!(
+        both.split_grant(Phase::Configuration),
+        SplitGrant::Clientbound
+    );
+    assert_eq!(both.split_grant(Phase::Play), SplitGrant::Serverbound);
+    both.receive("minecraft:unregister", &dinner(&[split::CHANNEL]))
+        .unwrap();
+    assert_eq!(both.split_grant(Phase::Configuration), SplitGrant::None);
+    assert_eq!(both.split_grant(Phase::Play), SplitGrant::Serverbound);
+    both.receive("minecraft:register", &dinner(&[split::CHANNEL]))
+        .unwrap();
+    assert_eq!(both.split_grant(Phase::Configuration), SplitGrant::None);
+
+    // Setup failure, receive error, production finish refusal, and close all clear grants.
+    for terminal in ["setup_failed", "receive_err", "finish", "close"] {
+        let mut l = Loader::new(
+            "1.21.1",
+            767,
+            "21.1.248",
+            vec![
+                split::registration(Phase::Configuration, Direction::Bidirectional),
+                split::registration(Phase::Play, Direction::Bidirectional),
+            ],
+        )
+        .unwrap();
+        l.receive(QUERY_CHANNEL, &[0]).unwrap();
+        l.receive(SETUP_CHANNEL, &make_setup(true, true)).unwrap();
+        assert_eq!(
+            l.split_grant(Phase::Configuration),
+            SplitGrant::Bidirectional
+        );
+        assert_eq!(l.split_grant(Phase::Play), SplitGrant::Bidirectional);
+        match terminal {
+            "setup_failed" => {
+                assert_eq!(l.receive(FAILURE_CHANNEL, &[0]), Err(Error::SetupFailed));
+            }
+            "receive_err" => {
+                assert!(l.receive("demo:unknown", &[]).is_err());
+            }
+            "finish" => {
+                assert!(l.finish_configuration().is_err());
+            }
+            _ => l.close(),
+        }
+        assert_eq!(l.split_grant(Phase::Configuration), SplitGrant::None);
+        assert_eq!(l.split_grant(Phase::Play), SplitGrant::None);
+    }
+}
+
+#[test]
+fn loader_refuses_raw_split_payload_even_when_negotiated() {
+    use horizon_neoforge_compat::split::{self, SplitGrant};
+
+    let split_id = id(split::CHANNEL);
+    let mut loader = Loader::new(
+        "1.21.1",
+        767,
+        "21.1.248",
+        vec![
+            split::registration(Phase::Configuration, Direction::Bidirectional),
+            split::registration(Phase::Play, Direction::Bidirectional),
+        ],
+    )
+    .unwrap();
+    loader.receive(QUERY_CHANNEL, &[0]).unwrap();
+    let setup = ModdedSetup {
+        phases: BTreeMap::from([
+            (
+                ConnectionProtocol::Configuration,
+                BTreeMap::from([(
+                    split_id.clone(),
+                    NetworkChannel {
+                        id: split_id.clone(),
+                        chosen_version: "1".into(),
+                    },
+                )]),
+            ),
+            (
+                ConnectionProtocol::Play,
+                BTreeMap::from([(
+                    split_id.clone(),
+                    NetworkChannel {
+                        id: split_id,
+                        chosen_version: "1".into(),
+                    },
+                )]),
+            ),
+        ]),
+    };
+    loader
+        .receive(SETUP_CHANNEL, &setup.encode().unwrap())
+        .unwrap();
+    assert_eq!(
+        loader.split_grant(Phase::Configuration),
+        SplitGrant::Bidirectional
+    );
+    assert_eq!(loader.split_grant(Phase::Play), SplitGrant::Bidirectional);
+    assert_eq!(
+        loader.receive(split::CHANNEL, &[2, 1, 7]),
+        Err(Error::State(
+            "raw neoforge:split payload belongs to the transport owner, not loader dispatch",
+        ))
+    );
+    assert_eq!(loader.state(), State::Failed);
+    assert_eq!(loader.split_grant(Phase::Configuration), SplitGrant::None);
+    assert_eq!(loader.split_grant(Phase::Play), SplitGrant::None);
+}
+
+#[cfg(feature = "test-profile")]
+#[test]
+fn test_profile_finish_expires_configuration_split_grant_and_retains_play_grant() {
+    use horizon_neoforge_compat::{
+        codec::CommonVersion,
+        extensible_enums::{self, test_profile::stock_inventory, ExtensibleEnumData},
+        feature_flags::{self, test_profile::stock_modded_flags, FeatureFlagData},
+        split::{self, SplitGrant},
+    };
+
+    let split_id = id(split::CHANNEL);
+    let mut loader = Loader::new_test_profile_stock_configuration(
+        "1.21.1",
+        767,
+        "21.1.248",
+        vec![
+            split::registration(Phase::Configuration, Direction::Bidirectional),
+            split::registration(Phase::Play, Direction::Clientbound),
+        ],
+    )
+    .unwrap();
+    loader.receive(QUERY_CHANNEL, &[0]).unwrap();
+    let mut cfg_channels = BTreeMap::new();
+    for name in [
+        split::CHANNEL,
+        extensible_enums::DATA_CHANNEL,
+        extensible_enums::ACK_CHANNEL,
+        feature_flags::DATA_CHANNEL,
+        feature_flags::ACK_CHANNEL,
+    ] {
+        let cid = id(name);
+        cfg_channels.insert(
+            cid.clone(),
+            NetworkChannel {
+                id: cid,
+                chosen_version: "1".into(),
+            },
+        );
+    }
+    let setup = ModdedSetup {
+        phases: BTreeMap::from([
+            (ConnectionProtocol::Configuration, cfg_channels),
+            (
+                ConnectionProtocol::Play,
+                BTreeMap::from([(
+                    split_id.clone(),
+                    NetworkChannel {
+                        id: split_id,
+                        chosen_version: "1".into(),
+                    },
+                )]),
+            ),
+        ]),
+    };
+    loader
+        .receive(SETUP_CHANNEL, &setup.encode().unwrap())
+        .unwrap();
+    loader
+        .receive(
+            "c:version",
+            &CommonVersion { versions: vec![1] }.encode().unwrap(),
+        )
+        .unwrap();
+    loader
+        .receive(
+            "c:register",
+            &codec::CommonRegister {
+                version: 1,
+                phase: Phase::Play,
+                channels: Default::default(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    loader
+        .receive(
+            extensible_enums::DATA_CHANNEL,
+            &ExtensibleEnumData {
+                entries: stock_inventory(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    loader
+        .receive(
+            feature_flags::DATA_CHANNEL,
+            &FeatureFlagData {
+                modded_flags: stock_modded_flags(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        loader.split_grant(Phase::Configuration),
+        SplitGrant::Bidirectional
+    );
+    assert_eq!(loader.split_grant(Phase::Play), SplitGrant::Clientbound);
+    loader.finish_test_profile_configuration().unwrap();
+    assert_eq!(loader.state(), State::Play);
+    assert_eq!(loader.split_grant(Phase::Configuration), SplitGrant::None);
+    assert_eq!(loader.split_grant(Phase::Play), SplitGrant::Clientbound);
+}

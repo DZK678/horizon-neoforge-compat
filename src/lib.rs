@@ -1,20 +1,28 @@
 //! Bounded loader negotiation infrastructure, NOT a joining client or loadable mod.
 //! All byte slices are payload bodies (no channel, packet ID, compression or framing).
 #![forbid(unsafe_code)]
+pub mod blocks;
 pub mod codec;
 pub mod component;
+pub mod config_files;
+pub mod content_transaction;
+pub mod data_maps;
+pub mod entities;
 pub mod extensible_enums;
 pub mod extension;
 pub mod feature_flags;
+pub mod items;
 pub mod loader;
 pub mod modded;
 pub mod negotiation;
 pub mod plug;
+pub mod recipes_tags;
 pub mod registry;
 pub mod registry_sync;
 pub mod session;
 pub mod setup_failure;
 pub mod split;
+pub mod task_order;
 
 pub const MINECRAFT: &str = "1.21.1";
 pub const PROTOCOL: i32 = 767;

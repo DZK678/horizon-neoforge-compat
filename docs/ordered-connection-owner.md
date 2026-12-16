@@ -1,3 +1,56 @@
+# Transport runtime complete — fenced direct framing and awaited write failure cleanup verified (hosted validation PASSED; 3 points, 43/100 → 46/100)
+
+Commit `9f38a483f7a71dc25b0c8ce8285b3c8b7625a373` (Merge pull request #13 from `feat/step12-transport-runtime`, Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc`) closes the `transport-runtime` criterion on hosted run [`48773459781`](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/48773459781) (`companion-preflight` 16s + `full-integration` 13m31s; verified artifact ZIP SHA-256 `sha256:5e3c735ec2515d64d4d496f3c875cb101288a0a4f860b8b33d336bb53fe7d9e5`). See [docs/validation-transport-runtime-hosted.md](validation-transport-runtime-hosted.md) and `integration/hosted-48773459781-{companion-isolated,core,full-check,full-driver,patch,scope}.txt`.
+
+Key production transport-runtime guarantees completed:
+- Fenced direct framing route in `horizon-protocol`: `ConnWriter::send_configuration_direct_batch` and `ConnWriter::send_play_direct_batch` emit pre-mapped protocol-767 wire bodies directly under verified adapter identity, ordered mode, and non-transition phase fences without re-entering adapter translation, refusing empty batches and phase-change wire IDs before emitting any packet and shutting down the transport on mid-batch failure.
+- Authority-gated outbound routing: `OrderedOwner::prepare_outbound` and `ExplicitConnection::prepare_play_outbound` return `PreparedOutbound::{Ordinary, Direct}`, routing oversized split/prepared batches to `Direct` only when outbound split authority and the host splitter are verified.
+- Fenced writer admission and awaited write failure cleanup: `QueuedWriter::prepare_direct_epoch_batch` / `prepare_direct_play_batch` refuse unfenced or cross-writer direct batches; the writer shares `ConnectionLedger` so any write error marks the ledger failed alongside transport shutdown; `emit_direct_early_bodies` and `emit_direct_play_bodies` preserve permit-before-debit admission and await `WriteReceipt::wait(...)` completion, closing the socket and resetting the loader / revoking play split with no ack on failure.
+
+**46/100; CANNOT JOIN.** Both production finish refusals and default split/flag opt-outs remain; `Ordered production transport and split support` reaches 18/20 (`java-split` postponed). Next: `GOAL.md` Steps 14–17 starting with Step 14 (`config-files`).
+
+--- Prior checkpoint follows ---
+
+# Transport budgets complete — connection-wide budgets, partial-frame polling, and atomic batch admission verified (hosted validation PASSED; 3 points, 40/100 → 43/100)
+
+Commit `bd64518e8237ffb5a71a046892df945f17e2c600` (Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc`) closes the `transport-budgets` criterion on hosted run [`47811163134`](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/47811163134) (`companion-preflight` 13s + `full-integration` 13m46s; verified artifact ZIP SHA-256 `sha256:eb7d71af4a84f372fd13956501ba1f81f902f023135d8534c8ab9cc27cf447c7`). See [docs/validation-transport-budgets-hosted.md](validation-transport-budgets-hosted.md), `integration/hosted-47811163134-{companion-isolated,core,full-check,full-driver,patch,scope}.txt`, and `integration/local-negative-transport-budgets.txt`.
+
+Key connection-wide transport-budget and serialization guarantees completed:
+- Whole-traffic ingress accounting and partial-frame deadline polling: `ConnReader::recv_observed_polling` polls deadlines/idle expiries at the top of every read iteration (including partial-frame slow-drip continuations) and charges both decoded packets (`payload.len() + 5`) and empty compressed frames (`5`) before adapter filtering across login, configuration, and play loops in `net.rs`.
+- Pending host-completion byte budget: `early_configuration` enforces `MAX_HOST_PENDING_BYTES` (2 MiB) in `settle()`, latching `host_pending_budget_exceeded` and clearing queued output so out-of-order excess completions bypass blocked FIFO heads.
+- Fallible envelope cap: `ordered_owner` enforces `MAX_BATCH_ENVELOPES` (256) with `try_reserve` allocation in both `OrderedOwner::prepare_outbound` and `ExplicitConnection::prepare_play_outbound`, exposing zero fragments on failure.
+- Atomic permit-before-debit admission and serialized play output: `QueuedWriter` reserves queue permits in `prepare_epoch_batch`/`prepare_play_batch` before `emit_early_bodies`/`emit_play_bodies` debit budgets, dropping permits and shutting down the writer on budget refusal, and emits multi-fragment play batches atomically without interleaving concurrent game writes.
+
+**43/100; CANNOT JOIN.** Both production finish refusals and default split/flag opt-outs remain; `transport-runtime` is now unblocked (`not_started`). Next runtime gate: `GOAL.md` Step 12 (`transport-runtime`).
+
+--- Prior checkpoint follows ---
+
+# Split authority complete — per-phase, per-direction handler-backed authority verified (hosted validation PASSED; 2 points, 38/100 → 40/100)
+
+Commit `4e314d2903bff96b3590d400722ccac59388b33a` (Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc`) closes the `split-authority` criterion on hosted run [`47733949661`](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/47733949661) (`companion-preflight` 21s + `full-integration` 13m51s; verified artifact ZIP SHA-256 `sha256:a6c3838cb4c32a3d0244c39d65fc5f104e5620c45db5fdfb8d9600d2a7f087e7`). See [docs/validation-split-authority-hosted.md](validation-split-authority-hosted.md), `integration/hosted-47733949661-{companion-isolated,core,full-check,full-driver,patch,scope}.txt`, and `integration/local-negative-split-authority-play.txt`.
+
+Key per-phase/per-direction split-authority guarantees completed:
+- Core & companion: `src/split.rs::registration` enforces optional `PROTOCOL_VERSION = "1"`, `Negotiation::new` rejects non-`"1"` `neoforge:split` registrations, `Loader::split_grant(Phase)` delegates strictly to `Negotiation::accepted_direction` per live phase, `Loader` refuses raw `neoforge:split` payloads even when negotiated and revokes `Phase::Configuration` grant on configuring-state `minecraft:unregister`, and `compat_bridge::split_registrations_for` derives split offers exclusively from installed host `SplitHandler` hooks.
+- Engine/owner: All four `SplitHandler` methods (`reassembler`, `splitter`, `play_reassembler`, `play_splitter`) return explicit `Option` defaulting to `None` with no phase or direction inference; `OrderedOwner::finish` refuses `incomplete_split_at_finish`, intersects `pre_finish` with `Endpoint::committed_play_split_grant()`, and applies sticky `play_inbound_revoked` / `play_outbound_revoked` masking; `PlayGrantDropGuard` clears `ExplicitConnection::play_split_grant` on every `receive_play_with_profile` exit; `ExplicitConnection::prepare_play_outbound` validates whole batches (`reply_count_limit`, `raw_split_reply`, `invalid_reply_batch`, `reply_split_size_limit`, handler/grant checks).
+
+**40/100; CANNOT JOIN.** Both production finish refusals and default split/flag opt-outs remain; `transport-runtime` remains `blocked` until `transport-budgets` (`GOAL.md` Step 11). Next runtime gate: `GOAL.md` Step 11 (`transport-budgets`).
+
+--- Prior checkpoint follows ---
+
+# Owner complete — play-phase split, fences, accounting and generic prepared jobs verified (hosted validation PASSED; 4 points, 34/100 → 38/100)
+
+Commit `732425a1b823cbb77cf732af766f08cfe32a8c16` (Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc`) closes the `owner` criterion on hosted run [`47715098048`](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/47715098048) (`companion-preflight` 18s + `full-integration` 15m14s; verified artifact ZIP SHA-256 `sha256:7fc10ce6d1827d890488db86148c45a24d2807b7ad471814ac88b3c7d099016f`). See [docs/validation-owner-hosted.md](validation-owner-hosted.md) and `integration/hosted-47715098048-{companion-isolated,core,full-check,full-driver,patch,scope}.txt`, plus `integration/local-negative-play-owner.txt`.
+
+Key play-phase guarantees completed alongside configuration ownership:
+- `OutboundSplitter::new` accepts `ConnectionProtocol::Configuration | ConnectionProtocol::Play`; `CompatBridge` and `OrderedOwner` separate configuration vs play split grants (`Bridge::play_split_grant`, captured before `Endpoint::finish()` poisons the epoch).
+- `ConfigurationFence::finish_configuration` + `capture_configuration_transition` fence `FinishConfiguration`, and both `FinishConfiguration` and `ConfigurationAcknowledged` await `QueuedWriter::barrier()` before phase-switching.
+- Inbound play `neoforge:split` decodes via `ConnReader::decode_reassembled_play` (protocol-767 play adapter translation once; rejects `StartConfiguration`, `BundleDelimiter`, and recursive `neoforge:split` before adaptation), with RAII `PlaySplitGuard` close, 100 ms split idle wakes only while pending, `StartConfiguration` incomplete-split refusal (`incomplete_split_at_reconfiguration`), and reconfiguration grant reset.
+- Outbound play split encodes wire ID 18 via `ServerVersion::V1_21_1.serverbound_id(State::Play, CUSTOM_PAYLOAD)`, verifies fragments, and charges/queues atomically; writer failures latch `ConnectionLedger::fail()`.
+
+**38/100; CANNOT JOIN.** Both production finish refusals and default split/flag opt-outs remain; next runtime gate is `GOAL.md` Step 10 (`split-authority`), with `split-authority`, `transport-budgets`, `host-flags`, and `content-transaction` now unblocked (`not_started`).
+
+--- Prior checkpoint follows ---
+
 # Owner increment — idle deadline is absolute on the actual route (hosted validation PASSED; no points)
 
 Continues code de99bd3ae2b5d81fe8e8e33920bb763d8ad7da82 (hosted run

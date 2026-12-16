@@ -50,3 +50,47 @@ Evidence: `docs/validation-feature-flags.txt`. Flags tests are synthetic and
 source-audited, NOT genuine Java differential feature-flag tests or server captures.
 No actual Horizon host inventory/semantics, full-engine compile or live join.
 No individual mods or finish refusals changed. The client STILL CANNOT JOIN.
+
+## Host-owned implemented-feature inventory (`GOAL.md` step 17, `host-flags`)
+
+Implements the host-owned capability/profile boundary audited in
+`docs/horizon-host-inventory-audit.md` (Horizon pin
+`ae632edf48f6cae3ba52a5c81523ec712488c9cc`) inside `src/feature_flags.rs`:
+
+- **Explicit `Unavailable` vs `Known` state (`HostFlagInventoryState`)**:
+  `Unavailable(InventoryUnavailableReason)` returns `HostFlagOffer::Disabled`
+  and never creates `neoforge:feature_flags` / `neoforge:feature_flags_ack`
+  offers. There is no default empty inventory.
+- **Implementation lifetime binding (`ImplementationLifetime`)**:
+  Enforces the exact `1.21.1` / `767` / `21.1.248` baseline, a non-zero
+  generation, and a bounded profile ID. Stale or mismatched lifetimes/snapshots
+  refuse before any offer and fail closed mid-epoch; post-check lifetime rotation
+  immediately revokes `HostFlagTask::is_checked()`.
+- **Active host enforcement (`HostFeatureFlagHost`, `HostFlagProfile`)**:
+  `HostFlagPolicy::RestrictedEmptyOnly` requires active host enforcement via
+  `enforce_empty_restriction` and refuses any modded feature flag.
+  `HostFlagPolicy::ImplementedSet` requires non-empty `ImplementedFlagEntry`
+  items outside the vanilla `minecraft:` namespace with bounded audit tags and
+  per-flag `enforce_modded_flag` verification before offers and on delivery.
+- **Enabled-feature isolation (`EnabledFeatureSource`)**:
+  Runtime enabled feature names from `UpdateEnabledFeatures` or local world state
+  are observed via `HostFlagTask::observe_enabled_features` and never mutate the
+  implemented modded-flag inventory. Vanilla `minecraft:*` flags are isolated
+  from modded flags; any unimplemented modded enabled flag fails closed.
+- **Real flag task wiring & terminal cleanup (`HostFlagTask<H>`)**:
+  Owns its host and delegates wire decode and exact bidirectional set equality
+  to `FeatureFlagTask`, validates the zero-byte ack, commits atomically via
+  `apply_verified_flags` under a panic-safe `PoisonGuard`, and revokes
+  epoch-local host state at most once on error, failed ack transport
+  (`on_ack_send_failed`), or terminal `close()`.
+
+### Scope and limits
+
+- Flag files only (`src/feature_flags.rs`, `tests/host_flags.rs`,
+  `docs/FEATURE_FLAGS.md`, and `SHA256SUMS`). Does **not** modify `Loader`,
+  the ordered connection owner, the Horizon patch, or either production finish
+  refusal; full task-graph wiring belongs to `GOAL.md` step 18 (`task-order`).
+- Offline synthetic tests only; no Minecraft server was started. Closed on
+  verified hosted run `48959252916` (commit `9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78`;
+  see `docs/validation-host-flags-hosted.md`). Tracker moves to **60/100;
+  CANNOT JOIN.**

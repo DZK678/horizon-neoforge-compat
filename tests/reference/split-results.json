@@ -1,0 +1,87 @@
+{
+  "baseline": {
+    "minecraft": "1.21.1",
+    "protocol": 767,
+    "neoforge": "21.1.248"
+  },
+  "seed": 211248,
+  "threshold_checks": 8,
+  "codec_part_roundtrips": 95,
+  "literal_anchors": 2,
+  "rust_to_java_transport_cases": 84,
+  "rust_to_java_multipart_reassemblies": 58,
+  "java_to_rust_transport_cases": 38,
+  "java_to_rust_multipart_reassemblies": 26,
+  "exact_wire_parity_cases": 24,
+  "consecutive_reassembly_checks": 2,
+  "shared_malformed": 283,
+  "classified_policy_divergences": 14,
+  "rust_writer_boundary_refusals": 13,
+  "bounded_smoke_inputs": 256,
+  "smoke_shared_acceptances": 0,
+  "java_version": "openjdk version \"21.0.13.1\" 2026-11-17 LTS\nOpenJDK Runtime Environment Zulu21.54+201-CA (build 21.0.13.1+2-LTS)\nOpenJDK 64-Bit Server VM Zulu21.54+201-CA (build 21.0.13.1+2-LTS, mixed mode, sharing)",
+  "rust_driver_sha256": "1b17cf9a0794b3d36cdb93ba6ef5afdc16b5b0f3135f437d225e62565da7cba1",
+  "source_adaptation": {
+    "baseline": "NeoForge 21.1.248 / Minecraft 1.21.1 / protocol 767",
+    "transformations": {
+      "FriendlyByteBuf": "vw",
+      "CompressionDecoder": "vr",
+      "StreamCodec": "yx",
+      "PacketFlow": "zh",
+      "temporaryBuf.writeResourceLocation(": "temporaryBuf.a(",
+      "ResourceLocation": "akr",
+      "CustomPacketPayload": "aaj",
+      "Packet<?>": "SplitPacketPayload",
+      "NeoForgeVersion.MOD_ID": "\"neoforge\"",
+      "yx.composite": "yx.a",
+      "akr.fromNamespaceAndPath": "akr.a",
+      "SplitPacketPayload.TYPE.id()": "SplitPacketPayload.TYPE.a()",
+      "buf.readByteArray()": "buf.b()",
+      "buf.writeByteArray(data)": "buf.a(data)",
+      "temporaryBuf.writeByte(": "temporaryBuf.k(",
+      "temporaryBuf.writeVarInt(": "temporaryBuf.c(",
+      "temporaryBuf.writeInt(": "temporaryBuf.p(",
+      "vr.MAXIMUM_COMPRESSED_LENGTH": "vr.a",
+      "vr.MAXIMUM_UNCOMPRESSED_LENGTH": "vr.b",
+      "case SERVERBOUND": "case a",
+      "case CLIENTBOUND": "case b"
+    },
+    "sources": {
+      "net/neoforged/neoforge/network/codec/NeoForgeStreamCodecs.java": {
+        "upstream_sha256": "a2de86a00f85a3be554b759c72716afdcbda5bfdd6f539b5fa81f846be46c616",
+        "adapted_sha256": "4efd7707e4e1f2d8269ef2e17d662a0aa3759bf5cabfe97f6cdbde564c5fc73c"
+      },
+      "net/neoforged/neoforge/network/payload/SplitPacketPayload.java": {
+        "upstream_sha256": "3503fc94bce80767f57b9dcd07418692dd2390d57f3e9e3a10936c2e2780d44a",
+        "adapted_sha256": "2c2b5b5b6a600ad9dc02d3e8ff8da7c5ea96974e7911a8eadc2aac9e484a0589"
+      },
+      "net/neoforged/neoforge/network/filters/GenericPacketSplitter.java": {
+        "upstream_sha256": "550a1c005c992c60a4de3924bbfd8dea691c2e8469462cad4a1dc882599ea732",
+        "adapted_sha256": "7c249f7fbdafde100c1ac47b50a620d254f451afd4e94fb377df24109fa8082a"
+      }
+    }
+  },
+  "runtime_jar_sha256": "1a192c48d9a347bad8964be0b2a9ed5cccd61c049f6759ef9a492ceca18af2dc",
+  "unchanged_official_classfiles": 6148,
+  "official_split_class_sha256": {
+    "vw.class": "6412f24ac18b1dcfbb4cec0d1e8e553f2eb631f492a777d3af8a1e7c324d5a09",
+    "vr.class": "2880ce2315e63408c30307adfe9b10d2a05b023aec67beac72607d070473bc9b",
+    "yx.class": "a17f2856b9f296e1c338640f8428f6e3845b65fccb3eddf0195b174ce717357e",
+    "akr.class": "143a5767b02120e87c2aa8dd9b5f7452eaf2f9a97bd3a51c4aa5eb32569c4e74",
+    "zh.class": "b8bebcd2cd710fa96b3305297047e5b7fcb17a0e84d17a9d21f8a340925a6d8f",
+    "aaj.class": "4d42f836ccac8fb35ba37dce642f3a39009194a6642354df1c7c3fce4a029b94",
+    "aaj$b.class": "51d649cd4c47650c5088dcbd6942f409eb55718b2e264e150fff61ce74fc4033"
+  },
+  "test_driver_sha256": {
+    "tests/reference/differential_split.py": "42036f5332302d35cb92e308a364e1647bd4cfc63aa39dced51df2a8cc0c3d47",
+    "tests/reference/prepare_split.py": "ad6e35bd3ea37c160c3769f8ac9690387c6b82303bb296fea2ceea87863ad360",
+    "tests/reference/SplitReference.java": "d6995415883d9701673e60e8d611a91fd8132cc0bc957f091dd03c75e49cab7f",
+    "src/bin/split-reference.rs": "b2cc79b5dcee5d0f19564c775cf421237bf42c68740f9b9eee743a29ce19e19f"
+  },
+  "limitations": [
+    "Source-extracted NeoForge SplitPacketPayload, NeoForgeStreamCodecs.UNBOUNDED_BYTE_ARRAY, and GenericPacketSplitter core logic, not a full NeoForge server installation.",
+    "No live Minecraft server connection, socket framing/compression/encryption, or world join tested here (those are covered separately by the Horizon integration suite).",
+    "Known stricter Rust safety policies (empty/marker-only/unknown markers, duplicate/orphan ordering, 1 MiB part / 8 MiB packet / 256 part caps, exact-slice no-padding) are retained and explicitly classified rather than relaxed.",
+    "Bounded deterministic suite, not exhaustive or coverage-guided fuzzing."
+  ]
+}
