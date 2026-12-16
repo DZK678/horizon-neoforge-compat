@@ -2066,7 +2066,14 @@ fn bounded_wire_capacity(count: usize, remaining_bytes: usize) -> usize {
     count.min(remaining_bytes).min(MAX_INITIAL_WIRE_CAPACITY)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static RECIPE_SET_SHA256_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn recipe_set_sha256(recipes: &[RecipeHolder]) -> [u8; 32] {
+    #[cfg(test)]
+    RECIPE_SET_SHA256_CALLS.with(|c| c.set(c.get() + 1));
     use std::hash::Hash as _;
     let mut hasher = Sha256Hasher::new();
     recipes.hash(&mut hasher);
@@ -5972,5 +5979,308 @@ mod tests {
                 .collect::<String>(),
             "471fb943aa23c511f6f72f8d1652d9c880cfa392ad80503120547703e56a2be5"
         );
+    }
+
+    #[test]
+    fn build_local_recipe_index_skips_digest_for_rejected_recipes() {
+        use super::*;
+        use crate::content_transaction::{
+            AliasPolicy, ContentDomain, ContentEntrySpec, ContentLifetime, ContentTransactionHost,
+            ContentTransactionLimits, SupportedContentInventory, SupportedRegistrySpec,
+        };
+        use crate::items::{
+            CustomComponentRegistry, DataComponentEntry, DataComponentPatch, DataComponentValue,
+            ItemCodecLimits, ItemNbt, ItemNbtString, ItemSemanticTranslator, MAX_NBT_DEPTH,
+        };
+        use crate::registry::Snapshot;
+        use crate::registry_sync::RegistrySyncHost;
+
+        let reset_digest_calls = || RECIPE_SET_SHA256_CALLS.with(|c| c.set(0));
+        let digest_calls = || RECIPE_SET_SHA256_CALLS.with(|c| c.get());
+
+        let lifetime = ContentLifetime::baseline(1, "digest-guard-unit").unwrap();
+        let specs = [
+            (
+                REGISTRY_ITEM,
+                vec![("minecraft:stick", 12u32, 1003i32, 10u64)],
+            ),
+            (
+                REGISTRY_DATA_COMPONENT_TYPE,
+                vec![("minecraft:custom_name", 21u32, 2002i32, 20u64)],
+            ),
+            (
+                REGISTRY_RECIPE_TYPE,
+                vec![("minecraft:crafting", 50u32, 5001i32, 30u64)],
+            ),
+            (
+                REGISTRY_RECIPE_SERIALIZER,
+                vec![
+                    ("minecraft:crafting_shaped", 100u32, 6000i32, 40u64),
+                    (
+                        "minecraft:crafting_special_armordye",
+                        102u32,
+                        6002i32,
+                        41u64,
+                    ),
+                ],
+            ),
+            (
+                REGISTRY_MENU,
+                vec![("minecraft:crafting", 60u32, 8001i32, 50u64)],
+            ),
+        ];
+
+        let mut reg_specs = Vec::new();
+        let mut consumers: Vec<Box<dyn ContentPacketPathConsumer>> = Vec::new();
+        let mut snapshots = BTreeMap::new();
+        for (reg, entries) in specs {
+            let reg_id = Id::parse(reg).unwrap();
+            let domain = ContentDomain::from_registry_id(&reg_id);
+            let slug = reg.replace([':', '/'], "_");
+            let in_path = PacketPath::new(
+                domain.clone(),
+                PacketDirection::Inbound,
+                &format!("horizon:unit_in_{slug}"),
+            )
+            .unwrap();
+            let out_path = PacketPath::new(
+                domain.clone(),
+                PacketDirection::Outbound,
+                &format!("horizon:unit_out_{slug}"),
+            )
+            .unwrap();
+            consumers.push(Box::new(RecipesTagsEndpointHandle::new(in_path.clone())));
+            consumers.push(Box::new(RecipesTagsEndpointHandle::new(out_path.clone())));
+            let mut spec_entries = Vec::new();
+            let mut ids = BTreeMap::new();
+            for (name, local_id, server_id, fp) in entries {
+                spec_entries.push(
+                    ContentEntrySpec::both_ways(name, local_id, fp, "digest-guard-unit").unwrap(),
+                );
+                ids.insert(server_id, Id::parse(name).unwrap());
+            }
+            reg_specs.push(
+                SupportedRegistrySpec::new(
+                    domain,
+                    true,
+                    vec![in_path, out_path],
+                    spec_entries,
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            );
+            snapshots.insert(
+                reg_id.clone(),
+                Snapshot {
+                    registry: reg_id,
+                    ids,
+                    aliases: BTreeMap::new(),
+                },
+            );
+        }
+
+        let inv = SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            reg_specs,
+        )
+        .unwrap();
+        let mut host = ContentTransactionHost::new(inv, consumers).unwrap();
+        let staged = host.validate_content(1, &snapshots).unwrap();
+        host.commit_atomically(1, staged).unwrap();
+
+        let snap = host.active_snapshot().unwrap();
+        let item_tx = ItemSemanticTranslator::from_snapshot(
+            1,
+            lifetime.clone(),
+            ItemCodecLimits::default(),
+            snap,
+            CustomComponentRegistry::new(),
+        )
+        .unwrap();
+        let rt_tx = RecipesTagsTranslator::from_snapshot(
+            1,
+            lifetime,
+            RecipesTagsLimits {
+                max_recipes: 2,
+                ..Default::default()
+            },
+            &item_tx,
+            None,
+            snap,
+            RecipesTagsCustomCodecs::default(),
+        )
+        .unwrap();
+
+        let lref = |name: &str, local_id: u32| LocalRegistryRef {
+            id: Id::parse(name).unwrap(),
+            local_id,
+        };
+        let stick = NonEmptyItemStack {
+            count: 1,
+            item: lref("minecraft:stick", 12),
+            patch: DataComponentPatch::default(),
+        };
+        let zero_count_stick = NonEmptyItemStack {
+            count: 0,
+            item: lref("minecraft:stick", 12),
+            patch: DataComponentPatch::default(),
+        };
+        let mut deep_nbt_list = ItemNbt::List {
+            element_type: 1,
+            values: vec![ItemNbt::Byte(1)],
+        };
+        for _ in 0..(MAX_NBT_DEPTH + 10) {
+            deep_nbt_list = ItemNbt::List {
+                element_type: 9,
+                values: vec![deep_nbt_list],
+            };
+        }
+        let deep_nbt_stick = NonEmptyItemStack {
+            count: 1,
+            item: lref("minecraft:stick", 12),
+            patch: DataComponentPatch {
+                added: vec![DataComponentEntry {
+                    component_type: lref("minecraft:custom_name", 21),
+                    value: DataComponentValue::CustomName(ItemNbt::Compound(vec![(
+                        ItemNbtString::from_utf8("extra").unwrap(),
+                        deep_nbt_list,
+                    )])),
+                }],
+                removed: vec![],
+            },
+        };
+
+        // 1. Valid baseline special crafting packet digests once.
+        let baseline_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+            id: Id::parse("test:baseline").unwrap(),
+            serializer: lref("minecraft:crafting_special_armordye", 102),
+            body: RecipeBody::SpecialCrafting {
+                category: CraftingBookCategory::Equipment,
+            },
+        }]);
+        reset_digest_calls();
+        let baseline_idx = rt_tx.build_local_recipe_index(&baseline_pkt).unwrap();
+        assert_eq!(digest_calls(), 1);
+
+        // 2. Rejected invalid dimensions with deep NBT skips hashing.
+        let bad_dim_deep_nbt_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+            id: Id::parse("test:bad_dim_deep_nbt").unwrap(),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                width: 0,
+                height: 1,
+                ingredients: vec![],
+                result: deep_nbt_stick.clone(),
+                show_notification: false,
+            },
+        }]);
+        reset_digest_calls();
+        assert!(matches!(
+            rt_tx.build_local_recipe_index(&bad_dim_deep_nbt_pkt),
+            Err(Error::Invalid("shaped recipe grid dimensions"))
+        ));
+        assert_eq!(digest_calls(), 0);
+
+        // 3. Rejected over-depth NBT stack skips hashing.
+        let valid_dim_deep_nbt_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+            id: Id::parse("test:valid_dim_deep_nbt").unwrap(),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                width: 1,
+                height: 1,
+                ingredients: vec![Ingredient::Vanilla(vec![stick.clone()])],
+                result: deep_nbt_stick,
+                show_notification: false,
+            },
+        }]);
+        reset_digest_calls();
+        assert!(matches!(
+            rt_tx.build_local_recipe_index(&valid_dim_deep_nbt_pkt),
+            Err(Error::Limit("item NBT depth"))
+        ));
+        assert_eq!(digest_calls(), 0);
+
+        // 4. Rejected zero-count result stack skips hashing.
+        let zero_count_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+            id: Id::parse("test:zero_count").unwrap(),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                width: 1,
+                height: 1,
+                ingredients: vec![Ingredient::Vanilla(vec![stick.clone()])],
+                result: zero_count_stick,
+                show_notification: false,
+            },
+        }]);
+        reset_digest_calls();
+        assert!(matches!(
+            rt_tx.build_local_recipe_index(&zero_count_pkt),
+            Err(Error::Invalid(_))
+        ));
+        assert_eq!(digest_calls(), 0);
+
+        // 5. Rejected over-max_recipes packet skips hashing.
+        let over_limit_pkt = UpdateRecipesPacket::new(vec![
+            RecipeHolder {
+                id: Id::parse("test:over_1").unwrap(),
+                serializer: lref("minecraft:crafting_special_armordye", 102),
+                body: RecipeBody::SpecialCrafting {
+                    category: CraftingBookCategory::Equipment,
+                },
+            },
+            RecipeHolder {
+                id: Id::parse("test:over_2").unwrap(),
+                serializer: lref("minecraft:crafting_special_armordye", 102),
+                body: RecipeBody::SpecialCrafting {
+                    category: CraftingBookCategory::Equipment,
+                },
+            },
+            RecipeHolder {
+                id: Id::parse("test:over_3").unwrap(),
+                serializer: lref("minecraft:crafting_special_armordye", 102),
+                body: RecipeBody::SpecialCrafting {
+                    category: CraftingBookCategory::Equipment,
+                },
+            },
+        ]);
+        reset_digest_calls();
+        assert!(matches!(
+            rt_tx.build_local_recipe_index(&over_limit_pkt),
+            Err(Error::Limit("recipes"))
+        ));
+        assert_eq!(digest_calls(), 0);
+
+        // 6. Baseline index remains intact and usable.
+        let seen_baseline = RecipeBookSeenRecipePacket {
+            recipe_id: Id::parse("test:baseline").unwrap(),
+        };
+        assert!(rt_tx
+            .encode_outbound_recipe_book_seen(&seen_baseline, &baseline_idx)
+            .is_ok());
+
+        // 7. Valid 1x1 shaped recipe digests exactly once.
+        let valid_shaped_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+            id: Id::parse("test:valid_shaped").unwrap(),
+            serializer: lref("minecraft:crafting_shaped", 100),
+            body: RecipeBody::CraftingShaped {
+                group: String::new(),
+                category: CraftingBookCategory::Misc,
+                width: 1,
+                height: 1,
+                ingredients: vec![Ingredient::Vanilla(vec![stick.clone()])],
+                result: stick,
+                show_notification: false,
+            },
+        }]);
+        reset_digest_calls();
+        assert!(rt_tx.build_local_recipe_index(&valid_shaped_pkt).is_ok());
+        assert_eq!(digest_calls(), 1);
     }
 }

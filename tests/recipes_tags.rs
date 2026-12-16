@@ -9867,9 +9867,9 @@ fn review_regressions_active_table_gating_partial_core_and_local_recipe_body_inv
         menu_type_outbound_path().unwrap(),
     ];
 
-    for active_idx in [0usize, 1] {
-        // Construction: mix 1 active core endpoint (inbound when active_idx == 0,
-        // outbound when active_idx == 1) with 5 cleanly idle core endpoints.
+    for active_idx in 0..core_paths.len() {
+        // Construction: mix 1 active core endpoint (`active_idx` across every
+        // inbound/outbound core reader) with 5 cleanly idle core endpoints.
         let partial_core_only: Vec<RecipesTagsEndpointReader> = core_paths
             .iter()
             .enumerate()
@@ -9898,10 +9898,9 @@ fn review_regressions_active_table_gating_partial_core_and_local_recipe_body_inv
         ));
 
         // Rebind: construct while all 6 core endpoints are idle, then commit a
-        // single harness so `item_rebind_ready` and ONLY the `active_idx` core
-        // endpoint (0 = inbound-only, 1 = outbound-only) share the exact same
-        // finalized publication at epoch 1 while the other 5 core readers stay
-        // cleanly idle.
+        // single harness so `item_rebind_ready` and ONLY core endpoint
+        // `active_idx` share the exact same finalized publication at epoch 1
+        // while the other 5 core readers stay cleanly idle.
         let mut h_rebind = build_harness(10 + active_idx as u64);
         let h_rebind_idle = build_harness(20 + active_idx as u64);
         let item_rebind_tx = ItemSemanticTranslator::from_endpoints(
