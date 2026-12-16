@@ -2504,6 +2504,13 @@ impl<'a> ItemSemanticTranslator<'a> {
         self.encode_non_empty_body(stack, w, depth, budget, nbt_budget)
     }
 
+    pub(crate) fn validate_non_empty_stack(&self, stack: &NonEmptyItemStack) -> Result<()> {
+        let mut w = ComponentWireWriter::new(self.limits.max_packet_bytes);
+        let mut budget = StackBudget::new(self.limits);
+        let mut nbt_budget = NbtBudget::default();
+        self.encode_non_empty_stack(stack, &mut w, 1, &mut budget, &mut nbt_budget)
+    }
+
     fn encode_non_empty_body(
         &self,
         stack: &NonEmptyItemStack,
