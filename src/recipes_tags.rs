@@ -3353,17 +3353,11 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         ingredient: &Ingredient,
         publication_id: u64,
-        item_tx: Option<&ItemSemanticTranslator<'a>>,
     ) -> Result<()> {
         match ingredient {
             Ingredient::Vanilla(items) => {
                 if items.len() > self.limits.max_ingredient_items {
                     return Err(Error::Limit("item wire count"));
-                }
-                if let Some(tx) = item_tx {
-                    for stack in items {
-                        tx.validate_non_empty_stack(stack)?;
-                    }
                 }
                 Ok(())
             }
@@ -3394,7 +3388,6 @@ impl<'a> RecipesTagsTranslator<'a> {
         &self,
         holder: &RecipeHolder,
         publication_id: u64,
-        item_tx: Option<&ItemSemanticTranslator<'a>>,
     ) -> Result<()> {
         let ser = holder.serializer.id.as_str();
         match &holder.body {
@@ -3403,7 +3396,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                 width,
                 height,
                 ingredients,
-                result,
                 ..
             } => {
                 if ser != "minecraft:crafting_shaped" {
@@ -3425,18 +3417,12 @@ impl<'a> RecipesTagsTranslator<'a> {
                     return Err(Error::Limit("item wire string"));
                 }
                 for ing in ingredients {
-                    self.validate_ingredient_invariants(ing, publication_id, item_tx)?;
-                }
-                if let Some(tx) = item_tx {
-                    tx.validate_non_empty_stack(result)?;
+                    self.validate_ingredient_invariants(ing, publication_id)?;
                 }
                 Ok(())
             }
             RecipeBody::CraftingShapeless {
-                group,
-                ingredients,
-                result,
-                ..
+                group, ingredients, ..
             } => {
                 if ser != "minecraft:crafting_shapeless" {
                     return Err(Error::Invalid("serializer mismatch for CraftingShapeless"));
@@ -3453,10 +3439,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     return Err(Error::Limit("item wire string"));
                 }
                 for ing in ingredients {
-                    self.validate_ingredient_invariants(ing, publication_id, item_tx)?;
-                }
-                if let Some(tx) = item_tx {
-                    tx.validate_non_empty_stack(result)?;
+                    self.validate_ingredient_invariants(ing, publication_id)?;
                 }
                 Ok(())
             }
@@ -3464,7 +3447,6 @@ impl<'a> RecipesTagsTranslator<'a> {
                 kind,
                 group,
                 ingredient,
-                result,
                 experience_bits,
                 cooking_time,
                 ..
@@ -3484,16 +3466,11 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if group.len() > self.limits.max_recipe_string_bytes {
                     return Err(Error::Limit("item wire string"));
                 }
-                self.validate_ingredient_invariants(ingredient, publication_id, item_tx)?;
-                if let Some(tx) = item_tx {
-                    tx.validate_non_empty_stack(result)?;
-                }
+                self.validate_ingredient_invariants(ingredient, publication_id)?;
                 Ok(())
             }
             RecipeBody::Stonecutting {
-                group,
-                ingredient,
-                result,
+                group, ingredient, ..
             } => {
                 if ser != "minecraft:stonecutting" {
                     return Err(Error::Invalid("serializer mismatch for Stonecutting"));
@@ -3501,27 +3478,21 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if group.len() > self.limits.max_recipe_string_bytes {
                     return Err(Error::Limit("item wire string"));
                 }
-                self.validate_ingredient_invariants(ingredient, publication_id, item_tx)?;
-                if let Some(tx) = item_tx {
-                    tx.validate_non_empty_stack(result)?;
-                }
+                self.validate_ingredient_invariants(ingredient, publication_id)?;
                 Ok(())
             }
             RecipeBody::SmithingTransform {
                 template,
                 base,
                 addition,
-                result,
+                ..
             } => {
                 if ser != "minecraft:smithing_transform" {
                     return Err(Error::Invalid("serializer mismatch for SmithingTransform"));
                 }
-                self.validate_ingredient_invariants(template, publication_id, item_tx)?;
-                self.validate_ingredient_invariants(base, publication_id, item_tx)?;
-                self.validate_ingredient_invariants(addition, publication_id, item_tx)?;
-                if let Some(tx) = item_tx {
-                    tx.validate_non_empty_stack(result)?;
-                }
+                self.validate_ingredient_invariants(template, publication_id)?;
+                self.validate_ingredient_invariants(base, publication_id)?;
+                self.validate_ingredient_invariants(addition, publication_id)?;
                 Ok(())
             }
             RecipeBody::SmithingTrim {
@@ -3532,9 +3503,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if ser != "minecraft:smithing_trim" {
                     return Err(Error::Invalid("serializer mismatch for SmithingTrim"));
                 }
-                self.validate_ingredient_invariants(template, publication_id, item_tx)?;
-                self.validate_ingredient_invariants(base, publication_id, item_tx)?;
-                self.validate_ingredient_invariants(addition, publication_id, item_tx)
+                self.validate_ingredient_invariants(template, publication_id)?;
+                self.validate_ingredient_invariants(base, publication_id)?;
+                self.validate_ingredient_invariants(addition, publication_id)
             }
             RecipeBody::SpecialCrafting { .. } => {
                 if !is_builtin_special_crafting_serializer(ser) {
@@ -3570,14 +3541,16 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// [`UpdateRecipesPacket`] (constructed via [`UpdateRecipesPacket::new`])
     /// on the current active publication.
     ///
-    /// Validates every recipe serializer and body invariant against the current
-    /// publication, rejects packets decoded from inbound wire traffic (which
-    /// must use [`Self::build_recipe_index`]), rejects stale local sets that do
-    /// not match the latest outbound-encoded recipe set on this publication,
-    /// and advances the translator's recipe update sequence so earlier decoded
+    /// Validates full outbound encodability against the current publication
+    /// (every recipe serializer, body invariant, item stack, ingredient, custom
+    /// codec, nesting/stack/NBT budget, and packet size limit), rejects packets
+    /// decoded from inbound wire traffic (which must use
+    /// [`Self::build_recipe_index`]), rejects stale local sets that do not
+    /// match the latest outbound-encoded recipe set on this publication, and
+    /// advances the translator's recipe update sequence so earlier decoded
     /// packets or indexes cannot be reused.
     pub fn build_local_recipe_index(&self, pkt: &UpdateRecipesPacket) -> Result<RecipeIndex> {
-        let publication_id = self.verify_active_publication()?;
+        let active_pub = self.verify_active_publication()?;
         if pkt.decoded_origin.is_some() {
             return Err(Error::State(
                 "decoded UpdateRecipesPacket must be indexed via build_recipe_index on its originating publication",
@@ -3586,43 +3559,25 @@ impl<'a> RecipesTagsTranslator<'a> {
         if pkt.recipes.len() > self.limits.max_recipes {
             return Err(Error::Limit("recipes"));
         }
-        let pinned_item = self.item_translator.pinned_to_publication(publication_id);
-        let mut recipes = BTreeMap::new();
-        for holder in &pkt.recipes {
-            let _ = self.translate_outbound(
-                REGISTRY_RECIPE_SERIALIZER,
-                &holder.serializer,
-                publication_id,
-            )?;
-            self.validate_recipe_holder_body(holder, publication_id, Some(&pinned_item))?;
-            if recipes
-                .insert(holder.id.clone(), holder.serializer.clone())
-                .is_some()
-            {
-                return Err(Error::Duplicate(format!("recipe {}", holder.id)));
-            }
-        }
         let local_digest = recipe_set_sha256(&pkt.recipes);
+        {
+            let state = self
+                .recipe_index_state
+                .lock()
+                .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
+            Self::check_local_recipe_update_state(&state, active_pub, local_digest)?;
+        }
+        let (publication_id, _wire) = self.encode_outbound_update_recipes_inner(pkt)?;
+        let recipes: BTreeMap<Id, LocalRegistryRef> = pkt
+            .recipes
+            .iter()
+            .map(|holder| (holder.id.clone(), holder.serializer.clone()))
+            .collect();
         let mut state = self
             .recipe_index_state
             .lock()
             .map_err(|_| Error::State("recipe generation mutex poisoned"))?;
-        match &state.latest_update {
-            Some(LatestRecipeUpdate::Inbound { .. }) => {
-                return Err(Error::State(
-                    "local UpdateRecipesPacket cannot supersede a newer inbound recipe update without encoding a new outbound recipe set",
-                ));
-            }
-            Some(LatestRecipeUpdate::Outbound {
-                publication_id: recorded_pub,
-                recipes_digest: latest_outbound_digest,
-            }) if *recorded_pub == publication_id && *latest_outbound_digest != local_digest => {
-                return Err(Error::State(
-                    "local UpdateRecipesPacket does not match the latest outbound-encoded recipe set for this publication",
-                ));
-            }
-            _ => {}
-        }
+        Self::check_local_recipe_update_state(&state, publication_id, local_digest)?;
         let generation = NEXT_RECIPE_SET_GENERATION.fetch_add(1, Ordering::Relaxed);
         state.active_generation = Some(generation);
         state.active_local_digest = Some((publication_id, local_digest));
@@ -3634,6 +3589,27 @@ impl<'a> RecipesTagsTranslator<'a> {
             generation,
             recipes,
         })
+    }
+
+    fn check_local_recipe_update_state(
+        state: &RecipeIndexState,
+        publication_id: u64,
+        local_digest: [u8; 32],
+    ) -> Result<()> {
+        match &state.latest_update {
+            Some(LatestRecipeUpdate::Inbound { .. }) => Err(Error::State(
+                "local UpdateRecipesPacket cannot supersede a newer inbound recipe update without encoding a new outbound recipe set",
+            )),
+            Some(LatestRecipeUpdate::Outbound {
+                publication_id: recorded_pub,
+                recipes_digest: latest_outbound_digest,
+            }) if *recorded_pub == publication_id && *latest_outbound_digest != local_digest => {
+                Err(Error::State(
+                    "local UpdateRecipesPacket does not match the latest outbound-encoded recipe set for this publication",
+                ))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Atomically encode a locally authored [`UpdateRecipesPacket`] into
@@ -4415,7 +4391,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     &holder.serializer,
                     pub_id,
                 )?;
-                self.validate_recipe_holder_body(holder, pub_id, None)?;
+                self.validate_recipe_holder_body(holder, pub_id)?;
                 w.write_id(&holder.id)?;
                 w.write_varint(serializer_server_id)?;
 

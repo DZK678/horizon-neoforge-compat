@@ -10359,7 +10359,7 @@ fn review_regressions_active_table_gating_partial_core_and_local_recipe_body_inv
                 serializer: lref("neoforge:tag_intersection", 300),
                 payload: CustomIngredientValue::new(13u32.to_be_bytes().to_vec()).unwrap(),
             }],
-            result: stick,
+            result: stick.clone(),
             show_notification: true,
         },
     }]);
@@ -10372,5 +10372,45 @@ fn review_regressions_active_table_gating_partial_core_and_local_recipe_body_inv
         .is_ok());
     assert!(rt_tx
         .encode_outbound_update_recipes(&valid_custom_ing_pkt)
+        .is_ok());
+
+    // Aggregate `max_recipe_packet_stacks` budget is also enforced when
+    // building a local recipe index, leaving any active RecipeIndex intact.
+    let stack_budget_limits = RecipesTagsLimits {
+        max_recipe_packet_stacks: 1,
+        ..Default::default()
+    };
+    let rt_stack_budget = RecipesTagsTranslator::from_endpoints(
+        1,
+        lifetime,
+        stack_budget_limits,
+        &item_tx,
+        None,
+        h_main.rt_handles,
+        custom_codecs(),
+    )
+    .unwrap();
+    let stack_budget_baseline_idx = rt_stack_budget
+        .build_local_recipe_index(&baseline_pkt)
+        .unwrap();
+    let two_stack_pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("test:two_stacks_over_packet_budget"),
+        serializer: lref("minecraft:crafting_shaped", 100),
+        body: RecipeBody::CraftingShaped {
+            group: String::new(),
+            category: CraftingBookCategory::Misc,
+            width: 1,
+            height: 1,
+            ingredients: vec![Ingredient::Vanilla(vec![stick.clone()])],
+            result: stick,
+            show_notification: false,
+        },
+    }]);
+    assert!(matches!(
+        rt_stack_budget.build_local_recipe_index(&two_stack_pkt),
+        Err(Error::Limit(_))
+    ));
+    assert!(rt_stack_budget
+        .encode_outbound_recipe_book_seen(&seen_baseline, &stack_budget_baseline_idx)
         .is_ok());
 }
