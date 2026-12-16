@@ -1558,7 +1558,14 @@ fn failed_atomic_commit_rolls_back_item_endpoints_and_refuses_translation() {
         fn rollback(&mut self, _epoch: u64) {
             self.staged = false;
         }
+        fn rollback_publication(&mut self, _epoch: u64, _publication_id: u64) {
+            self.staged = false;
+        }
+        fn finalize_commit(&mut self, _epoch: u64) {}
         fn revoke_epoch(&mut self, _epoch: u64) {
+            self.staged = false;
+        }
+        fn revoke_publication(&mut self, _epoch: u64, _publication_id: u64) {
             self.staged = false;
         }
         fn active_epoch(&self) -> Option<u64> {
@@ -1566,6 +1573,9 @@ fn failed_atomic_commit_rolls_back_item_endpoints_and_refuses_translation() {
         }
         fn has_staged(&self) -> bool {
             self.staged
+        }
+        fn verify_finalized(&self, _epoch: u64, _publication_id: u64) -> Result<()> {
+            Err(Error::State("FailingActivateConsumer never activates"))
         }
     }
 

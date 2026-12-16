@@ -39,6 +39,7 @@ use crate::{
     Error, Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Canonical registry ID for items (`BuiltInRegistries.ITEM`).
@@ -182,7 +183,7 @@ impl ItemCodecLimits {
 /// Carrying both `local_id` and canonical `id` prevents silent ID confusion:
 /// outbound encoding resolves `local_id` through the active published outbound
 /// table and verifies that the canonical identifier matches `id`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LocalRegistryRef {
     pub local_id: u32,
     pub id: Id,
@@ -271,6 +272,95 @@ impl ItemEndpointHandle {
             .cloned()
     }
 
+    pub(crate) fn translate_inbound_for_publication(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        expected_publication_id: u64,
+        server_id: i32,
+    ) -> Result<TranslatedEntry> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        let active = guard.raw_active_table().ok_or(Error::State(
+            "item translator endpoint is not active or has been revoked",
+        ))?;
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "item translator endpoint epoch/lifetime mismatch or unfinalized",
+            ));
+        }
+        if active.publication_id() != expected_publication_id {
+            return Err(Error::State(
+                "item translator endpoint publication changed mid-packet",
+            ));
+        }
+        guard
+            .translate_inbound(expected_epoch, expected_lifetime, server_id)
+            .cloned()
+    }
+
+    pub(crate) fn translate_outbound_for_publication(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+        expected_publication_id: u64,
+        local_id: u32,
+    ) -> Result<TranslatedEntry> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        let active = guard.raw_active_table().ok_or(Error::State(
+            "item translator endpoint is not active or has been revoked",
+        ))?;
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "item translator endpoint epoch/lifetime mismatch or unfinalized",
+            ));
+        }
+        if active.publication_id() != expected_publication_id {
+            return Err(Error::State(
+                "item translator endpoint publication changed mid-packet",
+            ));
+        }
+        guard
+            .translate_outbound(expected_epoch, expected_lifetime, local_id)
+            .cloned()
+    }
+
+    pub(crate) fn active_publication_id(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+    ) -> Result<u64> {
+        self.active_publication_id_if_active(expected_epoch, expected_lifetime)?
+            .ok_or(Error::State(
+                "item translator endpoint is not active or has been revoked",
+            ))
+    }
+
+    pub(crate) fn active_publication_id_if_active(
+        &self,
+        expected_epoch: u64,
+        expected_lifetime: &ContentLifetime,
+    ) -> Result<Option<u64>> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        let Some(active) = guard.raw_active_table() else {
+            return Ok(None);
+        };
+        if !active.is_valid_for(expected_epoch, expected_lifetime) {
+            return Err(Error::State(
+                "item translator endpoint epoch/lifetime mismatch or unfinalized",
+            ));
+        }
+        Ok(Some(active.publication_id()))
+    }
+
     pub fn active_epoch(&self) -> Option<u64> {
         self.inner
             .lock()
@@ -313,6 +403,12 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
         }
     }
 
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.rollback_publication(epoch, publication_id);
+        }
+    }
+
     fn finalize_commit(&mut self, epoch: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.finalize_commit(epoch);
@@ -325,12 +421,52 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
         }
     }
 
+    fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.revoke_publication(epoch, publication_id);
+        }
+    }
+
     fn active_epoch(&self) -> Option<u64> {
         ItemEndpointHandle::active_epoch(self)
     }
 
     fn has_staged(&self) -> bool {
         ItemEndpointHandle::has_staged(self)
+    }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        guard.verify_clean_state()
+    }
+
+    fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        guard.verify_activated(epoch, publication_id)
+    }
+
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        guard.verify_finalized(epoch, publication_id)
+    }
+
+    fn is_builtin_endpoint(&self) -> bool {
+        true
+    }
+
+    fn builtin_publication_lock(
+        &self,
+    ) -> Option<crate::content_transaction::BuiltinPublicationLock<'_>> {
+        Some(crate::content_transaction::BuiltinPublicationLock::packet_path(self.inner.as_ref()))
     }
 }
 
@@ -339,7 +475,7 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
 /// Preserves exact wire bytes and decoded UTF-16 code units (including lone
 /// surrogates and non-canonical modified-UTF-8 sequences accepted by Java) for
 /// lossless round-trips without display-time lossy conversion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ItemNbtString {
     modified_utf8: Vec<u8>,
     utf16: Vec<u16>,
@@ -406,7 +542,7 @@ impl ItemNbtString {
 /// Preserves exact IEEE-754 float/double bit patterns and compound field order,
 /// while rejecting duplicate UTF-16 compound keys and enforcing strict local
 /// depth/node/string/collection bounds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ItemNbt {
     Byte(i8),
     Short(i16),
@@ -468,7 +604,7 @@ fn validate_text_component_envelope_with(value: &ItemNbt, depth: usize) -> Resul
 }
 
 /// Item rarity (`net.minecraft.world.item.Rarity`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum ItemRarity {
     Common = 0,
@@ -490,7 +626,7 @@ impl ItemRarity {
 }
 
 /// Attribute modifier operation (`AttributeModifier.Operation`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum AttributeOperation {
     AddValue = 0,
@@ -510,7 +646,7 @@ impl AttributeOperation {
 }
 
 /// Equipment slot group (`EquipmentSlotGroup`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum EquipmentSlotGroup {
     Any = 0,
@@ -544,7 +680,7 @@ impl EquipmentSlotGroup {
 }
 
 /// Registry-backed holder set (`HolderSet<T>` wire format in MC 1.21.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HolderSet {
     /// Wire `0` followed by tag `ResourceLocation`.
     Tag(Id),
@@ -553,14 +689,14 @@ pub enum HolderSet {
 }
 
 /// Enchantment level map (`ItemEnchantments`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EnchantmentMap {
     pub entries: Vec<(LocalRegistryRef, i32)>,
     pub show_in_tooltip: bool,
 }
 
 /// Mob effect detail record (`MobEffectInstance.Details`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MobEffectDetails {
     pub amplifier: i32,
     /// Duration in ticks, or `-1` for infinite duration.
@@ -572,14 +708,14 @@ pub struct MobEffectDetails {
 }
 
 /// Mob effect instance (`MobEffectInstance`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MobEffectInstance {
     pub effect: LocalRegistryRef,
     pub details: MobEffectDetails,
 }
 
 /// Possible food effect (`FoodProperties.PossibleEffect`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PossibleEffect {
     pub effect: MobEffectInstance,
     /// IEEE-754 bits for finite probability in `0.0..=1.0`.
@@ -587,7 +723,7 @@ pub struct PossibleEffect {
 }
 
 /// Food component (`minecraft:food` / `FoodProperties`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FoodProperties {
     pub nutrition: i32,
     /// IEEE-754 bits for finite saturation float.
@@ -601,7 +737,7 @@ pub struct FoodProperties {
 }
 
 /// Potion contents (`minecraft:potion_contents` / `PotionContents`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PotionContents {
     pub potion: Option<LocalRegistryRef>,
     pub custom_color: Option<i32>,
@@ -609,7 +745,7 @@ pub struct PotionContents {
 }
 
 /// Single attribute modifier entry (`ItemAttributeModifiers.Entry`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AttributeModifierEntry {
     pub attribute: LocalRegistryRef,
     pub modifier_id: Id,
@@ -620,14 +756,14 @@ pub struct AttributeModifierEntry {
 }
 
 /// Attribute modifiers component (`minecraft:attribute_modifiers`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ItemAttributeModifiers {
     pub modifiers: Vec<AttributeModifierEntry>,
     pub show_in_tooltip: bool,
 }
 
 /// Block state property matcher (`StatePropertiesPredicate.PropertyMatcher`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum StatePropertyMatcher {
     Exact {
         name: String,
@@ -641,7 +777,7 @@ pub enum StatePropertyMatcher {
 }
 
 /// Block predicate (`BlockPredicate`) used by `can_place_on` and `can_break`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BlockPredicate {
     pub blocks: Option<HolderSet>,
     pub properties: Option<Vec<StatePropertyMatcher>>,
@@ -649,14 +785,14 @@ pub struct BlockPredicate {
 }
 
 /// Adventure mode predicate (`minecraft:can_place_on`, `minecraft:can_break`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AdventureModePredicate {
     pub predicates: Vec<BlockPredicate>,
     pub show_in_tooltip: bool,
 }
 
 /// Tool mining rule (`Tool.Rule`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ToolRule {
     pub blocks: HolderSet,
     /// IEEE-754 bits for optional finite positive speed.
@@ -665,7 +801,7 @@ pub struct ToolRule {
 }
 
 /// Tool properties component (`minecraft:tool` / `Tool`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ToolProperties {
     pub rules: Vec<ToolRule>,
     /// IEEE-754 bits for finite default mining speed.
@@ -674,7 +810,7 @@ pub struct ToolProperties {
 }
 
 /// Map post-processing stage (`minecraft:map_post_processing`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum MapPostProcessing {
     Lock = 0,
@@ -692,7 +828,7 @@ impl MapPostProcessing {
 }
 
 /// Dye color (`net.minecraft.world.item.DyeColor`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum DyeColor {
     White = 0,
@@ -738,7 +874,7 @@ impl DyeColor {
 }
 
 /// Firework explosion shape (`FireworkExplosion.Shape`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
 pub enum FireworkShape {
     SmallBall = 0,
@@ -763,21 +899,21 @@ impl FireworkShape {
 
 /// Registry-backed holder (`ByteBufCodecs.holder`) carrying either an inline
 /// definition (wire `0`) or a registry reference (wire `id + 1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum HolderOrInline<T> {
     Reference(LocalRegistryRef),
     Inline(T),
 }
 
 /// MC 1.21.1 `EitherHolder<T>` (`bool` `true` -> direct holder, `false` -> key `Id`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EitherHolder<T> {
     Direct(HolderOrInline<T>),
     Key(Id),
 }
 
 /// Inline sound event (`SoundEvent.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineSoundEvent {
     pub location: Id,
     /// Optional fixed attenuation range (`f32` IEEE-754 bits).
@@ -785,34 +921,34 @@ pub struct InlineSoundEvent {
 }
 
 /// Suspicious stew effect entry (`SuspiciousStewEffects.Entry`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SuspiciousStewEffect {
     pub effect: LocalRegistryRef,
     pub duration: i32,
 }
 
 /// Filterable plain text (`Filterable<String>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterableText {
     pub raw: String,
     pub filtered: Option<String>,
 }
 
 /// Filterable text component (`Filterable<Component>`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FilterableComponent {
     pub raw: ItemNbt,
     pub filtered: Option<ItemNbt>,
 }
 
 /// Writable book content (`minecraft:writable_book_content`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WritableBookContent {
     pub pages: Vec<FilterableText>,
 }
 
 /// Written book content (`minecraft:written_book_content`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WrittenBookContent {
     pub title: FilterableText,
     pub author: String,
@@ -822,7 +958,7 @@ pub struct WrittenBookContent {
 }
 
 /// Inline armor trim material (`TrimMaterial.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineTrimMaterial {
     pub asset_name: String,
     pub ingredient: LocalRegistryRef,
@@ -832,7 +968,7 @@ pub struct InlineTrimMaterial {
 }
 
 /// Inline armor trim pattern (`TrimPattern.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineTrimPattern {
     pub asset_id: Id,
     pub template_item: LocalRegistryRef,
@@ -841,7 +977,7 @@ pub struct InlineTrimPattern {
 }
 
 /// Armor trim component (`minecraft:trim`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ArmorTrim {
     pub material: HolderOrInline<InlineTrimMaterial>,
     pub pattern: HolderOrInline<InlineTrimPattern>,
@@ -849,7 +985,7 @@ pub struct ArmorTrim {
 }
 
 /// Inline goat horn instrument (`Instrument.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineInstrument {
     pub sound_event: HolderOrInline<InlineSoundEvent>,
     pub use_duration: i32,
@@ -857,7 +993,7 @@ pub struct InlineInstrument {
 }
 
 /// Inline jukebox song (`JukeboxSong.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineJukeboxSong {
     pub sound_event: HolderOrInline<InlineSoundEvent>,
     pub description: ItemNbt,
@@ -866,28 +1002,28 @@ pub struct InlineJukeboxSong {
 }
 
 /// Jukebox playable component (`minecraft:jukebox_playable`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct JukeboxPlayable {
     pub song: EitherHolder<InlineJukeboxSong>,
     pub show_in_tooltip: bool,
 }
 
 /// Global block position (`GlobalPos`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GlobalPos {
     pub dimension: Id,
     pub packed_pos: i64,
 }
 
 /// Lodestone tracker component (`minecraft:lodestone_tracker`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LodestoneTracker {
     pub target: Option<GlobalPos>,
     pub tracked: bool,
 }
 
 /// Firework explosion (`minecraft:firework_explosion` / `FireworkExplosion`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FireworkExplosion {
     pub shape: FireworkShape,
     pub colors: Vec<i32>,
@@ -897,14 +1033,14 @@ pub struct FireworkExplosion {
 }
 
 /// Fireworks component (`minecraft:fireworks`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Fireworks {
     pub flight_duration: i32,
     pub explosions: Vec<FireworkExplosion>,
 }
 
 /// Signed/unsigned profile property in `minecraft:profile`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProfileProperty {
     pub name: String,
     pub value: String,
@@ -912,7 +1048,7 @@ pub struct ProfileProperty {
 }
 
 /// Resolvable player profile (`minecraft:profile`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolvableProfile {
     pub name: Option<String>,
     pub id: Option<[u8; 16]>,
@@ -920,21 +1056,21 @@ pub struct ResolvableProfile {
 }
 
 /// Inline banner pattern (`BannerPattern.DIRECT_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InlineBannerPattern {
     pub asset_id: Id,
     pub translation_key: String,
 }
 
 /// Banner pattern layer (`BannerPatternLayers.Layer`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BannerPatternLayer {
     pub pattern: HolderOrInline<InlineBannerPattern>,
     pub color: DyeColor,
 }
 
 /// Beehive occupant (`BeehiveBlockEntity.Occupant`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BeeOccupant {
     pub entity_data: Vec<(ItemNbtString, ItemNbt)>,
     pub ticks_in_hive: i32,
@@ -945,7 +1081,7 @@ pub struct BeeOccupant {
 ///
 /// Only constructed when a matching [`CustomComponentCodec`] is explicitly
 /// registered on the translator; unknown components always fail closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CustomComponentValue {
     /// Canonical component identifier (must match `DataComponentEntry::component_type.id`).
     pub component_id: Id,
@@ -973,7 +1109,7 @@ impl CustomComponentValue {
 }
 
 /// Typed semantic value of a MC 1.21.1 / NeoForge 21.1.248 item data component.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DataComponentValue {
     CustomData(Vec<(ItemNbtString, ItemNbt)>),
     MaxStackSize(i32),
@@ -1193,21 +1329,21 @@ pub fn is_network_synchronized_builtin_component(id: &str) -> bool {
 }
 
 /// One added entry in a [`DataComponentPatch`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DataComponentEntry {
     pub component_type: LocalRegistryRef,
     pub value: DataComponentValue,
 }
 
 /// MC 1.21.1 `DataComponentPatch` (added components + removed component types).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct DataComponentPatch {
     pub added: Vec<DataComponentEntry>,
     pub removed: Vec<LocalRegistryRef>,
 }
 
 /// Non-empty MC 1.21.1 `ItemStack` (`count >= 1`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NonEmptyItemStack {
     pub count: i32,
     pub item: LocalRegistryRef,
@@ -1215,7 +1351,7 @@ pub struct NonEmptyItemStack {
 }
 
 /// Optional MC 1.21.1 `ItemStack` (`ItemStack.OPTIONAL_STREAM_CODEC`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ItemStack {
     Empty,
     NonEmpty(NonEmptyItemStack),
@@ -1293,7 +1429,11 @@ pub struct ComponentWireReader<'a> {
 
 impl<'a> ComponentWireReader<'a> {
     fn new(bytes: &'a [u8], limits: ItemCodecLimits) -> Result<Self> {
-        if bytes.len() > limits.max_packet_bytes {
+        Self::with_max_bytes(bytes, limits.max_packet_bytes)
+    }
+
+    pub(crate) fn with_max_bytes(bytes: &'a [u8], max_bytes: usize) -> Result<Self> {
+        if bytes.len() > max_bytes {
             return Err(Error::Limit("item wire buffer"));
         }
         Ok(Self { bytes, pos: 0 })
@@ -1414,7 +1554,7 @@ impl<'a> ComponentWireReader<'a> {
         Id::parse(&self.read_string(MAX_ID)?)
     }
 
-    fn finish(self) -> Result<()> {
+    pub(crate) fn finish(self) -> Result<()> {
         if self.pos != self.bytes.len() {
             Err(Error::Trailing)
         } else {
@@ -1430,7 +1570,7 @@ pub struct ComponentWireWriter {
 }
 
 impl ComponentWireWriter {
-    fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new(max_bytes: usize) -> Self {
         Self {
             bytes: Vec::new(),
             max_bytes,
@@ -1535,7 +1675,7 @@ impl ComponentWireWriter {
         self.write_string(id.as_str(), MAX_ID)
     }
 
-    fn finish(self) -> Vec<u8> {
+    pub(crate) fn finish(self) -> Vec<u8> {
         self.bytes
     }
 }
@@ -1742,8 +1882,8 @@ impl CustomComponentRegistry {
 /// [`ItemSemanticTranslator`].
 enum TranslationBacking<'a> {
     Endpoints {
-        inbound: BTreeMap<Id, ItemEndpointHandle>,
-        outbound: BTreeMap<Id, ItemEndpointHandle>,
+        inbound: Arc<BTreeMap<Id, ItemEndpointHandle>>,
+        outbound: Arc<BTreeMap<Id, ItemEndpointHandle>>,
     },
     Snapshot(&'a PublishedContentSnapshot),
 }
@@ -1751,27 +1891,53 @@ enum TranslationBacking<'a> {
 /// Bidirectional semantic translator for MC 1.21.1 / NeoForge 21.1.248 item
 /// stacks, data component patches, nested content, and item-bearing packets.
 ///
-/// Bound to an exact `epoch` and [`ContentLifetime`]. Every inbound and outbound
-/// lookup verifies the active epoch, lifetime, and direction before translating;
-/// unknown IDs, unsupported components, revoked epochs, and lifetime mismatches
-/// always fail closed.
+/// Bound to an exact `epoch`, [`ContentLifetime`], and atomic `publication_id`.
+/// Every inbound and outbound lookup verifies the active epoch, lifetime,
+/// direction, and pinned publication before translating; unknown IDs,
+/// unsupported components, revoked epochs, publication drift, and lifetime
+/// mismatches always fail closed.
+///
+/// # Single-Publication Pinning & Migration Contract
+/// All required endpoints (`minecraft:item` and `minecraft:data_component_type`
+/// in both `Inbound` and `Outbound` directions) and any declared optional
+/// auxiliary endpoints that are active MUST be committed together in a single
+/// [`crate::content_transaction::ContentTransactionHost`] publication.
+/// (Omitted optional auxiliary pairs may remain symmetrically inactive, while
+/// any active mismatched or partially active declared auxiliary pair fails
+/// closed.) A symmetric endpoint set split across independently committed
+/// hosts—even when all hosts are finalized and share identical `epoch`,
+/// `lifetime`, and mappings—is intentionally refused with [`Error::State`].
+/// Embeddings using split bindings must publish the bindings together in one
+/// commit and construct (or rebind) the translator against that unified
+/// publication.
 pub struct ItemSemanticTranslator<'a> {
     epoch: u64,
     lifetime: ContentLifetime,
     limits: ItemCodecLimits,
     backing: TranslationBacking<'a>,
-    custom_codecs: CustomComponentRegistry,
+    custom_codecs: Arc<CustomComponentRegistry>,
+    pinned_publication_id: AtomicU64,
 }
 
 impl<'a> ItemSemanticTranslator<'a> {
     /// Construct a translator backed directly by live [`ItemEndpointHandle`]s
-    /// bound to a [`crate::content_transaction::ContentTransactionHost`].
+    /// bound to a single [`crate::content_transaction::ContentTransactionHost`].
     ///
     /// Requires at least `minecraft:item` and `minecraft:data_component_type`
     /// in BOTH `Inbound` and `Outbound` directions; additional cross-registry
     /// endpoints (`minecraft:block`, `minecraft:enchantment`, `minecraft:potion`,
     /// `minecraft:mob_effect`, `minecraft:attribute`, or modded registries) must
     /// also be symmetric (`Inbound` and `Outbound`) if provided.
+    ///
+    /// All required endpoints (and every active declared optional auxiliary
+    /// pair) must be finalized under the same atomic publication
+    /// (`publication_id`); endpoints split across independently committed hosts
+    /// are rejected at pin/lookup time with [`Error::State`]. If any required
+    /// endpoint is already active at construction time, live readiness and
+    /// publication alignment across all required and declared auxiliary
+    /// endpoints are checked eagerly, so embeddings preparing a successor
+    /// translator for fresh labels should construct it while endpoints are
+    /// cleanly idle after teardown or after the successor commits.
     pub fn from_endpoints(
         epoch: u64,
         lifetime: ContentLifetime,
@@ -1825,13 +1991,24 @@ impl<'a> ItemSemanticTranslator<'a> {
             ));
         }
 
-        Ok(Self {
+        let translator = Self {
             epoch,
             lifetime,
             limits,
-            backing: TranslationBacking::Endpoints { inbound, outbound },
-            custom_codecs,
-        })
+            backing: TranslationBacking::Endpoints {
+                inbound: Arc::new(inbound),
+                outbound: Arc::new(outbound),
+            },
+            custom_codecs: Arc::new(custom_codecs),
+            pinned_publication_id: AtomicU64::new(0),
+        };
+        if translator.any_required_endpoint_active() {
+            let pub_id = translator.live_publication_id()?;
+            translator
+                .pinned_publication_id
+                .store(pub_id, Ordering::Release);
+        }
+        Ok(translator)
     }
 
     /// Construct a translator backed by an immutable [`PublishedContentSnapshot`].
@@ -1849,6 +2026,11 @@ impl<'a> ItemSemanticTranslator<'a> {
             return Err(Error::Invalid("item translator epoch must be non-zero"));
         }
         limits.validate()?;
+        if snapshot.is_revoked() {
+            return Err(Error::State(
+                "item translator snapshot publication has been revoked",
+            ));
+        }
         if snapshot.epoch() != epoch || snapshot.lifetime() != &lifetime {
             return Err(Error::State(
                 "item translator snapshot epoch/lifetime mismatch",
@@ -1863,7 +2045,8 @@ impl<'a> ItemSemanticTranslator<'a> {
             lifetime,
             limits,
             backing: TranslationBacking::Snapshot(snapshot),
-            custom_codecs,
+            custom_codecs: Arc::new(custom_codecs),
+            pinned_publication_id: AtomicU64::new(snapshot.publication_id()),
         })
     }
 
@@ -1879,6 +2062,167 @@ impl<'a> ItemSemanticTranslator<'a> {
         self.limits
     }
 
+    /// Return a lightweight publication-pinned view of this translator.
+    ///
+    /// Every lookup performed through the returned translator (including inside
+    /// [`CustomComponentContext`] callbacks, even if delegated to a scoped
+    /// thread) verifies that the backing endpoint or snapshot still matches
+    /// `expected_publication_id`, without affecting any other translator
+    /// instance on the same thread.
+    pub(crate) fn pinned_to_publication(&self, expected_publication_id: u64) -> Self {
+        let backing = match &self.backing {
+            TranslationBacking::Endpoints { inbound, outbound } => TranslationBacking::Endpoints {
+                inbound: Arc::clone(inbound),
+                outbound: Arc::clone(outbound),
+            },
+            TranslationBacking::Snapshot(snapshot) => TranslationBacking::Snapshot(snapshot),
+        };
+        Self {
+            epoch: self.epoch,
+            lifetime: self.lifetime.clone(),
+            limits: self.limits,
+            backing,
+            custom_codecs: Arc::clone(&self.custom_codecs),
+            pinned_publication_id: AtomicU64::new(expected_publication_id),
+        }
+    }
+
+    /// Verify that this item translator is currently backed by a single active
+    /// content publication matching `(self.epoch, &self.lifetime)` and return
+    /// its opaque `publication_id`.
+    ///
+    /// Required registries (`minecraft:item` and `minecraft:data_component_type`)
+    /// must be active on both inbound and outbound endpoints with the same
+    /// `publication_id`. Optional auxiliary item registry pairs may remain
+    /// symmetrically inactive when omitted by the server; one-sided active or
+    /// mismatched auxiliary pairs are rejected.
+    fn any_required_endpoint_active(&self) -> bool {
+        match &self.backing {
+            TranslationBacking::Endpoints { inbound, outbound } => {
+                [REGISTRY_ITEM, REGISTRY_DATA_COMPONENT_TYPE]
+                    .iter()
+                    .any(|req| {
+                        Id::parse(req).is_ok_and(|id| {
+                            inbound.get(&id).is_some_and(|h| h.active_epoch().is_some())
+                                || outbound
+                                    .get(&id)
+                                    .is_some_and(|h| h.active_epoch().is_some())
+                        })
+                    })
+            }
+            TranslationBacking::Snapshot(_) => true,
+        }
+    }
+
+    pub(crate) fn live_publication_id(&self) -> Result<u64> {
+        match &self.backing {
+            TranslationBacking::Snapshot(snapshot) => {
+                if snapshot.is_revoked() {
+                    return Err(Error::State(
+                        "item translator snapshot publication has been revoked",
+                    ));
+                }
+                if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
+                    return Err(Error::State(
+                        "item translator snapshot epoch/lifetime mismatch",
+                    ));
+                }
+                let pub_id = snapshot.publication_id();
+                let pinned = self.pinned_publication_id.load(Ordering::Acquire);
+                if pinned != 0 && pub_id != pinned {
+                    return Err(Error::State(
+                        "item translator active publication does not match pinned publication",
+                    ));
+                }
+                Ok(pub_id)
+            }
+            TranslationBacking::Endpoints { inbound, outbound } => {
+                let item_reg = Id::parse(REGISTRY_ITEM)?;
+                let comp_reg = Id::parse(REGISTRY_DATA_COMPONENT_TYPE)?;
+                let mut common_pub: Option<u64> = None;
+                for req in [&item_reg, &comp_reg] {
+                    let in_pub = inbound
+                        .get(req)
+                        .ok_or_else(|| Error::Missing(format!("inbound endpoint {req}")))?
+                        .active_publication_id(self.epoch, &self.lifetime)?;
+                    let out_pub = outbound
+                        .get(req)
+                        .ok_or_else(|| Error::Missing(format!("outbound endpoint {req}")))?
+                        .active_publication_id(self.epoch, &self.lifetime)?;
+                    if in_pub != out_pub {
+                        return Err(Error::State(
+                            "item translator endpoints do not belong to the same publication",
+                        ));
+                    }
+                    if let Some(prev) = common_pub {
+                        if prev != in_pub {
+                            return Err(Error::State(
+                                "item translator endpoints do not belong to the same publication",
+                            ));
+                        }
+                    } else {
+                        common_pub = Some(in_pub);
+                    }
+                }
+                let expected =
+                    common_pub.ok_or(Error::State("item translator has no required endpoints"))?;
+                for (reg, in_handle) in inbound.iter() {
+                    if reg == &item_reg || reg == &comp_reg {
+                        continue;
+                    }
+                    let out_handle = outbound
+                        .get(reg)
+                        .ok_or_else(|| Error::Missing(format!("outbound endpoint {reg}")))?;
+                    let in_pub =
+                        in_handle.active_publication_id_if_active(self.epoch, &self.lifetime)?;
+                    let out_pub =
+                        out_handle.active_publication_id_if_active(self.epoch, &self.lifetime)?;
+                    match (in_pub, out_pub) {
+                        (None, None) => {}
+                        (Some(a), Some(b)) if a == expected && b == expected => {}
+                        (Some(_), Some(_)) => {
+                            return Err(Error::State(
+                                "item translator auxiliary endpoints do not belong to the same publication",
+                            ));
+                        }
+                        _ => {
+                            return Err(Error::State(
+                                "item translator auxiliary endpoint pair is partially active",
+                            ));
+                        }
+                    }
+                }
+                let pinned = self.pinned_publication_id.load(Ordering::Acquire);
+                if pinned != 0 && expected != pinned {
+                    return Err(Error::State(
+                        "item translator active publication does not match pinned publication",
+                    ));
+                }
+                Ok(expected)
+            }
+        }
+    }
+
+    fn resolve_pinned_publication(&self) -> Result<u64> {
+        let pinned = self.pinned_publication_id.load(Ordering::Acquire);
+        if pinned != 0 {
+            return Ok(pinned);
+        }
+        let live = self.live_publication_id()?;
+        match self.pinned_publication_id.compare_exchange(
+            0,
+            live,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(live),
+            Err(existing) if existing == live => Ok(existing),
+            Err(_) => Err(Error::State(
+                "item translator publication changed concurrently during initial pin",
+            )),
+        }
+    }
+
     pub fn custom_codecs(&self) -> &CustomComponentRegistry {
         &self.custom_codecs
     }
@@ -1886,6 +2230,11 @@ impl<'a> ItemSemanticTranslator<'a> {
     /// Rebind an endpoint-backed translator to a new committed `epoch` and
     /// [`ContentLifetime`], reusing the live endpoint handles, limits, and
     /// registered [`CustomComponentRegistry`] without reconstructing codecs.
+    ///
+    /// If any required endpoint is already active at rebind time, live readiness
+    /// and single-publication alignment are checked eagerly; embeddings
+    /// preparing a successor translator for fresh labels should rebind while
+    /// endpoints are cleanly idle after teardown or after the successor commits.
     pub fn rebind_epoch(&self, epoch: u64, lifetime: ContentLifetime) -> Result<Self> {
         if epoch == 0 {
             return Err(Error::Invalid("item translator epoch must be non-zero"));
@@ -1901,13 +2250,21 @@ impl<'a> ItemSemanticTranslator<'a> {
                 ));
             }
         };
-        Ok(Self {
+        let translator = Self {
             epoch,
             lifetime,
             limits: self.limits,
             backing,
             custom_codecs: self.custom_codecs.clone(),
-        })
+            pinned_publication_id: AtomicU64::new(0),
+        };
+        if translator.any_required_endpoint_active() {
+            let pub_id = translator.live_publication_id()?;
+            translator
+                .pinned_publication_id
+                .store(pub_id, Ordering::Release);
+        }
+        Ok(translator)
     }
 
     /// Rebind any translator to a new [`PublishedContentSnapshot`], reusing
@@ -1923,7 +2280,7 @@ impl<'a> ItemSemanticTranslator<'a> {
             lifetime,
             self.limits,
             snapshot,
-            self.custom_codecs.clone(),
+            self.custom_codecs.as_ref().clone(),
         )
     }
 
@@ -2079,7 +2436,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         Ok(ItemStack::NonEmpty(stack))
     }
 
-    fn decode_non_empty_stack(
+    pub(crate) fn decode_non_empty_stack(
         &self,
         r: &mut ComponentWireReader<'_>,
         depth: usize,
@@ -2135,7 +2492,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         }
     }
 
-    fn encode_non_empty_stack(
+    pub(crate) fn encode_non_empty_stack(
         &self,
         stack: &NonEmptyItemStack,
         w: &mut ComponentWireWriter,
@@ -2285,7 +2642,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         BUILTIN_DATA_COMPONENTS.contains(&id.as_str()) || self.custom_codecs.get(id).is_some()
     }
 
-    fn ensure_wire_component_allowed(&self, id: &Id) -> Result<()> {
+    pub(crate) fn ensure_wire_component_allowed(&self, id: &Id) -> Result<()> {
         if is_persistent_only_data_component(id.as_str())
             && !self.limits.allow_persistent_only_wire_components
         {
@@ -2296,7 +2653,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         Ok(())
     }
 
-    fn decode_component_value(
+    pub(crate) fn decode_component_value(
         &self,
         component_id: &Id,
         r: &mut ComponentWireReader<'_>,
@@ -2553,7 +2910,7 @@ impl<'a> ItemSemanticTranslator<'a> {
         }
     }
 
-    fn encode_component_value(
+    pub(crate) fn encode_component_value(
         &self,
         component_id: &Id,
         value: &DataComponentValue,
@@ -4060,17 +4417,31 @@ impl<'a> ItemSemanticTranslator<'a> {
 impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
     fn translate_inbound(&self, registry: &str, server_id: i32) -> Result<LocalRegistryRef> {
         let reg_id = Id::parse(registry)?;
+        let expected_pub = self.resolve_pinned_publication()?;
         match &self.backing {
             TranslationBacking::Endpoints { inbound, .. } => {
                 let handle = inbound
                     .get(&reg_id)
                     .ok_or_else(|| Error::Missing(format!("inbound endpoint {reg_id}")))?;
-                let entry = handle.translate_inbound(self.epoch, &self.lifetime, server_id)?;
+                let entry = handle.translate_inbound_for_publication(
+                    self.epoch,
+                    &self.lifetime,
+                    expected_pub,
+                    server_id,
+                )?;
                 Ok(LocalRegistryRef::from_entry(&entry))
             }
             TranslationBacking::Snapshot(snapshot) => {
+                if snapshot.is_revoked() {
+                    return Err(Error::State("snapshot publication has been revoked"));
+                }
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State("snapshot epoch or lifetime mismatch"));
+                }
+                if snapshot.publication_id() != expected_pub {
+                    return Err(Error::State(
+                        "item translator snapshot publication mismatch",
+                    ));
                 }
                 let entry = snapshot.translate_inbound(&reg_id, server_id)?;
                 Ok(LocalRegistryRef::from_entry(entry))
@@ -4080,16 +4451,30 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
 
     fn translate_outbound(&self, registry: &str, local: &LocalRegistryRef) -> Result<i32> {
         let reg_id = Id::parse(registry)?;
+        let expected_pub = self.resolve_pinned_publication()?;
         let entry = match &self.backing {
             TranslationBacking::Endpoints { outbound, .. } => {
                 let handle = outbound
                     .get(&reg_id)
                     .ok_or_else(|| Error::Missing(format!("outbound endpoint {reg_id}")))?;
-                handle.translate_outbound(self.epoch, &self.lifetime, local.local_id)?
+                handle.translate_outbound_for_publication(
+                    self.epoch,
+                    &self.lifetime,
+                    expected_pub,
+                    local.local_id,
+                )?
             }
             TranslationBacking::Snapshot(snapshot) => {
+                if snapshot.is_revoked() {
+                    return Err(Error::State("snapshot publication has been revoked"));
+                }
                 if snapshot.epoch() != self.epoch || snapshot.lifetime() != &self.lifetime {
                     return Err(Error::State("snapshot epoch or lifetime mismatch"));
+                }
+                if snapshot.publication_id() != expected_pub {
+                    return Err(Error::State(
+                        "item translator snapshot publication mismatch",
+                    ));
                 }
                 snapshot
                     .translate_outbound(&reg_id, local.local_id)?
@@ -4105,17 +4490,25 @@ impl ItemRegistryLookup for ItemSemanticTranslator<'_> {
     }
 }
 
-struct StackBudget {
+pub(crate) struct StackBudget {
     max_depth: usize,
     max_stacks: usize,
     stacks_seen: usize,
 }
 
 impl StackBudget {
-    fn new(limits: ItemCodecLimits) -> Self {
+    pub(crate) fn new(limits: ItemCodecLimits) -> Self {
         Self {
             max_depth: limits.max_nesting_depth,
             max_stacks: limits.max_total_stacks,
+            stacks_seen: 0,
+        }
+    }
+
+    pub(crate) fn with_max_stacks(max_depth: usize, max_stacks: usize) -> Self {
+        Self {
+            max_depth,
+            max_stacks,
             stacks_seen: 0,
         }
     }
@@ -4134,7 +4527,7 @@ impl StackBudget {
 }
 
 #[derive(Default)]
-struct NbtBudget {
+pub(crate) struct NbtBudget {
     nodes: usize,
     string_bytes: usize,
 }
@@ -4185,12 +4578,15 @@ fn encode_nbt_compound(
     encode_nbt_compound_body(entries, w, 1, budget)
 }
 
-fn decode_nbt_value(r: &mut ComponentWireReader<'_>, budget: &mut NbtBudget) -> Result<ItemNbt> {
+pub(crate) fn decode_nbt_value(
+    r: &mut ComponentWireReader<'_>,
+    budget: &mut NbtBudget,
+) -> Result<ItemNbt> {
     let tag_type = r.read_u8()?;
     decode_nbt_payload(r, tag_type, 1, budget)
 }
 
-fn encode_nbt_value(
+pub(crate) fn encode_nbt_value(
     value: &ItemNbt,
     w: &mut ComponentWireWriter,
     budget: &mut NbtBudget,
@@ -4482,4 +4878,99 @@ fn decode_modified_utf8(bytes: &[u8]) -> Result<Vec<u16>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content_transaction::{
+        AliasPolicy, ContentDomain, ContentEntrySpec, ContentPacketPathConsumer,
+        ContentTransactionHost, ContentTransactionLimits, PacketDirection, PacketPath,
+        SupportedContentInventory, SupportedRegistrySpec,
+    };
+    use crate::registry::Snapshot;
+    use crate::registry_sync::RegistrySyncHost;
+
+    #[test]
+    fn snapshot_live_publication_id_enforces_pinned_publication() {
+        let lifetime =
+            ContentLifetime::new("1.21.1", 767, "21.1.248", 1, "snap-pin-live-pub").unwrap();
+        let mut specs = Vec::new();
+        let mut consumers: Vec<Box<dyn ContentPacketPathConsumer>> = Vec::new();
+        let mut snapshots = BTreeMap::new();
+
+        for (reg_name, domain, entry_name) in [
+            (REGISTRY_ITEM, ContentDomain::Item, "minecraft:air"),
+            (
+                REGISTRY_DATA_COMPONENT_TYPE,
+                ContentDomain::DataComponentType,
+                "minecraft:custom_data",
+            ),
+        ] {
+            let in_path = PacketPath::new(
+                domain.clone(),
+                PacketDirection::Inbound,
+                &format!("horizon:in_{}", reg_name.replace(':', "_")),
+            )
+            .unwrap();
+            let out_path = PacketPath::new(
+                domain.clone(),
+                PacketDirection::Outbound,
+                &format!("horizon:out_{}", reg_name.replace(':', "_")),
+            )
+            .unwrap();
+            consumers.push(Box::new(ItemEndpointHandle::new(in_path.clone())));
+            consumers.push(Box::new(ItemEndpointHandle::new(out_path.clone())));
+            specs.push(
+                SupportedRegistrySpec::new(
+                    domain,
+                    true,
+                    BTreeSet::from([in_path, out_path]),
+                    vec![ContentEntrySpec::both_ways(entry_name, 0, 1, "items-v1").unwrap()],
+                    AliasPolicy::RejectAll,
+                )
+                .unwrap(),
+            );
+            let reg_id = Id::parse(reg_name).unwrap();
+            snapshots.insert(
+                reg_id.clone(),
+                Snapshot {
+                    registry: reg_id,
+                    ids: BTreeMap::from([(0, Id::parse(entry_name).unwrap())]),
+                    aliases: BTreeMap::new(),
+                },
+            );
+        }
+
+        let inventory = SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            specs,
+        )
+        .unwrap();
+        let mut host = ContentTransactionHost::new(inventory, consumers).unwrap();
+        let staged = host.validate_content(1, &snapshots).unwrap();
+        host.commit_atomically(1, staged).unwrap();
+        let snap = host.active_snapshot().unwrap();
+        let real_pub = snap.publication_id();
+
+        let tx_snap = ItemSemanticTranslator::from_snapshot(
+            1,
+            lifetime,
+            ItemCodecLimits::default(),
+            snap,
+            CustomComponentRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(tx_snap.live_publication_id().unwrap(), real_pub);
+
+        let pinned_same = tx_snap.pinned_to_publication(real_pub);
+        assert_eq!(pinned_same.live_publication_id().unwrap(), real_pub);
+
+        let pinned_other = tx_snap.pinned_to_publication(real_pub.wrapping_add(1).max(1));
+        assert!(matches!(
+            pinned_other.live_publication_id(),
+            Err(Error::State(_))
+        ));
+    }
 }

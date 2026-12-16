@@ -218,6 +218,15 @@ impl ContentPacketPathConsumer for ObservableEndpoint {
         s.endpoint.rollback(epoch);
     }
 
+    fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+        let mut s = self.inner.borrow_mut();
+        s.rollback_calls.push(epoch);
+        s.event_log
+            .borrow_mut()
+            .push(format!("rollback:{}", self.path.path_id));
+        s.endpoint.rollback_publication(epoch, publication_id);
+    }
+
     fn finalize_commit(&mut self, epoch: u64) {
         self.inner.borrow_mut().endpoint.finalize_commit(epoch);
     }
@@ -231,12 +240,28 @@ impl ContentPacketPathConsumer for ObservableEndpoint {
         s.endpoint.revoke_epoch(epoch);
     }
 
+    fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+        let mut s = self.inner.borrow_mut();
+        s.revoke_calls.push(epoch);
+        s.event_log
+            .borrow_mut()
+            .push(format!("revoke:{}", self.path.path_id));
+        s.endpoint.revoke_publication(epoch, publication_id);
+    }
+
     fn active_epoch(&self) -> Option<u64> {
         self.inner.borrow().endpoint.active_epoch()
     }
 
     fn has_staged(&self) -> bool {
         self.inner.borrow().endpoint.has_staged()
+    }
+
+    fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+        self.inner
+            .borrow()
+            .endpoint
+            .verify_finalized(epoch, publication_id)
     }
 }
 
@@ -1884,6 +1909,12 @@ fn panic_isolation_in_finalize_commit_rollback_and_revoke() {
                 panic!("simulated rollback panic");
             }
         }
+        fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.rollback_publication(epoch, publication_id);
+            if self.panic_on_rollback {
+                panic!("simulated rollback panic");
+            }
+        }
         fn finalize_commit(&mut self, epoch: u64) {
             self.inner.finalize_commit(epoch);
             if self.panic_on_finalize {
@@ -1896,8 +1927,17 @@ fn panic_isolation_in_finalize_commit_rollback_and_revoke() {
                 panic!("simulated revoke_epoch panic");
             }
         }
+        fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+            self.inner.revoke_publication(epoch, publication_id);
+            if self.panic_on_revoke {
+                panic!("simulated revoke_epoch panic");
+            }
+        }
         fn active_epoch(&self) -> Option<u64> {
             self.inner.active_epoch()
+        }
+        fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+            self.inner.verify_finalized(epoch, publication_id)
         }
     }
 
