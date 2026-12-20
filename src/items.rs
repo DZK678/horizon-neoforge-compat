@@ -436,10 +436,13 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
     }
 
     fn verify_clean_state(&self) -> Result<()> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
+        if guard.active_epoch().is_none() && !guard.has_staged() {
+            guard.prune_settled_backups();
+        }
         guard.verify_clean_state()
     }
 
@@ -467,6 +470,20 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
         &self,
     ) -> Option<crate::content_transaction::BuiltinPublicationLock<'_>> {
         Some(crate::content_transaction::BuiltinPublicationLock::packet_path(self.inner.as_ref()))
+    }
+
+    fn prune_settled_backups(&mut self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.prune_settled_backups();
+        }
+    }
+
+    #[cfg(test)]
+    fn finalized_rollback_backups_len_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.finalized_rollback_backups_len())
+            .unwrap_or(0)
     }
 }
 

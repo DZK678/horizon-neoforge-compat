@@ -18,20 +18,41 @@ tags, menus, and remaining content-bearing play packets on top of
     `ImplementedInStep20`, `ImplementedInStep21`, `ImplementedInStep22`,
     `ImplementedInStep23`, `DeferredToStep24`, and
     `ExplicitlyRejectedBeforeFinish`.
-  - Covers both `Play / Inbound` and `Play / Outbound` `minecraft:container_close`,
+  - Covers Step 20 auxiliary registries (`minecraft:enchantment`,
+    `minecraft:potion`, `minecraft:trim_material`, `minecraft:trim_pattern`,
+    `minecraft:armor_material`, `minecraft:instrument`,
+    `minecraft:jukebox_song`, `minecraft:banner_pattern`), both
+    `Play / Inbound` and `Play / Outbound` `minecraft:container_close`,
     `neoforge:advanced_open_screen` (`ImplementedInStep23`), and explicitly marks
-    `neoforge:advanced_container_set_data` (`Play / Inbound`, `CustomPayload`)
-    as `ExplicitlyRejectedBeforeFinish`.
+    `neoforge:advanced_container_set_data` (`Play / Inbound`, `CustomPayload`),
+    `neoforge:sync_attachments` (`Play / Inbound`, `CustomPayload`),
+    NeoForge 21.1.248 synced registries (`neoforge:synced_attachment_types`,
+    `neoforge:fluid_type`, `neoforge:holder_set_type`,
+    `neoforge:fluid_ingredient_type`), remaining vanilla synced/dynamic
+    registries (`minecraft:cat_variant`, `minecraft:frog_variant`,
+    `minecraft:wolf_variant`, `minecraft:painting_variant`,
+    `minecraft:map_decoration_type`, `minecraft:number_format_type`,
+    `minecraft:position_source_type`, `minecraft:damage_type`,
+    `minecraft:dimension_type`, `minecraft:chat_type`), and remaining
+    registry-bearing Play packets (`minecraft:sound_entity`,
+    `minecraft:set_equipment`, `minecraft:cooldown`, `minecraft:damage_event`,
+    `minecraft:explode`, `minecraft:set_beacon` [`Play / Outbound`],
+    `minecraft:chunks_biomes`, `minecraft:map_item_data`, `minecraft:login`,
+    `minecraft:respawn`, `minecraft:player_chat`, `minecraft:disguised_chat`,
+    `minecraft:set_objective`, `minecraft:set_score`) as
+    `ExplicitlyRejectedBeforeFinish`.
   - `ContentSurfaceGate::verify_before_finish` enforces fail-closed refusal
     against any unaudited, Step-24-deferred (`minecraft:select_known_packs`,
     `minecraft:resource_pack_push`), or explicitly rejected surface item
     (`minecraft:update_advancements`, `minecraft:commands`,
     `minecraft:command_argument_type`, `minecraft:level_event`,
     `minecraft:villager_profession`, `minecraft:villager_type`,
-    `neoforge:advanced_container_set_data`, `fabric:play_networking`,
-    `voicechat:udp`). Rejected and deferred built-in entries cannot be bypassed
-    via `certify_custom(SurfaceRequirement)`, and custom certifications are
-    strictly scoped to their `(id, phase, direction, category)` tuple.
+    `neoforge:advanced_container_set_data`, `neoforge:sync_attachments`,
+    `fabric:play_networking`, `voicechat:udp`, and the remaining audited
+    unimplemented registries/packets listed above). Rejected and deferred
+    built-in entries cannot be bypassed via `certify_custom(SurfaceRequirement)`,
+    and custom certifications are strictly scoped to their
+    `(id, phase, direction, category)` tuple.
 - **Transactional Step 19 integration (`RecipesTagsEndpointHandle`, `RecipesTagsEndpointReader`, `RecipesTagsTranslator`)**:
   - `RecipesTagsEndpointHandle` is a single-owner (non-`Clone`) `ContentPacketPathConsumer` wrapping `PacketPathEndpoint`, exposing cloneable read-only `RecipesTagsEndpointReader` handles via `.reader()` (with `ContentTransactionHost::into_consumers` transferring single-owner control cleanly across configuration re-entry).
   - `RecipesTagsTranslator` verifies a single common finalized `publication_id` across its endpoints/snapshot, `ItemSemanticTranslator`, and optional `BlockStateTable` before every live translation (including zero-tag registry entries). Internally it guards `PacketPathEndpoint` behind a thread-safe `ContentPacketPathConsumer` handle participating in `ContentTransactionHost` two-phase commit (`stage` -> `activate` -> `finalize_commit` -> `verify_finalized`), panic-safe publication-scoped rollback, lifetime rotation, and `revoke_publication` / `revoke_epoch` teardown.
@@ -126,9 +147,14 @@ and cross-registry isolation across the shared content-transaction substrate:
     `verify_finalized` methods with no default body so exclusive vs. shared
     consumers explicitly implement publication-scoped isolation, commit
     finalization, and predecessor-chain rollback.
-  - Prunes settled rollback backups after publication and splices predecessor
-    chains across both out-of-order rollbacks and middle-publication
-    revocations (`revoke_epoch` / `revoke_publication`).
+  - Prunes settled rollback backups after publication (including non-locked
+    built-in endpoints via `ContentPacketPathConsumer::prune_settled_backups`
+    after `held_guards` are released), when revocation leaves an endpoint idle,
+    and during idle shared-handle `verify_clean_state()`. Rejects residual
+    `rollback_backup` or `finalized_rollback_backups` entries in
+    `verify_clean_state()`, and splices predecessor chains across both
+    out-of-order rollbacks and middle-publication revocations (`revoke_epoch` /
+    `revoke_publication`).
   - Adds crate-sealed `BuiltinPublicationLock` all-or-nothing lock acquisition
     across shared built-in endpoints (`PacketPath` and `Block`) and
     `ContentTransactionHost::into_consumers` handoff verification.

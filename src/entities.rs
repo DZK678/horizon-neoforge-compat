@@ -1380,10 +1380,26 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
 
     fn verify_clean_state(&self) -> Result<()> {
         self.ensure_unpoisoned()?;
-        let state = self
+        {
+            let state = self.shared.try_borrow().map_err(|_| {
+                Error::State("entity runtime borrow conflict during state inspection")
+            })?;
+            let ep = state.endpoint(self.slot);
+            if ep.active_epoch().is_some()
+                || ep.has_staged()
+                || !ep.endpoint.has_settled_rollback_backups()
+            {
+                return ep.verify_clean_state();
+            }
+        }
+        let mut state = self
             .shared
-            .try_borrow()
+            .try_borrow_mut()
             .map_err(|_| Error::State("entity runtime borrow conflict during state inspection"))?;
+        let ep = state.endpoint_mut(self.slot);
+        if ep.active_epoch().is_none() && !ep.has_staged() {
+            ep.endpoint.prune_settled_backups();
+        }
         state.endpoint(self.slot).verify_clean_state()
     }
 
@@ -1414,6 +1430,32 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
         // cross-thread commits cannot share it. If `EntityRuntime` is ever
         // made `Send + Sync`, it must also implement `builtin_publication_lock`.
         true
+    }
+
+    fn prune_settled_backups(&mut self) {
+        if let Ok(mut state) = self.shared.try_borrow_mut() {
+            state
+                .endpoint_mut(self.slot)
+                .endpoint
+                .prune_settled_backups();
+        } else {
+            self.poisoned.set(true);
+        }
+    }
+
+    #[cfg(test)]
+    fn finalized_rollback_backups_len_for_test(&self) -> usize {
+        if self.poisoned.get() {
+            return 0;
+        }
+        self.shared
+            .try_borrow()
+            .map(|s| {
+                s.endpoint(self.slot)
+                    .endpoint
+                    .finalized_rollback_backups_len()
+            })
+            .unwrap_or(0)
     }
 }
 
@@ -2879,5 +2921,271 @@ mod tests {
             Err(Error::State(_))
         ));
         assert!(matches!(handle.verify_clean_state(), Err(Error::State(_))));
+    }
+
+    #[test]
+    fn entity_consumer_handle_prunes_settled_backups_and_checks_clean_state() {
+        let make_catalog = || {
+            let mut catalog = EntitySemanticCatalog::new();
+            catalog
+                .register_builtin_serializer(
+                    "minecraft:byte",
+                    0,
+                    BuiltinSerializerKind::Byte,
+                    "ser-v1",
+                )
+                .unwrap();
+            catalog
+                .register_entity_type(
+                    EntityTypeRegistration::new("minecraft:pig", 1, 101, "entity-v1").unwrap(),
+                )
+                .unwrap();
+            catalog
+        };
+        let (entity_spec, serializer_spec) = make_catalog()
+            .build_registry_specs(AliasPolicy::RejectAll, AliasPolicy::RejectAll, true)
+            .unwrap();
+        let lifetime = ContentLifetime::new("1.21.1", 767, "21.1.248", 1, "ent-prune").unwrap();
+        let inventory = SupportedContentInventory::new(
+            lifetime,
+            ContentTransactionLimits::default(),
+            vec![entity_spec, serializer_spec],
+        )
+        .unwrap();
+        let (_runtime, consumers) = make_catalog().build_runtime().unwrap();
+        let paths: Vec<PacketPath> = consumers.iter().map(|c| c.path().clone()).collect();
+        let mut host = ContentTransactionHost::new(inventory.clone(), consumers).unwrap();
+
+        let mut snapshots = BTreeMap::new();
+        let et_reg = Id::parse("minecraft:entity_type").unwrap();
+        snapshots.insert(
+            et_reg.clone(),
+            Snapshot {
+                registry: et_reg.clone(),
+                ids: BTreeMap::from([(10, Id::parse("minecraft:pig").unwrap())]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        let ser_reg = Id::parse("neoforge:entity_data_serializers").unwrap();
+        snapshots.insert(
+            ser_reg.clone(),
+            Snapshot {
+                registry: ser_reg,
+                ids: BTreeMap::from([(0, Id::parse("minecraft:byte").unwrap())]),
+                aliases: BTreeMap::new(),
+            },
+        );
+
+        let staged1 = host.validate_content(1, &snapshots).unwrap();
+        host.commit_atomically(1, staged1).unwrap();
+        for path in &paths {
+            assert_eq!(
+                host.consumer(path)
+                    .unwrap()
+                    .finalized_rollback_backups_len_for_test(),
+                0,
+                "entity consumer {path:?} retained settled backup after epoch 1"
+            );
+        }
+        let consumers2 = host.into_consumers().unwrap();
+        let mut host2 = ContentTransactionHost::new(inventory.clone(), consumers2).unwrap();
+        let staged2 = host2.validate_content(2, &snapshots).unwrap();
+        host2.commit_atomically(2, staged2).unwrap();
+        for path in &paths {
+            assert_eq!(
+                host2
+                    .consumer(path)
+                    .unwrap()
+                    .finalized_rollback_backups_len_for_test(),
+                0,
+                "entity consumer {path:?} retained settled backup after epoch 2"
+            );
+        }
+
+        // Verify EntityConsumerHandle::verify_clean_state rejects residual unsettled
+        // backup and prunes settled backup once finalized flag becomes true.
+        struct CaptureUnfinalized {
+            inner: Box<dyn ContentPacketPathConsumer>,
+            captured: std::rc::Rc<std::cell::RefCell<Option<PublishedRegistryTable>>>,
+        }
+        impl ContentPacketPathConsumer for CaptureUnfinalized {
+            fn path(&self) -> &PacketPath {
+                self.inner.path()
+            }
+            fn stage(&mut self, epoch: u64, table: &PublishedRegistryTable) -> Result<()> {
+                *self.captured.borrow_mut() = Some(table.clone());
+                self.inner.stage(epoch, table)
+            }
+            fn activate(&mut self, _epoch: u64) -> Result<()> {
+                Err(Error::State("abort before finalize"))
+            }
+            fn rollback(&mut self, epoch: u64) {
+                self.inner.rollback(epoch);
+            }
+            fn rollback_publication(&mut self, epoch: u64, publication_id: u64) {
+                self.inner.rollback_publication(epoch, publication_id);
+            }
+            fn finalize_commit(&mut self, epoch: u64) {
+                self.inner.finalize_commit(epoch);
+            }
+            fn revoke_epoch(&mut self, epoch: u64) {
+                self.inner.revoke_epoch(epoch);
+            }
+            fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
+                self.inner.revoke_publication(epoch, publication_id);
+            }
+            fn active_epoch(&self) -> Option<u64> {
+                self.inner.active_epoch()
+            }
+            fn has_staged(&self) -> bool {
+                self.inner.has_staged()
+            }
+            fn verify_clean_state(&self) -> Result<()> {
+                self.inner.verify_clean_state()
+            }
+            fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
+                self.inner.verify_activated(epoch, publication_id)
+            }
+            fn verify_finalized(&self, epoch: u64, publication_id: u64) -> Result<()> {
+                self.inner.verify_finalized(epoch, publication_id)
+            }
+        }
+
+        let target_path = entity_type_inbound_path().unwrap();
+        let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (_rt_cap, mut consumers_cap) = make_catalog().build_runtime().unwrap();
+        let cap_idx = consumers_cap
+            .iter()
+            .position(|c| c.path() == &target_path)
+            .unwrap();
+        let inner = std::mem::replace(
+            &mut consumers_cap[cap_idx],
+            Box::new(PacketPathEndpoint::new(target_path.clone())),
+        );
+        consumers_cap[cap_idx] = Box::new(CaptureUnfinalized {
+            inner,
+            captured: std::rc::Rc::clone(&captured),
+        });
+        let mut host_a = ContentTransactionHost::new(inventory.clone(), consumers_cap).unwrap();
+        let s1 = host_a.validate_content(1, &snapshots).unwrap();
+        assert!(host_a.commit_atomically(1, s1).is_err());
+        let tbl1 = captured.borrow().clone().unwrap();
+        assert!(!tbl1.is_finalized());
+
+        let mut host_b =
+            ContentTransactionHost::new(inventory, make_catalog().build_runtime().unwrap().1)
+                .unwrap();
+        let s2 = host_b.validate_content(2, &snapshots).unwrap();
+        host_b.commit_atomically(2, s2).unwrap();
+        let tbl2 = host_b
+            .active_snapshot()
+            .unwrap()
+            .table(&et_reg)
+            .unwrap()
+            .clone();
+
+        let (rt_c, mut consumers_c) = make_catalog().build_runtime().unwrap();
+        let idx = consumers_c
+            .iter()
+            .position(|c| c.path() == &target_path)
+            .unwrap();
+        let handle = &mut consumers_c[idx];
+
+        // 1. Cleanly idle handle succeeds even while an EntityRuntime read borrow is active.
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            assert!(handle.verify_clean_state().is_ok());
+        }
+
+        // 2. Active handle with settled backups returns endpoint state error (not borrow
+        // conflict) while read borrow is held and does NOT prune backups.
+        handle.stage(1, &tbl1).unwrap();
+        handle.activate(1).unwrap();
+        handle.finalize_commit(1);
+        let tbl2_unsettled_flag = tbl2.finalization_flag();
+        tbl2_unsettled_flag.store(false, std::sync::atomic::Ordering::Release);
+        handle.stage(2, &tbl2).unwrap();
+        handle.activate(2).unwrap();
+        handle.finalize_commit(2);
+        tbl1.finalization_flag()
+            .store(true, std::sync::atomic::Ordering::Release);
+        tbl2_unsettled_flag.store(true, std::sync::atomic::Ordering::Release);
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            match handle.verify_clean_state() {
+                Err(Error::State(msg)) => assert!(
+                    msg.contains("already has active, staged, or residual rollback state"),
+                    "unexpected error while active under read borrow: {msg}"
+                ),
+                other => panic!("expected endpoint state error, got: {other:?}"),
+            }
+        }
+        assert_eq!(handle.finalized_rollback_backups_len_for_test(), 2);
+
+        // Reset handle cleanly for idle tests.
+        handle.revoke_epoch(1);
+        handle.revoke_epoch(2);
+        assert!(handle.verify_clean_state().is_ok());
+
+        // 3. Idle handle with 1 unsettled backup returns endpoint state error (not borrow
+        // conflict) while read borrow is held.
+        tbl1.finalization_flag()
+            .store(false, std::sync::atomic::Ordering::Release);
+        handle.stage(1, &tbl1).unwrap();
+        handle.activate(1).unwrap();
+        handle.finalize_commit(1);
+        handle.stage(2, &tbl2).unwrap();
+        handle.activate(2).unwrap();
+        handle.revoke_publication(2, tbl2.publication_id());
+        assert_eq!(handle.active_epoch(), None);
+        assert!(!handle.has_staged());
+        assert_eq!(handle.finalized_rollback_backups_len_for_test(), 1);
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            match handle.verify_clean_state() {
+                Err(Error::State(msg)) => assert!(
+                    msg.contains("already has active, staged, or residual rollback state"),
+                    "unexpected error with unsettled backup under read borrow: {msg}"
+                ),
+                other => panic!("expected endpoint state error, got: {other:?}"),
+            }
+        }
+
+        // 4. Idle handle with 1 settled backup AND a staged table returns endpoint state
+        // error (with and without read borrow) and does NOT prune.
+        tbl1.finalization_flag()
+            .store(true, std::sync::atomic::Ordering::Release);
+        handle.stage(2, &tbl2).unwrap();
+        assert_eq!(handle.active_epoch(), None);
+        assert!(handle.has_staged());
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            match handle.verify_clean_state() {
+                Err(Error::State(msg)) => assert!(
+                    msg.contains("already has active, staged, or residual rollback state"),
+                    "unexpected error while staged under read borrow: {msg}"
+                ),
+                other => panic!("expected endpoint state error, got: {other:?}"),
+            }
+        }
+        assert!(matches!(handle.verify_clean_state(), Err(Error::State(_))));
+        assert_eq!(handle.finalized_rollback_backups_len_for_test(), 1);
+        handle.rollback(2);
+        assert!(!handle.has_staged());
+
+        // 5. Idle handle with 1 settled backup and NO staged table reports borrow conflict
+        // while read borrow is held (without poisoning), then prunes and succeeds once dropped.
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            match handle.verify_clean_state() {
+                Err(Error::State(msg)) => assert!(
+                    msg.contains("borrow conflict"),
+                    "expected borrow conflict when pruning needed, got: {msg}"
+                ),
+                other => panic!("expected borrow conflict error, got: {other:?}"),
+            }
+        }
+        assert!(handle.verify_clean_state().is_ok());
+        assert_eq!(handle.finalized_rollback_backups_len_for_test(), 0);
     }
 }

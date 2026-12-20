@@ -3239,6 +3239,11 @@ impl BlockPathConsumer {
             .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
     }
 
+    #[cfg(test)]
+    pub(crate) fn finalized_rollback_backups_len(&self) -> usize {
+        self.finalized_rollback_backups.len()
+    }
+
     fn splice_predecessor_publication(
         &mut self,
         epoch: u64,
@@ -3656,6 +3661,9 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
         }
+        if self.active.is_none() {
+            self.prune_settled_backups();
+        }
     }
 
     fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
@@ -3693,6 +3701,9 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
         if self.active.as_ref().is_some_and(matches_target) {
             self.active = None;
         }
+        if self.active.is_none() {
+            self.prune_settled_backups();
+        }
     }
 
     fn active_epoch(&self) -> Option<u64> {
@@ -3701,6 +3712,19 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
 
     fn has_staged(&self) -> bool {
         self.staged.is_some()
+    }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        if self.active.is_some()
+            || self.staged.is_some()
+            || self.rollback_backup.is_some()
+            || !self.finalized_rollback_backups.is_empty()
+        {
+            return Err(Error::State(
+                "block path consumer already has active, staged, or residual rollback state",
+            ));
+        }
+        Ok(())
     }
 
     fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
@@ -3733,6 +3757,15 @@ impl ContentPacketPathConsumer for BlockPathConsumer {
 
     fn is_builtin_endpoint(&self) -> bool {
         true
+    }
+
+    fn prune_settled_backups(&mut self) {
+        BlockPathConsumer::prune_settled_backups(self);
+    }
+
+    #[cfg(test)]
+    fn finalized_rollback_backups_len_for_test(&self) -> usize {
+        self.finalized_rollback_backups.len()
     }
 }
 
@@ -3829,10 +3862,13 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
     }
 
     fn verify_clean_state(&self) -> Result<()> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("shared block consumer lock poisoned"))?;
+        if guard.active_epoch().is_none() && !guard.has_staged() {
+            guard.prune_settled_backups();
+        }
         guard.verify_clean_state()
     }
 
@@ -3862,5 +3898,19 @@ impl ContentPacketPathConsumer for SharedBlockPathConsumer {
         Some(crate::content_transaction::BuiltinPublicationLock::block(
             self.inner.as_ref(),
         ))
+    }
+
+    fn prune_settled_backups(&mut self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.prune_settled_backups();
+        }
+    }
+
+    #[cfg(test)]
+    fn finalized_rollback_backups_len_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.finalized_rollback_backups_len())
+            .unwrap_or(0)
     }
 }

@@ -536,8 +536,8 @@ pub enum ContentSurfaceDisposition {
     ImplementedInStep23,
     /// Deferred to Step 24 (`resource-semantics`); refused before finish until Step 24 lands.
     DeferredToStep24,
-    /// Explicitly rejected fail-closed before finish unless an explicit host-attested
-    /// adapter is registered (no raw passthrough and no vanilla fallback).
+    /// Explicitly rejected fail-closed before finish; cannot be overridden via
+    /// [`ContentSurfaceGate::certify_custom`] (no raw passthrough and no vanilla fallback).
     ExplicitlyRejectedBeforeFinish,
 }
 
@@ -617,6 +617,70 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         category: ContentSurfaceCategory::Packet,
         disposition: ContentSurfaceDisposition::ImplementedInStep20,
         rationale: "Encoded via ItemSemanticTranslator::encode_outbound_container_click",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:enchantment",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ImplementedInStep20,
+        rationale: "Auxiliary item data-component registry translated by ItemSemanticTranslator",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:potion",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ImplementedInStep20,
+        rationale: "Auxiliary registry translated in minecraft:potion_contents by ItemSemanticTranslator",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:trim_material",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ImplementedInStep20,
+        rationale: "Auxiliary registry translated in minecraft:trim by ItemSemanticTranslator",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:trim_pattern",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ImplementedInStep20,
+        rationale: "Auxiliary registry translated in minecraft:trim by ItemSemanticTranslator",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:armor_material",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ImplementedInStep20,
+        rationale: "Auxiliary registry translated in minecraft:trim by ItemSemanticTranslator",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:instrument",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ImplementedInStep20,
+        rationale: "Auxiliary registry translated in minecraft:instrument by ItemSemanticTranslator",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:jukebox_song",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ImplementedInStep20,
+        rationale: "Auxiliary registry translated in minecraft:jukebox_playable by ItemSemanticTranslator",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:banner_pattern",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ImplementedInStep20,
+        rationale: "Auxiliary registry translated in minecraft:banner_patterns by ItemSemanticTranslator",
     },
     // --- Step 21: Blocks, States, Chunks & Palettes ---
     ContentSurfaceEntry {
@@ -1045,7 +1109,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "Modded Brigadier argument serializers require explicit host certification before finish",
+        rationale: "Modded Brigadier argument serializers are not yet wired; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:level_event",
@@ -1061,7 +1125,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "VillagerData entity metadata serializer is outside Step 22 built-ins; reject unless custom adapter attested",
+        rationale: "VillagerData entity metadata serializer is outside Step 22 built-ins; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:villager_type",
@@ -1069,7 +1133,239 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "VillagerData entity metadata serializer is outside Step 22 built-ins; reject unless custom adapter attested",
+        rationale: "VillagerData entity metadata serializer is outside Step 22 built-ins; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:cat_variant",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "CatVariant entity metadata serializer is outside Step 22 built-ins; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:frog_variant",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "FrogVariant entity metadata serializer is outside Step 22 built-ins; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:wolf_variant",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "WolfVariant dynamic registry and entity metadata serializer are outside Step 22 built-ins; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:painting_variant",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "PaintingVariant dynamic registry and entity metadata serializer are outside Step 22 built-ins; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:map_decoration_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MapDecorationType synced registry backing minecraft:map_item_data is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:number_format_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "NumberFormatTypes synced registry backing scoreboard packets is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:position_source_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "PositionSource synced registry backing minecraft:vibration particle is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:damage_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "Dynamic damage_type registry backing minecraft:damage_event is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:dimension_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "Dynamic dimension_type registry backing CommonPlayerSpawnInfo in minecraft:login and minecraft:respawn is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:chat_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "Dynamic chat_type registry backing ChatType.Bound in minecraft:player_chat and minecraft:disguised_chat is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "neoforge:synced_attachment_types",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "NeoForge 21.1.248 AttachmentSync.SYNCED_ATTACHMENT_TYPES backing neoforge:sync_attachments is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "neoforge:fluid_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "NeoForge 21.1.248 synced FluidType registry is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "neoforge:holder_set_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "NeoForge 21.1.248 synced HolderSetType registry is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "neoforge:fluid_ingredient_type",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Registry,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "NeoForge 21.1.248 synced FluidIngredientType registry is not yet wired; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "neoforge:sync_attachments",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::CustomPayload,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "NeoForge 21.1.248 SyncAttachmentsPayload carries neoforge:synced_attachment_types IDs and arbitrary mod attachment bytes; explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:sound_entity",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundSoundEntityPacket carries Holder<SoundEvent> (minecraft:sound_event); not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:set_equipment",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundSetEquipmentPacket carries EquipmentSlot -> ItemStack slots; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:cooldown",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundCooldownPacket carries minecraft:item registry ID; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:damage_event",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundDamageEventPacket carries Holder<DamageType> (minecraft:damage_type); not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:explode",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundExplodePacket carries two ParticleOptions (small/large) and Holder<SoundEvent>; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:set_beacon",
+        phase: Phase::Play,
+        direction: PacketDirection::Outbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ServerboundSetBeaconPacket carries optional primary/secondary Holder<MobEffect> IDs; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:chunks_biomes",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundChunksBiomesPacket carries paletted minecraft:worldgen/biome sections; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:map_item_data",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundMapItemDataPacket carries Holder<MapDecorationType> (minecraft:map_decoration_type); not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:login",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundLoginPacket CommonPlayerSpawnInfo carries Holder<DimensionType>; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:respawn",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundRespawnPacket CommonPlayerSpawnInfo carries Holder<DimensionType>; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:player_chat",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundPlayerChatPacket ChatType.Bound carries Holder<ChatType>; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:disguised_chat",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundDisguisedChatPacket ChatType.Bound carries Holder<ChatType>; not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:set_objective",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundSetObjectivePacket carries optional NumberFormat (minecraft:number_format_type); not yet wired, explicitly rejected before finish",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:set_score",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+        rationale: "MC 1.21.1 ClientboundSetScorePacket carries optional NumberFormat (minecraft:number_format_type); not yet wired, explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "fabric:play_networking",
@@ -1543,10 +1839,13 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
     }
 
     fn verify_clean_state(&self) -> Result<()> {
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
+        if guard.active_epoch().is_none() && !guard.has_staged() {
+            guard.prune_settled_backups();
+        }
         guard.verify_clean_state()
     }
 
@@ -1574,6 +1873,20 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
         &self,
     ) -> Option<crate::content_transaction::BuiltinPublicationLock<'_>> {
         Some(crate::content_transaction::BuiltinPublicationLock::packet_path(self.inner.as_ref()))
+    }
+
+    fn prune_settled_backups(&mut self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.prune_settled_backups();
+        }
+    }
+
+    #[cfg(test)]
+    fn finalized_rollback_backups_len_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|g| g.finalized_rollback_backups_len())
+            .unwrap_or(0)
     }
 }
 
@@ -1655,10 +1968,10 @@ pub struct UpdateTagsPacket {
 /// Indexed local tag lookup built from a validated [`UpdateTagsPacket`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub struct TagIndex {
-    /// `(registry_id, tag_id) -> set of local_ids`
-    by_tag: BTreeMap<(Id, Id), BTreeSet<u32>>,
-    /// `(registry_id, local_id) -> set of tag_ids`
-    by_entry: BTreeMap<(Id, u32), BTreeSet<Id>>,
+    /// `registry_id -> tag_id -> set of local_ids`
+    by_tag: BTreeMap<Id, BTreeMap<Id, BTreeSet<u32>>>,
+    /// `registry_id -> local_id -> set of tag_ids`
+    by_entry: BTreeMap<Id, BTreeMap<u32, BTreeSet<Id>>>,
 }
 
 impl TagIndex {
@@ -1688,13 +2001,17 @@ impl TagIndex {
                     }
                     index
                         .by_entry
-                        .entry((reg.registry.clone(), member.local_id))
+                        .entry(reg.registry.clone())
+                        .or_default()
+                        .entry(member.local_id)
                         .or_default()
                         .insert(tag_entry.tag.clone());
                 }
                 index
                     .by_tag
-                    .insert((reg.registry.clone(), tag_entry.tag.clone()), ids);
+                    .entry(reg.registry.clone())
+                    .or_default()
+                    .insert(tag_entry.tag.clone(), ids);
             }
         }
         Ok(index)
@@ -1703,21 +2020,23 @@ impl TagIndex {
     /// Returns `true` if `local_id` belongs to `tag` in `registry`.
     pub fn contains(&self, registry: &Id, tag: &Id, local_id: u32) -> bool {
         self.by_tag
-            .get(&(registry.clone(), tag.clone()))
+            .get(registry)
+            .and_then(|tags| tags.get(tag))
             .is_some_and(|set| set.contains(&local_id))
     }
 
     /// Returns all tag IDs containing `local_id` in `registry`.
     pub fn tags_for(&self, registry: &Id, local_id: u32) -> BTreeSet<Id> {
         self.by_entry
-            .get(&(registry.clone(), local_id))
+            .get(registry)
+            .and_then(|entries| entries.get(&local_id))
             .cloned()
             .unwrap_or_default()
     }
 
     /// Total number of `(registry, tag)` pairs indexed.
     pub fn tag_count(&self) -> usize {
-        self.by_tag.len()
+        self.by_tag.values().map(BTreeMap::len).sum()
     }
 }
 
@@ -3356,6 +3675,12 @@ impl<'a> RecipesTagsTranslator<'a> {
         })
     }
 
+    /// Preflight-validate top-level recipe ingredients before encoding any
+    /// item stack or invoking custom codecs. Intentionally retained alongside
+    /// `encode_ingredient`'s own checks (needed for nested custom ingredients)
+    /// so ingredient limit, codec-registration, and serializer-translation
+    /// errors take precedence over earlier ingredients' item-stack errors in
+    /// both outbound encoding and `build_local_recipe_index`.
     fn validate_ingredient_invariants(
         &self,
         ingredient: &Ingredient,
@@ -3552,10 +3877,13 @@ impl<'a> RecipesTagsTranslator<'a> {
     /// (every recipe serializer, body invariant, item stack, ingredient, custom
     /// codec, nesting/stack/NBT budget, and packet size limit), rejects packets
     /// decoded from inbound wire traffic (which must use
-    /// [`Self::build_recipe_index`]), rejects stale local sets that do not
-    /// match the latest outbound-encoded recipe set on this publication, and
-    /// advances the translator's recipe update sequence so earlier decoded
-    /// packets or indexes cannot be reused.
+    /// [`Self::build_recipe_index`]), refuses to supersede a newer inbound
+    /// update (`LatestRecipeUpdate::Inbound`) without encoding a new outbound
+    /// recipe set, rejects stale local sets that do not match the latest
+    /// outbound-encoded recipe set on this publication, and advances the
+    /// translator's active [`RecipeIndex`] generation (and active local digest)
+    /// so earlier [`RecipeIndex`] instances cannot be reused. It does **not**
+    /// advance `latest_update` as if an outbound packet had been encoded.
     ///
     /// Because validation runs the outbound encoder (invoking any registered
     /// custom recipe, ingredient, and data-component codecs) and discards the
