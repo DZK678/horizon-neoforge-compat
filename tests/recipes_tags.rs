@@ -10433,3 +10433,395 @@ fn review_regressions_active_table_gating_partial_core_and_local_recipe_body_inv
         .encode_outbound_recipe_book_seen(&seen_baseline, &stack_budget_baseline_idx)
         .is_ok());
 }
+
+#[test]
+fn issue38_audit_surface_completeness_and_outbound_rejection() {
+    ContentSurfaceGate::verify_audit_invariants().expect("audit invariants hold");
+    let mut gate = ContentSurfaceGate::new();
+
+    // Newly audited Step 20 auxiliary registries must pass as ImplementedInStep20.
+    let step20_aux = [
+        "minecraft:enchantment",
+        "minecraft:potion",
+        "minecraft:trim_material",
+        "minecraft:trim_pattern",
+        "minecraft:armor_material",
+        "minecraft:instrument",
+        "minecraft:jukebox_song",
+        "minecraft:banner_pattern",
+    ];
+    for reg_id in step20_aux {
+        let entry = ContentSurfaceGate::lookup(
+            reg_id,
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        )
+        .unwrap_or_else(|| panic!("missing Step 20 auxiliary registry {reg_id}"));
+        assert_eq!(
+            entry.disposition,
+            ContentSurfaceDisposition::ImplementedInStep20
+        );
+        let req = [SurfaceRequirement::new(
+            reg_id,
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        )
+        .unwrap()];
+        gate.verify_before_finish(&req)
+            .unwrap_or_else(|e| panic!("expected {reg_id} to pass gate: {e:?}"));
+    }
+
+    // All 7 Issue #38 surfaces plus additional MC 1.21.1 / NeoForge 21.1.248
+    // unimplemented synced registries and registry-bearing Play packets must
+    // be ExplicitlyRejectedBeforeFinish and unbypassable via certify_custom.
+    let rejected_surfaces = [
+        // Issue #38 explicit surfaces
+        (
+            "neoforge:sync_attachments",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::CustomPayload,
+        ),
+        (
+            "minecraft:sound_entity",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:set_equipment",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:cooldown",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:damage_event",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:explode",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:set_beacon",
+            Phase::Play,
+            PacketDirection::Outbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        // Additional NeoForge 21.1.248 synced registries
+        (
+            "neoforge:synced_attachment_types",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "neoforge:fluid_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "neoforge:holder_set_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "neoforge:fluid_ingredient_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        // Additional MC 1.21.1 synced/dynamic registries
+        (
+            "minecraft:cat_variant",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:frog_variant",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:wolf_variant",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:painting_variant",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:map_decoration_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:number_format_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:position_source_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:damage_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:dimension_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        (
+            "minecraft:chat_type",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Registry,
+        ),
+        // Additional MC 1.21.1 registry-bearing Play packets
+        (
+            "minecraft:chunks_biomes",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:map_item_data",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:login",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:respawn",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:player_chat",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:disguised_chat",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:set_objective",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+        (
+            "minecraft:set_score",
+            Phase::Play,
+            PacketDirection::Inbound,
+            ContentSurfaceCategory::Packet,
+        ),
+    ];
+
+    for (surface_id, phase, dir, cat) in rejected_surfaces {
+        let entry = ContentSurfaceGate::lookup(surface_id, phase, dir, cat)
+            .unwrap_or_else(|| panic!("missing audit entry for {surface_id}"));
+        assert_eq!(
+            entry.disposition,
+            ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
+            "unexpected disposition for {surface_id}"
+        );
+        let req = SurfaceRequirement::new(surface_id, phase, dir, cat).unwrap();
+        assert!(matches!(
+            gate.verify_before_finish(std::slice::from_ref(&req)),
+            Err(Error::UnsupportedTask(_))
+        ));
+        assert!(matches!(gate.certify_custom(req), Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
+fn issue38_build_local_recipe_index_retires_generation_without_advancing_latest_update() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let pkt_a = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:local_cand_a"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+    let pkt_b = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:local_cand_b"),
+        serializer: lref("minecraft:crafting_special_armordye", 102),
+        body: RecipeBody::SpecialCrafting {
+            category: CraftingBookCategory::Misc,
+        },
+    }]);
+
+    // Building local index A then local index B before any outbound encode succeeds
+    // (because latest_update is not falsely advanced to Outbound{A}), while retiring idx_a.
+    let idx_a = rt_tx.build_local_recipe_index(&pkt_a).unwrap();
+    let idx_b = rt_tx.build_local_recipe_index(&pkt_b).unwrap();
+    assert!(matches!(
+        rt_tx.encode_outbound_recipe_book_seen(
+            &RecipeBookSeenRecipePacket {
+                recipe_id: id("minecraft:local_cand_a"),
+            },
+            &idx_a,
+        ),
+        Err(Error::State(_))
+    ));
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(
+            &RecipeBookSeenRecipePacket {
+                recipe_id: id("minecraft:local_cand_b"),
+            },
+            &idx_b,
+        )
+        .is_ok());
+
+    // After an inbound decode, build_local_recipe_index refuses to supersede it without
+    // encoding a new outbound recipe set.
+    let wire_in = rt_tx.encode_outbound_update_recipes(&pkt_a).unwrap();
+    let decoded_in = rt_tx.decode_inbound_update_recipes(&wire_in).unwrap();
+    assert!(matches!(
+        rt_tx.build_local_recipe_index(&pkt_b),
+        Err(Error::State(_))
+    ));
+    // And decoded_in can still be indexed because latest_update remains Inbound.
+    let idx_in = rt_tx.build_recipe_index(&decoded_in).unwrap();
+    assert!(rt_tx
+        .encode_outbound_recipe_book_seen(
+            &RecipeBookSeenRecipePacket {
+                recipe_id: id("minecraft:local_cand_a"),
+            },
+            &idx_in,
+        )
+        .is_ok());
+}
+
+#[test]
+fn issue38_tag_index_nested_lookups_and_zero_tag_registry_equality_hash() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let reg_items = id("minecraft:item");
+    let reg_empty = id("minecraft:fluid");
+    let tag_logs = id("minecraft:logs");
+    let tag_missing = id("minecraft:missing");
+
+    let pkt_with_empty = UpdateTagsPacket {
+        phase: Phase::Play,
+        registries: vec![
+            TagRegistryEntries {
+                registry: reg_items.clone(),
+                tags: vec![TagEntry {
+                    tag: tag_logs.clone(),
+                    entries: vec![
+                        lref("minecraft:oak_log", 10),
+                        lref("minecraft:spruce_log", 11),
+                    ],
+                }],
+            },
+            TagRegistryEntries {
+                registry: reg_empty,
+                tags: vec![],
+            },
+        ],
+    };
+    let pkt_without_empty = UpdateTagsPacket {
+        phase: Phase::Play,
+        registries: vec![TagRegistryEntries {
+            registry: reg_items.clone(),
+            tags: vec![TagEntry {
+                tag: tag_logs.clone(),
+                entries: vec![
+                    lref("minecraft:oak_log", 10),
+                    lref("minecraft:spruce_log", 11),
+                ],
+            }],
+        }],
+    };
+
+    let idx_with_empty = TagIndex::from_packet(&pkt_with_empty).unwrap();
+    let idx_without_empty = TagIndex::from_packet(&pkt_without_empty).unwrap();
+
+    // Zero-tag registries must not insert empty inner maps or alter Eq/Hash.
+    assert_eq!(idx_with_empty, idx_without_empty);
+    let hash_of = |v: &TagIndex| {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    };
+    assert_eq!(hash_of(&idx_with_empty), hash_of(&idx_without_empty));
+
+    assert_eq!(idx_with_empty.tag_count(), 1);
+    assert!(idx_with_empty.contains(&reg_items, &tag_logs, 10));
+    assert!(idx_with_empty.contains(&reg_items, &tag_logs, 11));
+    assert!(!idx_with_empty.contains(&reg_items, &tag_logs, 12));
+    assert!(!idx_with_empty.contains(&reg_items, &tag_missing, 10));
+    assert!(!idx_with_empty.contains(&id("minecraft:fluid"), &tag_logs, 10));
+    assert_eq!(
+        idx_with_empty.tags_for(&reg_items, 10),
+        std::collections::BTreeSet::from([tag_logs])
+    );
+    assert!(idx_with_empty.tags_for(&reg_items, 99).is_empty());
+    assert!(idx_with_empty
+        .tags_for(&id("minecraft:fluid"), 10)
+        .is_empty());
+}

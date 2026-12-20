@@ -1115,7 +1115,8 @@ pub trait ContentPacketPathConsumer {
         false
     }
     /// Verify that this consumer's internal state is inspectable and cleanly
-    /// idle (no active epoch and no staged table) before registration or handoff.
+    /// idle (no active epoch, no staged table, and no residual rollback state)
+    /// before registration or handoff.
     fn verify_clean_state(&self) -> Result<()> {
         if self.active_epoch().is_some() || self.has_staged() {
             return Err(Error::State(
@@ -1165,6 +1166,14 @@ pub trait ContentPacketPathConsumer {
     fn builtin_publication_lock(&self) -> Option<BuiltinPublicationLock<'_>> {
         None
     }
+
+    #[doc(hidden)]
+    fn prune_settled_backups(&mut self) {}
+
+    #[cfg(test)]
+    fn finalized_rollback_backups_len_for_test(&self) -> usize {
+        0
+    }
 }
 
 /// Concrete transactional in-memory packet-path endpoint implementing
@@ -1212,6 +1221,11 @@ impl PacketPathEndpoint {
     pub(crate) fn prune_settled_backups(&mut self) {
         self.finalized_rollback_backups
             .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finalized_rollback_backups_len(&self) -> usize {
+        self.finalized_rollback_backups.len()
     }
 
     fn splice_predecessor_publication(
@@ -1466,6 +1480,9 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         if self.active.as_ref().is_some_and(|t| t.epoch() == epoch) {
             self.active = None;
         }
+        if self.active.is_none() {
+            self.prune_settled_backups();
+        }
     }
 
     fn revoke_publication(&mut self, epoch: u64, publication_id: u64) {
@@ -1503,6 +1520,9 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
         if self.active.as_ref().is_some_and(matches_target) {
             self.active = None;
         }
+        if self.active.is_none() {
+            self.prune_settled_backups();
+        }
     }
 
     fn active_epoch(&self) -> Option<u64> {
@@ -1511,6 +1531,19 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
 
     fn has_staged(&self) -> bool {
         self.staged.is_some()
+    }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        if self.active.is_some()
+            || self.staged.is_some()
+            || self.rollback_backup.is_some()
+            || !self.finalized_rollback_backups.is_empty()
+        {
+            return Err(Error::State(
+                "packet path endpoint already has active, staged, or residual rollback state",
+            ));
+        }
+        Ok(())
     }
 
     fn verify_activated(&self, epoch: u64, publication_id: u64) -> Result<()> {
@@ -1545,6 +1578,15 @@ impl ContentPacketPathConsumer for PacketPathEndpoint {
 
     fn is_builtin_endpoint(&self) -> bool {
         true
+    }
+
+    fn prune_settled_backups(&mut self) {
+        PacketPathEndpoint::prune_settled_backups(self);
+    }
+
+    #[cfg(test)]
+    fn finalized_rollback_backups_len_for_test(&self) -> usize {
+        self.finalized_rollback_backups.len()
     }
 }
 
@@ -2363,6 +2405,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                 }
             }
             let mut shared_locks: Vec<(usize, BuiltinPublicationLock<'_>)> = Vec::new();
+            let mut locked_paths: BTreeSet<PacketPath> = BTreeSet::new();
             let mut seen_mutex_addrs: BTreeSet<usize> = BTreeSet::new();
             if finalize_panic.is_none() && finalize_err.is_none() {
                 for path in &builtin_verify_paths {
@@ -2378,6 +2421,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                                     ));
                                     break;
                                 }
+                                locked_paths.insert(path.clone());
                                 shared_locks.push((addr, lock));
                             }
                             Ok(None) => {}
@@ -2389,6 +2433,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                     }
                 }
             }
+            let mut committed = false;
             if finalize_panic.is_none() && finalize_err.is_none() {
                 shared_locks.sort_by_key(|(addr, _)| *addr);
                 let ordered_locks: Vec<BuiltinPublicationLock<'_>> =
@@ -2424,8 +2469,7 @@ impl RegistrySyncHost for ContentTransactionHost {
                                 old.mark_revoked();
                             }
                             self.state = ContentTransactionState::Published;
-                            drop(held_guards);
-                            return Ok(());
+                            committed = true;
                         }
                         drop(held_guards);
                     }
@@ -2433,6 +2477,19 @@ impl RegistrySyncHost for ContentTransactionHost {
                         finalize_err = Some(err);
                     }
                 }
+            }
+            if committed {
+                for path in &finalize_paths {
+                    if locked_paths.contains(path) {
+                        continue;
+                    }
+                    if let Some(consumer) = self.consumers.get_mut(path) {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            consumer.prune_settled_backups();
+                        }));
+                    }
+                }
+                return Ok(());
             }
         }
         if let Some(payload) = finalize_panic {
@@ -2549,5 +2606,404 @@ mod tests {
         }
         reader.join().unwrap();
         committer.join().unwrap();
+    }
+
+    fn test_item_and_block_specs(
+        item_in: PacketPath,
+        item_out: PacketPath,
+        blk_in: PacketPath,
+        blk_out: PacketPath,
+    ) -> (SupportedRegistrySpec, SupportedRegistrySpec, BlockCatalog) {
+        let item_entry =
+            ContentEntrySpec::both_ways("minecraft:stone", 1, 1001, "item-v1").unwrap();
+        let item_spec = SupportedRegistrySpec::new(
+            ContentDomain::Item,
+            true,
+            vec![item_in, item_out],
+            vec![item_entry],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap();
+        let air_def = BlockDefinition::new("minecraft:air", 0, 0, vec![], true, None).unwrap();
+        let blk_fp = air_def.semantic_fingerprint();
+        let catalog = BlockCatalog::new(vec![air_def]).unwrap();
+        let blk_entry = ContentEntrySpec::both_ways("minecraft:air", 0, blk_fp, "blk-v1").unwrap();
+        let blk_spec = SupportedRegistrySpec::new(
+            ContentDomain::Block,
+            true,
+            vec![blk_in, blk_out],
+            vec![blk_entry],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap();
+        (item_spec, blk_spec, catalog)
+    }
+
+    fn test_item_and_block_snapshots() -> BTreeMap<Id, Snapshot> {
+        let mut snaps = BTreeMap::new();
+        let item_reg = Id::parse("minecraft:item").unwrap();
+        snaps.insert(
+            item_reg.clone(),
+            Snapshot {
+                registry: item_reg,
+                ids: BTreeMap::from([(1, Id::parse("minecraft:stone").unwrap())]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        let blk_reg = Id::parse("minecraft:block").unwrap();
+        snaps.insert(
+            blk_reg.clone(),
+            Snapshot {
+                registry: blk_reg,
+                ids: BTreeMap::from([(0, Id::parse("minecraft:air").unwrap())]),
+                aliases: BTreeMap::new(),
+            },
+        );
+        snaps
+    }
+
+    #[test]
+    fn non_locked_builtin_endpoints_prune_settled_backups_at_commit_time() {
+        let item_in = PacketPath::new(
+            ContentDomain::Item,
+            PacketDirection::Inbound,
+            "ut:nl_item_in",
+        )
+        .unwrap();
+        let item_out = PacketPath::new(
+            ContentDomain::Item,
+            PacketDirection::Outbound,
+            "ut:nl_item_out",
+        )
+        .unwrap();
+        let blk_in = PacketPath::new(
+            ContentDomain::Block,
+            PacketDirection::Inbound,
+            "ut:nl_blk_in",
+        )
+        .unwrap();
+        let blk_out = PacketPath::new(
+            ContentDomain::Block,
+            PacketDirection::Outbound,
+            "ut:nl_blk_out",
+        )
+        .unwrap();
+        let (item_spec, blk_spec, catalog) = test_item_and_block_specs(
+            item_in.clone(),
+            item_out.clone(),
+            blk_in.clone(),
+            blk_out.clone(),
+        );
+        let lifetime = ContentLifetime::new("1.21.1", 767, "21.1.248", 1, "nl-prune").unwrap();
+        let inventory = SupportedContentInventory::new(
+            lifetime,
+            ContentTransactionLimits::default(),
+            vec![item_spec, blk_spec],
+        )
+        .unwrap();
+
+        // Plain PacketPathEndpoint and BlockPathConsumer are built-in endpoints
+        // with `builtin_publication_lock() == None`.
+        let item_in_ep = PacketPathEndpoint::new(item_in.clone());
+        let item_out_ep = PacketPathEndpoint::new(item_out.clone());
+        let blk_in_ep = BlockPathConsumer::new(
+            blk_in.clone(),
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap();
+        let blk_out_ep = BlockPathConsumer::new(
+            blk_out.clone(),
+            catalog,
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap();
+        assert!(item_in_ep.is_builtin_endpoint());
+        assert!(item_in_ep.builtin_publication_lock().is_none());
+        assert!(blk_in_ep.is_builtin_endpoint());
+        assert!(blk_in_ep.builtin_publication_lock().is_none());
+
+        let mut host = ContentTransactionHost::new(
+            inventory.clone(),
+            vec![
+                Box::new(item_in_ep),
+                Box::new(item_out_ep),
+                Box::new(blk_in_ep),
+                Box::new(blk_out_ep),
+            ],
+        )
+        .unwrap();
+        let snaps = test_item_and_block_snapshots();
+
+        // Even after a single commit, `finalize_commit` pushed the active
+        // publication's backup into `finalized_rollback_backups` before
+        // `finalized.store(true)`. Without post-commit pruning of non-locked
+        // built-in endpoints, length would remain 1 here.
+        let staged = host.validate_content(1, &snaps).unwrap();
+        host.commit_atomically(1, staged).unwrap();
+        for path in [&item_in, &item_out, &blk_in, &blk_out] {
+            assert_eq!(
+                host.consumer(path)
+                    .unwrap()
+                    .finalized_rollback_backups_len_for_test(),
+                0,
+                "non-locked built-in endpoint {path:?} retained settled backup after commit"
+            );
+        }
+
+        // Reusing handed-off consumers across a second commit also leaves zero
+        // settled backups retained.
+        let consumers = host.into_consumers().unwrap();
+        let mut host2 = ContentTransactionHost::new(inventory, consumers).unwrap();
+        let staged2 = host2.validate_content(2, &snaps).unwrap();
+        host2.commit_atomically(2, staged2).unwrap();
+        for path in [&item_in, &item_out, &blk_in, &blk_out] {
+            assert_eq!(
+                host2
+                    .consumer(path)
+                    .unwrap()
+                    .finalized_rollback_backups_len_for_test(),
+                0,
+                "non-locked built-in endpoint {path:?} retained settled backup after commit 2"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_clean_state_rejects_idle_consumer_with_residual_rollback_backups() {
+        use crate::blocks::SharedBlockPathConsumer;
+        use crate::items::ItemEndpointHandle;
+        use crate::recipes_tags::RecipesTagsEndpointHandle;
+
+        let item_in = PacketPath::new(
+            ContentDomain::Item,
+            PacketDirection::Inbound,
+            "ut:res_item_in",
+        )
+        .unwrap();
+        let item_out = PacketPath::new(
+            ContentDomain::Item,
+            PacketDirection::Outbound,
+            "ut:res_item_out",
+        )
+        .unwrap();
+        let blk_in = PacketPath::new(
+            ContentDomain::Block,
+            PacketDirection::Inbound,
+            "ut:res_blk_in",
+        )
+        .unwrap();
+        let blk_out = PacketPath::new(
+            ContentDomain::Block,
+            PacketDirection::Outbound,
+            "ut:res_blk_out",
+        )
+        .unwrap();
+        let rec_in = PacketPath::new(
+            ContentDomain::RecipeType,
+            PacketDirection::Inbound,
+            "ut:res_rec_in",
+        )
+        .unwrap();
+        let rec_out = PacketPath::new(
+            ContentDomain::RecipeType,
+            PacketDirection::Outbound,
+            "ut:res_rec_out",
+        )
+        .unwrap();
+        let (item_spec, blk_spec, catalog) = test_item_and_block_specs(
+            item_in.clone(),
+            item_out.clone(),
+            blk_in.clone(),
+            blk_out.clone(),
+        );
+        let rec_entry =
+            ContentEntrySpec::both_ways("minecraft:crafting", 1, 3001, "rec-v1").unwrap();
+        let rec_spec = SupportedRegistrySpec::new(
+            ContentDomain::RecipeType,
+            true,
+            vec![rec_in.clone(), rec_out.clone()],
+            vec![rec_entry],
+            AliasPolicy::RejectAll,
+        )
+        .unwrap();
+        let lifetime = ContentLifetime::new("1.21.1", 767, "21.1.248", 1, "res-clean").unwrap();
+        let inventory = SupportedContentInventory::new(
+            lifetime.clone(),
+            ContentTransactionLimits::default(),
+            vec![item_spec.clone(), blk_spec, rec_spec],
+        )
+        .unwrap();
+
+        let mut snaps = test_item_and_block_snapshots();
+        let rec_reg = Id::parse("minecraft:recipe_type").unwrap();
+        snaps.insert(
+            rec_reg.clone(),
+            Snapshot {
+                registry: rec_reg,
+                ids: BTreeMap::from([(1, Id::parse("minecraft:crafting").unwrap())]),
+                aliases: BTreeMap::new(),
+            },
+        );
+
+        let mint_tables = |epoch: u64| {
+            let dummy_inv = inventory.clone();
+            let mut h = ContentTransactionHost::new(
+                dummy_inv,
+                vec![
+                    Box::new(PacketPathEndpoint::new(item_in.clone())),
+                    Box::new(PacketPathEndpoint::new(item_out.clone())),
+                    Box::new(
+                        BlockPathConsumer::new(
+                            blk_in.clone(),
+                            catalog.clone(),
+                            ServerStateLayout::ContiguousByServerBlockId,
+                        )
+                        .unwrap(),
+                    ),
+                    Box::new(
+                        BlockPathConsumer::new(
+                            blk_out.clone(),
+                            catalog.clone(),
+                            ServerStateLayout::ContiguousByServerBlockId,
+                        )
+                        .unwrap(),
+                    ),
+                    Box::new(PacketPathEndpoint::new(rec_in.clone())),
+                    Box::new(PacketPathEndpoint::new(rec_out.clone())),
+                ],
+            )
+            .unwrap();
+            let staged = h.validate_content(epoch, &snaps).unwrap();
+            h.commit_atomically(epoch, staged).unwrap();
+            let snap = h.active_snapshot().unwrap();
+            let mut t_item = snap
+                .table(&Id::parse("minecraft:item").unwrap())
+                .unwrap()
+                .clone();
+            let mut t_blk = snap
+                .table(&Id::parse("minecraft:block").unwrap())
+                .unwrap()
+                .clone();
+            let mut t_rec = snap
+                .table(&Id::parse("minecraft:recipe_type").unwrap())
+                .unwrap()
+                .clone();
+            let flag_item = Arc::new(AtomicBool::new(false));
+            let flag_blk = Arc::new(AtomicBool::new(false));
+            let flag_rec = Arc::new(AtomicBool::new(false));
+            t_item.finalized = Arc::clone(&flag_item);
+            t_blk.finalized = Arc::clone(&flag_blk);
+            t_rec.finalized = Arc::clone(&flag_rec);
+            ((t_item, flag_item), (t_blk, flag_blk), (t_rec, flag_rec))
+        };
+
+        let ((item1, item1_flag), (blk1, blk1_flag), (rec1, rec1_flag)) = mint_tables(1);
+        let ((item2, _), (blk2, _), (rec2, _)) = mint_tables(2);
+
+        let make_residual_idle = |c: &mut dyn ContentPacketPathConsumer,
+                                  t1: &PublishedRegistryTable,
+                                  t2: &PublishedRegistryTable| {
+            c.stage(1, t1).unwrap();
+            c.activate(1).unwrap();
+            c.finalize_commit(1);
+            c.stage(2, t2).unwrap();
+            c.activate(2).unwrap();
+            c.revoke_publication(2, t2.publication_id());
+            assert_eq!(c.active_epoch(), None);
+            assert!(!c.has_staged());
+            assert_eq!(c.finalized_rollback_backups_len_for_test(), 1);
+            assert!(matches!(c.verify_clean_state(), Err(Error::State(_))));
+        };
+
+        // 1. Plain PacketPathEndpoint (rejects until explicitly pruned/revoked)
+        let mut plain_item = PacketPathEndpoint::new(item_in);
+        make_residual_idle(&mut plain_item, &item1, &item2);
+        let inv_item = SupportedContentInventory::new(
+            lifetime,
+            ContentTransactionLimits::default(),
+            vec![item_spec],
+        )
+        .unwrap();
+        assert!(matches!(
+            ContentTransactionHost::new(
+                inv_item,
+                vec![
+                    Box::new(plain_item.clone()),
+                    Box::new(PacketPathEndpoint::new(item_out)),
+                ],
+            ),
+            Err(Error::State(_))
+        ));
+        item1_flag.store(true, Ordering::Release);
+        assert!(matches!(
+            plain_item.verify_clean_state(),
+            Err(Error::State(_))
+        ));
+        plain_item.prune_settled_backups();
+        assert!(plain_item.verify_clean_state().is_ok());
+
+        // Residual rollback_backup with active == None must also fail verify_clean_state.
+        plain_item.rollback_backup =
+            Some((1, item1.publication_id(), Arc::clone(&item1_flag), None));
+        assert!(matches!(
+            plain_item.verify_clean_state(),
+            Err(Error::State(_))
+        ));
+        plain_item.rollback_backup = None;
+        assert!(plain_item.verify_clean_state().is_ok());
+
+        // 2. Plain BlockPathConsumer
+        let mut plain_blk = BlockPathConsumer::new(
+            blk_in.clone(),
+            catalog.clone(),
+            ServerStateLayout::ContiguousByServerBlockId,
+        )
+        .unwrap();
+        make_residual_idle(&mut plain_blk, &blk1, &blk2);
+        blk1_flag.store(true, Ordering::Release);
+        assert!(matches!(
+            plain_blk.verify_clean_state(),
+            Err(Error::State(_))
+        ));
+        plain_blk.prune_settled_backups();
+        assert!(plain_blk.verify_clean_state().is_ok());
+
+        // 3. Shared handles prune settled backups inside verify_clean_state().
+        item1_flag.store(false, Ordering::Release);
+        let mut shared_item = ItemEndpointHandle::new(item_in_path_for_test());
+        make_residual_idle(&mut shared_item, &item1, &item2);
+        item1_flag.store(true, Ordering::Release);
+        assert!(shared_item.verify_clean_state().is_ok());
+        assert_eq!(shared_item.finalized_rollback_backups_len_for_test(), 0);
+
+        blk1_flag.store(false, Ordering::Release);
+        let mut shared_blk = SharedBlockPathConsumer::new(
+            BlockPathConsumer::new(
+                blk_in,
+                catalog,
+                ServerStateLayout::ContiguousByServerBlockId,
+            )
+            .unwrap(),
+        );
+        make_residual_idle(&mut shared_blk, &blk1, &blk2);
+        blk1_flag.store(true, Ordering::Release);
+        assert!(shared_blk.verify_clean_state().is_ok());
+        assert_eq!(shared_blk.finalized_rollback_backups_len_for_test(), 0);
+
+        let mut shared_rec = RecipesTagsEndpointHandle::new(rec_in);
+        make_residual_idle(&mut shared_rec, &rec1, &rec2);
+        rec1_flag.store(true, Ordering::Release);
+        assert!(shared_rec.verify_clean_state().is_ok());
+        assert_eq!(shared_rec.finalized_rollback_backups_len_for_test(), 0);
+    }
+
+    fn item_in_path_for_test() -> PacketPath {
+        PacketPath::new(
+            ContentDomain::Item,
+            PacketDirection::Inbound,
+            "ut:res_item_in",
+        )
+        .unwrap()
     }
 }
