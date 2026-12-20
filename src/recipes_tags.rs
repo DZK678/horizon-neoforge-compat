@@ -1141,7 +1141,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "CatVariant entity metadata serializer is outside Step 22 built-ins; reject unless custom adapter attested",
+        rationale: "CatVariant entity metadata serializer is outside Step 22 built-ins; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:frog_variant",
@@ -1149,7 +1149,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "FrogVariant entity metadata serializer is outside Step 22 built-ins; reject unless custom adapter attested",
+        rationale: "FrogVariant entity metadata serializer is outside Step 22 built-ins; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:wolf_variant",
@@ -1157,7 +1157,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "WolfVariant dynamic registry and entity metadata serializer are outside Step 22 built-ins; reject unless custom adapter attested",
+        rationale: "WolfVariant dynamic registry and entity metadata serializer are outside Step 22 built-ins; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:painting_variant",
@@ -1165,7 +1165,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "PaintingVariant dynamic registry and entity metadata serializer are outside Step 22 built-ins; reject unless custom adapter attested",
+        rationale: "PaintingVariant dynamic registry and entity metadata serializer are outside Step 22 built-ins; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:map_decoration_type",

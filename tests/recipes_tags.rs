@@ -10665,6 +10665,11 @@ fn issue38_audit_surface_completeness_and_outbound_rejection() {
             ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
             "unexpected disposition for {surface_id}"
         );
+        assert!(
+            !entry.rationale.contains("unless custom adapter attested"),
+            "misleading rationale implies certifiable exception for {surface_id}: {}",
+            entry.rationale
+        );
         let req = SurfaceRequirement::new(surface_id, phase, dir, cat).unwrap();
         assert!(matches!(
             gate.verify_before_finish(std::slice::from_ref(&req)),
