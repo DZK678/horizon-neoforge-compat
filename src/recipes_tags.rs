@@ -536,8 +536,8 @@ pub enum ContentSurfaceDisposition {
     ImplementedInStep23,
     /// Deferred to Step 24 (`resource-semantics`); refused before finish until Step 24 lands.
     DeferredToStep24,
-    /// Explicitly rejected fail-closed before finish unless an explicit host-attested
-    /// adapter is registered (no raw passthrough and no vanilla fallback).
+    /// Explicitly rejected fail-closed before finish; cannot be overridden via
+    /// [`ContentSurfaceGate::certify_custom`] (no raw passthrough and no vanilla fallback).
     ExplicitlyRejectedBeforeFinish,
 }
 
