@@ -3673,7 +3673,52 @@ impl<'a> RecipesTagsTranslator<'a> {
         })
     }
 
-    fn validate_recipe_holder_body(&self, holder: &RecipeHolder) -> Result<()> {
+    /// Preflight-validate top-level recipe ingredients before encoding any
+    /// item stack or invoking custom codecs. Intentionally retained alongside
+    /// `encode_ingredient`'s own checks (needed for nested custom ingredients)
+    /// so ingredient limit, codec-registration, and serializer-translation
+    /// errors take precedence over earlier ingredients' item-stack errors in
+    /// both outbound encoding and `build_local_recipe_index`.
+    fn validate_ingredient_invariants(
+        &self,
+        ingredient: &Ingredient,
+        publication_id: u64,
+    ) -> Result<()> {
+        match ingredient {
+            Ingredient::Vanilla(items) => {
+                if items.len() > self.limits.max_ingredient_items {
+                    return Err(Error::Limit("item wire count"));
+                }
+                Ok(())
+            }
+            Ingredient::Custom {
+                serializer,
+                payload,
+            } => {
+                if payload.as_bytes().len() > self.limits.max_custom_ingredient_bytes {
+                    return Err(Error::Limit("custom ingredient payload"));
+                }
+                if !self.custom_codecs.ingredients.contains_key(&serializer.id) {
+                    return Err(Error::UnsupportedTask(format!(
+                        "unregistered custom ingredient serializer {}",
+                        serializer.id
+                    )));
+                }
+                let _ = self.translate_outbound(
+                    REGISTRY_INGREDIENT_SERIALIZER,
+                    serializer,
+                    publication_id,
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_recipe_holder_body(
+        &self,
+        holder: &RecipeHolder,
+        publication_id: u64,
+    ) -> Result<()> {
         let ser = holder.serializer.id.as_str();
         match &holder.body {
             RecipeBody::CraftingShaped {
@@ -3701,6 +3746,9 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if group.len() > self.limits.max_recipe_string_bytes {
                     return Err(Error::Limit("item wire string"));
                 }
+                for ing in ingredients {
+                    self.validate_ingredient_invariants(ing, publication_id)?;
+                }
                 Ok(())
             }
             RecipeBody::CraftingShapeless {
@@ -3720,11 +3768,15 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if group.len() > self.limits.max_recipe_string_bytes {
                     return Err(Error::Limit("item wire string"));
                 }
+                for ing in ingredients {
+                    self.validate_ingredient_invariants(ing, publication_id)?;
+                }
                 Ok(())
             }
             RecipeBody::Cooking {
                 kind,
                 group,
+                ingredient,
                 experience_bits,
                 cooking_time,
                 ..
@@ -3744,28 +3796,46 @@ impl<'a> RecipesTagsTranslator<'a> {
                 if group.len() > self.limits.max_recipe_string_bytes {
                     return Err(Error::Limit("item wire string"));
                 }
+                self.validate_ingredient_invariants(ingredient, publication_id)?;
                 Ok(())
             }
-            RecipeBody::Stonecutting { group, .. } => {
+            RecipeBody::Stonecutting {
+                group, ingredient, ..
+            } => {
                 if ser != "minecraft:stonecutting" {
                     return Err(Error::Invalid("serializer mismatch for Stonecutting"));
                 }
                 if group.len() > self.limits.max_recipe_string_bytes {
                     return Err(Error::Limit("item wire string"));
                 }
+                self.validate_ingredient_invariants(ingredient, publication_id)?;
                 Ok(())
             }
-            RecipeBody::SmithingTransform { .. } => {
+            RecipeBody::SmithingTransform {
+                template,
+                base,
+                addition,
+                ..
+            } => {
                 if ser != "minecraft:smithing_transform" {
                     return Err(Error::Invalid("serializer mismatch for SmithingTransform"));
                 }
+                self.validate_ingredient_invariants(template, publication_id)?;
+                self.validate_ingredient_invariants(base, publication_id)?;
+                self.validate_ingredient_invariants(addition, publication_id)?;
                 Ok(())
             }
-            RecipeBody::SmithingTrim { .. } => {
+            RecipeBody::SmithingTrim {
+                template,
+                base,
+                addition,
+            } => {
                 if ser != "minecraft:smithing_trim" {
                     return Err(Error::Invalid("serializer mismatch for SmithingTrim"));
                 }
-                Ok(())
+                self.validate_ingredient_invariants(template, publication_id)?;
+                self.validate_ingredient_invariants(base, publication_id)?;
+                self.validate_ingredient_invariants(addition, publication_id)
             }
             RecipeBody::SpecialCrafting { .. } => {
                 if !is_builtin_special_crafting_serializer(ser) {
@@ -4669,7 +4739,7 @@ impl<'a> RecipesTagsTranslator<'a> {
                     &holder.serializer,
                     pub_id,
                 )?;
-                self.validate_recipe_holder_body(holder)?;
+                self.validate_recipe_holder_body(holder, pub_id)?;
                 w.write_id(&holder.id)?;
                 w.write_varint(serializer_server_id)?;
 

@@ -10825,3 +10825,69 @@ fn issue38_tag_index_nested_lookups_and_zero_tag_registry_equality_hash() {
         .tags_for(&id("minecraft:fluid"), 10)
         .is_empty());
 }
+
+#[test]
+fn issue38_ingredient_preflight_precedence_preserved_over_item_stack_error() {
+    let mut h = build_harness(1);
+    commit_epoch(&mut h, 1, 0);
+
+    let item_tx = ItemSemanticTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        ItemCodecLimits::default(),
+        h.item_handles.clone(),
+        CustomComponentRegistry::new(),
+    )
+    .unwrap();
+    let rt_tx = RecipesTagsTranslator::from_endpoints(
+        1,
+        h.lifetime.clone(),
+        RecipesTagsLimits::default(),
+        &item_tx,
+        None,
+        h.rt_handles.clone(),
+        RecipesTagsCustomCodecs::new(),
+    )
+    .unwrap();
+
+    let pkt = UpdateRecipesPacket::new(vec![RecipeHolder {
+        id: id("minecraft:preflight_precedence"),
+        serializer: lref("minecraft:crafting_shaped", 100),
+        body: RecipeBody::CraftingShaped {
+            group: String::new(),
+            category: CraftingBookCategory::Misc,
+            width: 2,
+            height: 1,
+            ingredients: vec![
+                Ingredient::Vanilla(vec![NonEmptyItemStack {
+                    count: 0,
+                    item: lref("minecraft:oak_planks", 11),
+                    patch: DataComponentPatch::default(),
+                }]),
+                Ingredient::Custom {
+                    serializer: lref("unregistered:bad_ingredient", 301),
+                    payload: CustomIngredientValue::new(vec![0]).unwrap(),
+                },
+            ],
+            result: NonEmptyItemStack {
+                count: 1,
+                item: lref("minecraft:stick", 12),
+                patch: DataComponentPatch::default(),
+            },
+            show_notification: true,
+        },
+    }]);
+
+    match rt_tx.encode_outbound_update_recipes(&pkt) {
+        Err(Error::UnsupportedTask(msg)) => {
+            assert!(msg.contains("unregistered:bad_ingredient"), "got: {msg}");
+        }
+        other => panic!("expected UnsupportedTask for outbound encode, got: {other:?}"),
+    }
+    match rt_tx.build_local_recipe_index(&pkt) {
+        Err(Error::UnsupportedTask(msg)) => {
+            assert!(msg.contains("unregistered:bad_ingredient"), "got: {msg}");
+        }
+        other => panic!("expected UnsupportedTask for build_local_recipe_index, got: {other:?}"),
+    }
+}
