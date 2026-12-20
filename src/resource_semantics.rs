@@ -1,0 +1,3524 @@
+//! Resource and datapack semantic parity (`GOAL.md` step 24, `resource-semantics`).
+//!
+//! Targets exact baseline MC 1.21.1 / protocol 767 / NeoForge 21.1.248 only.
+//!
+//! Core safety principle: **a matching hash or pack name is never enough**.
+//! - Known packs (`minecraft:select_known_packs`) may only be claimed when the
+//!   host holds an explicit, lifetime-bound [`HostResourceSemanticsInventory`]
+//!   certifying every semantic domain in the pack (both root domains and any
+//!   format-48-active overlays), plus non-zero SHA-256 archive provenance and
+//!   satisfied Step 19 content dependencies.
+//! - Omitted entries (`data: None`) in `minecraft:registry_data` resolve
+//!   strictly from claimed certified known packs in deterministic stack order
+//!   (later claimed packs override earlier ones). Unclaimed, missing, or
+//!   unvalidated entries fail closed and poison the epoch.
+//! - Resource packs (`minecraft:resource_pack_push` / `_pop` / response in
+//!   both `Configuration` and `Play`) enforce URL hygiene, SHA-1/SHA-256
+//!   verification, MC 1.21.1 pack format `34` and overlay semantics, full
+//!   asset-domain attestation, live non-revoked Step 19 content-reference
+//!   checks, and optional custom semantic validation before emitting
+//!   `SuccessfullyLoaded`. Any semantic or apply failure emits `FailedReload`
+//!   (never `SuccessfullyLoaded`); required pack failures poison and revoke
+//!   the entire epoch.
+//! - Production finish refusals remain untouched. This module produces
+//!   task-local evidence only and never authorizes entering play.
+
+use crate::{
+    codec::{Id, Phase},
+    content_transaction::{ContentDependency, ContentLifetime, PublishedContentSnapshot},
+    items::{
+        decode_nbt_value, encode_nbt_value, ComponentWireReader, ComponentWireWriter, ItemNbt,
+        NbtBudget,
+    },
+    recipes_tags::Sha256Hasher,
+    Error, Result,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+use std::sync::Arc;
+
+// ============================================================================
+// Baseline constants and hard local ceilings
+// ============================================================================
+
+/// Exact Minecraft 1.21.1 resource-pack `pack_format`.
+pub const RESOURCE_PACK_FORMAT_1_21_1: u32 = 34;
+/// Exact Minecraft 1.21.1 data-pack `pack_format`.
+pub const DATA_PACK_FORMAT_1_21_1: u32 = 48;
+
+/// Vanilla 1.21.1 core known-pack namespace.
+pub const VANILLA_CORE_PACK_NAMESPACE: &str = "minecraft";
+/// Vanilla 1.21.1 core known-pack identifier.
+pub const VANILLA_CORE_PACK_ID: &str = "core";
+/// Vanilla 1.21.1 core known-pack version.
+pub const VANILLA_CORE_PACK_VERSION: &str = "1.21.1";
+
+/// Hard ceiling on known packs in one wire packet or host inventory.
+pub const MAX_KNOWN_PACKS: usize = 256;
+/// Hard ceiling on byte length of each known-pack string field.
+pub const MAX_KNOWN_PACK_FIELD_BYTES: usize = 256;
+/// Hard ceiling on semantic domain claims per inventory or pack.
+pub const MAX_PACK_DOMAIN_CLAIMS: usize = 128;
+/// Hard ceiling on local dynamic registries provided by one certified known pack.
+pub const MAX_PACK_LOCAL_REGISTRIES: usize = 64;
+/// Hard ceiling on local entries per registry inside one certified known pack.
+pub const MAX_PACK_LOCAL_ENTRIES_PER_REGISTRY: usize = 4_096;
+/// Hard ceiling on total local entries across all registries in one certified known pack.
+pub const MAX_PACK_TOTAL_LOCAL_ENTRIES: usize = 16_384;
+/// Hard ceiling on `minecraft:registry_data` packets accepted in one epoch.
+pub const MAX_REGISTRY_DATA_PACKETS_PER_EPOCH: usize = 64;
+/// Hard ceiling on entries in one `minecraft:registry_data` packet.
+pub const MAX_REGISTRY_DATA_ENTRIES_PER_PACKET: usize = 4_096;
+/// Hard ceiling on aggregate `minecraft:registry_data` entries in one epoch.
+pub const MAX_REGISTRY_DATA_TOTAL_ENTRIES: usize = 16_384;
+/// Hard ceiling on resource-pack URL length in UTF-8 bytes.
+pub const MAX_RESOURCE_PACK_URL_BYTES: usize = 2_048;
+/// Exact MC 1.21.1 SHA-1 hex digest length for `resource_pack_push.hash`.
+pub const MAX_RESOURCE_PACK_HASH_LEN: usize = 40;
+/// Hard ceiling on simultaneously tracked (pending + active) resource packs.
+pub const MAX_ACTIVE_RESOURCE_PACKS: usize = 64;
+/// Hard ceiling on `minecraft:resource_pack_push` events accepted in one epoch.
+pub const MAX_RESOURCE_PACK_EVENTS_PER_EPOCH: usize = 128;
+/// Hard ceiling on asset entries in one resource-pack archive descriptor.
+pub const MAX_RESOURCE_PACK_ASSETS: usize = 4_096;
+/// Hard ceiling on overlays declared in one pack's metadata.
+pub const MAX_RESOURCE_PACK_OVERLAYS: usize = 32;
+/// Hard ceiling on raw resource-pack archive bytes verified in memory (16 MiB).
+pub const MAX_RESOURCE_PACK_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling on decoded/encoded Step 24 wire packet bytes (1 MiB).
+pub const MAX_PACKET_BYTES: usize = 1_048_576;
+/// Hard ceiling on byte length of host audit tags.
+pub const MAX_AUDIT_TAG_BYTES: usize = 128;
+/// Hard ceiling on relative asset path length in bytes.
+pub const MAX_ASSET_PATH_BYTES: usize = 256;
+/// Hard ceiling on overlay directory name length in bytes.
+pub const MAX_OVERLAY_DIR_BYTES: usize = 128;
+
+/// Cap initial `Vec::with_capacity` allocations on untrusted wire counts.
+const MAX_INITIAL_WIRE_CAPACITY: usize = 256;
+
+/// Built-in NeoForge 21.1.248 custom model loader IDs.
+pub const BUILTIN_NEOFORGE_MODEL_LOADERS: &[&str] = &[
+    "neoforge:elements",
+    "neoforge:obj",
+    "neoforge:composite",
+    "neoforge:fluid_container",
+    "neoforge:separate_transforms",
+    "neoforge:item_layers",
+    "neoforge:empty",
+];
+
+fn bounded_wire_capacity(count: usize, remaining_bytes: usize) -> usize {
+    count.min(remaining_bytes).min(MAX_INITIAL_WIRE_CAPACITY)
+}
+
+fn bounded_add(current: usize, added: usize, max: usize, label: &'static str) -> Result<usize> {
+    current
+        .checked_add(added)
+        .filter(|n| *n <= max)
+        .ok_or(Error::Limit(label))
+}
+
+fn validate_ascii_token(value: &str, max_bytes: usize, label: &'static str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::Invalid(label));
+    }
+    if value.len() > max_bytes {
+        return Err(Error::Limit(label));
+    }
+    if !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Invalid(label));
+    }
+    Ok(())
+}
+
+fn validate_namespace(value: &str) -> Result<()> {
+    if value.is_empty() {
+        return Err(Error::Invalid("known pack namespace"));
+    }
+    if value.len() > MAX_KNOWN_PACK_FIELD_BYTES {
+        return Err(Error::Limit("known pack namespace"));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+    {
+        return Err(Error::Invalid("known pack namespace"));
+    }
+    Ok(())
+}
+
+fn validate_safe_relative_path(path: &str, max_bytes: usize, label: &'static str) -> Result<()> {
+    if path.is_empty() {
+        return Err(Error::Invalid(label));
+    }
+    if path.len() > max_bytes {
+        return Err(Error::Limit(label));
+    }
+    if path
+        .bytes()
+        .any(|b| !b.is_ascii_graphic() || b == b'\\' || b == b':')
+    {
+        return Err(Error::Invalid(label));
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err(Error::Invalid(label));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::Invalid(label));
+        }
+    }
+    Ok(())
+}
+
+fn validate_overlay_dir(dir: &str) -> Result<()> {
+    validate_safe_relative_path(dir, MAX_OVERLAY_DIR_BYTES, "pack overlay directory")
+}
+
+/// Local safety limits and fail-closed policy toggles for Step 24.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceSemanticsLimits {
+    pub max_known_packs: usize,
+    pub max_domain_claims: usize,
+    pub max_pack_local_registries: usize,
+    pub max_pack_local_entries_per_registry: usize,
+    pub max_pack_total_local_entries: usize,
+    pub max_registry_data_packets_per_epoch: usize,
+    pub max_registry_data_entries_per_packet: usize,
+    pub max_registry_data_total_entries: usize,
+    pub max_resource_pack_url_bytes: usize,
+    pub max_active_resource_packs: usize,
+    pub max_resource_pack_events_per_epoch: usize,
+    pub max_resource_pack_assets: usize,
+    pub max_resource_pack_overlays: usize,
+    pub max_resource_pack_archive_bytes: usize,
+    pub max_packet_bytes: usize,
+    /// Fail closed by default: empty SHA-1 hash is refused unless explicitly opted in.
+    pub allow_unhashed_resource_packs: bool,
+    /// Fail closed by default: only `https://` URLs are allowed unless explicitly opted in.
+    pub allow_http_resource_pack_urls: bool,
+    /// When `true`, semantic rejection of an optional resource pack poisons the epoch too.
+    pub fail_epoch_on_optional_pack_semantic_rejection: bool,
+}
+
+impl Default for ResourceSemanticsLimits {
+    fn default() -> Self {
+        Self {
+            max_known_packs: MAX_KNOWN_PACKS,
+            max_domain_claims: MAX_PACK_DOMAIN_CLAIMS,
+            max_pack_local_registries: MAX_PACK_LOCAL_REGISTRIES,
+            max_pack_local_entries_per_registry: MAX_PACK_LOCAL_ENTRIES_PER_REGISTRY,
+            max_pack_total_local_entries: MAX_PACK_TOTAL_LOCAL_ENTRIES,
+            max_registry_data_packets_per_epoch: MAX_REGISTRY_DATA_PACKETS_PER_EPOCH,
+            max_registry_data_entries_per_packet: MAX_REGISTRY_DATA_ENTRIES_PER_PACKET,
+            max_registry_data_total_entries: MAX_REGISTRY_DATA_TOTAL_ENTRIES,
+            max_resource_pack_url_bytes: MAX_RESOURCE_PACK_URL_BYTES,
+            max_active_resource_packs: MAX_ACTIVE_RESOURCE_PACKS,
+            max_resource_pack_events_per_epoch: MAX_RESOURCE_PACK_EVENTS_PER_EPOCH,
+            max_resource_pack_assets: MAX_RESOURCE_PACK_ASSETS,
+            max_resource_pack_overlays: MAX_RESOURCE_PACK_OVERLAYS,
+            max_resource_pack_archive_bytes: MAX_RESOURCE_PACK_ARCHIVE_BYTES,
+            max_packet_bytes: MAX_PACKET_BYTES,
+            allow_unhashed_resource_packs: false,
+            allow_http_resource_pack_urls: false,
+            fail_epoch_on_optional_pack_semantic_rejection: false,
+        }
+    }
+}
+
+impl ResourceSemanticsLimits {
+    pub fn validate(&self) -> Result<()> {
+        let checks = [
+            (self.max_known_packs, MAX_KNOWN_PACKS, "max_known_packs"),
+            (
+                self.max_domain_claims,
+                MAX_PACK_DOMAIN_CLAIMS,
+                "max_domain_claims",
+            ),
+            (
+                self.max_pack_local_registries,
+                MAX_PACK_LOCAL_REGISTRIES,
+                "max_pack_local_registries",
+            ),
+            (
+                self.max_pack_local_entries_per_registry,
+                MAX_PACK_LOCAL_ENTRIES_PER_REGISTRY,
+                "max_pack_local_entries_per_registry",
+            ),
+            (
+                self.max_pack_total_local_entries,
+                MAX_PACK_TOTAL_LOCAL_ENTRIES,
+                "max_pack_total_local_entries",
+            ),
+            (
+                self.max_registry_data_packets_per_epoch,
+                MAX_REGISTRY_DATA_PACKETS_PER_EPOCH,
+                "max_registry_data_packets_per_epoch",
+            ),
+            (
+                self.max_registry_data_entries_per_packet,
+                MAX_REGISTRY_DATA_ENTRIES_PER_PACKET,
+                "max_registry_data_entries_per_packet",
+            ),
+            (
+                self.max_registry_data_total_entries,
+                MAX_REGISTRY_DATA_TOTAL_ENTRIES,
+                "max_registry_data_total_entries",
+            ),
+            (
+                self.max_resource_pack_url_bytes,
+                MAX_RESOURCE_PACK_URL_BYTES,
+                "max_resource_pack_url_bytes",
+            ),
+            (
+                self.max_active_resource_packs,
+                MAX_ACTIVE_RESOURCE_PACKS,
+                "max_active_resource_packs",
+            ),
+            (
+                self.max_resource_pack_events_per_epoch,
+                MAX_RESOURCE_PACK_EVENTS_PER_EPOCH,
+                "max_resource_pack_events_per_epoch",
+            ),
+            (
+                self.max_resource_pack_assets,
+                MAX_RESOURCE_PACK_ASSETS,
+                "max_resource_pack_assets",
+            ),
+            (
+                self.max_resource_pack_overlays,
+                MAX_RESOURCE_PACK_OVERLAYS,
+                "max_resource_pack_overlays",
+            ),
+            (
+                self.max_resource_pack_archive_bytes,
+                MAX_RESOURCE_PACK_ARCHIVE_BYTES,
+                "max_resource_pack_archive_bytes",
+            ),
+            (self.max_packet_bytes, MAX_PACKET_BYTES, "max_packet_bytes"),
+        ];
+        for (value, ceiling, label) in checks {
+            if value == 0 {
+                return Err(Error::Invalid(label));
+            }
+            if value > ceiling {
+                return Err(Error::Limit(label));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Pure-Rust FIPS 180-4 SHA-256 and SHA-1 digests
+// ============================================================================
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(Error::Invalid("digest hex character")),
+    }
+}
+
+fn parse_hex_array<const N: usize>(raw: &str, label: &'static str) -> Result<[u8; N]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != N * 2 {
+        return Err(Error::Invalid(label));
+    }
+    let mut out = [0u8; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = decode_hex_nibble(bytes[i * 2])?;
+        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+/// FIPS 180-4 SHA-256 digest backed by `Sha256Hasher`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha256Digest([u8; 32]);
+
+impl Sha256Digest {
+    pub fn compute(bytes: &[u8]) -> Self {
+        let mut h = Sha256Hasher::new();
+        h.update(bytes);
+        Self(h.finalize())
+    }
+
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn parse_hex(raw: &str) -> Result<Self> {
+        Ok(Self(parse_hex_array::<32>(raw, "sha256 hex length")?))
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        encode_hex(&self.0)
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0u8; 32]
+    }
+}
+
+impl fmt::Display for Sha256Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// Pure-Rust FIPS 180-4 SHA-1 hasher for MC 1.21.1 `resource_pack_push.hash` verification.
+#[derive(Clone)]
+struct Sha1Hasher {
+    state: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha1Hasher {
+    fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *state;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdcu32),
+                _ => (b ^ c ^ d, 0xca62c1d6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().expect("64-byte slice");
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        if self.buf_len > 56 {
+            let pad = [0u8; 64];
+            let rem = 64 - self.buf_len;
+            self.update(&pad[..rem]);
+        }
+        let pad = [0u8; 56];
+        let rem = 56 - self.buf_len;
+        self.update(&pad[..rem]);
+        self.update(&bit_len.to_be_bytes());
+        let mut out = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+/// FIPS 180-4 SHA-1 digest used by MC 1.21.1 `ClientboundResourcePackPushPacket`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha1Digest([u8; 20]);
+
+impl Sha1Digest {
+    pub fn compute(bytes: &[u8]) -> Self {
+        let mut h = Sha1Hasher::new();
+        h.update(bytes);
+        Self(h.finalize())
+    }
+
+    pub const fn from_bytes(bytes: [u8; 20]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn parse_hex(raw: &str) -> Result<Self> {
+        Ok(Self(parse_hex_array::<20>(raw, "sha1 hex length")?))
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 20] {
+        &self.0
+    }
+
+    pub fn to_hex(&self) -> String {
+        encode_hex(&self.0)
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.0 == [0u8; 20]
+    }
+}
+
+impl fmt::Display for Sha1Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+/// Parsed SHA-1 hash field from `ClientboundResourcePackPushPacket`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourcePackHash {
+    None,
+    Sha1(Sha1Digest),
+}
+
+impl ResourcePackHash {
+    /// Parse a wire hash string. Empty strings are refused unless
+    /// `allow_unhashed` is `true`; non-empty strings must be exact 40-char hex.
+    pub fn parse(raw: &str, allow_unhashed: bool) -> Result<Self> {
+        if raw.is_empty() {
+            if allow_unhashed {
+                return Ok(Self::None);
+            }
+            return Err(Error::Invalid("unhashed resource pack refused"));
+        }
+        Ok(Self::Sha1(Sha1Digest::parse_hex(raw)?))
+    }
+}
+
+// ============================================================================
+// Exact MC 1.21.1 / protocol 767 wire codecs
+// ============================================================================
+
+/// MC 1.21.1 `KnownPack` (`namespace`, `id`, `version`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KnownPack {
+    pub namespace: String,
+    pub id: String,
+    pub version: String,
+}
+
+impl KnownPack {
+    pub fn new(
+        namespace: impl Into<String>,
+        id: impl Into<String>,
+        version: impl Into<String>,
+    ) -> Result<Self> {
+        let pack = Self {
+            namespace: namespace.into(),
+            id: id.into(),
+            version: version.into(),
+        };
+        pack.validate()?;
+        Ok(pack)
+    }
+
+    pub fn vanilla_core_1_21_1() -> Self {
+        Self {
+            namespace: VANILLA_CORE_PACK_NAMESPACE.to_owned(),
+            id: VANILLA_CORE_PACK_ID.to_owned(),
+            version: VANILLA_CORE_PACK_VERSION.to_owned(),
+        }
+    }
+
+    pub fn is_vanilla_core_1_21_1(&self) -> bool {
+        self.namespace == VANILLA_CORE_PACK_NAMESPACE
+            && self.id == VANILLA_CORE_PACK_ID
+            && self.version == VANILLA_CORE_PACK_VERSION
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_namespace(&self.namespace)?;
+        validate_safe_relative_path(&self.id, MAX_KNOWN_PACK_FIELD_BYTES, "known pack id")?;
+        validate_ascii_token(
+            &self.version,
+            MAX_KNOWN_PACK_FIELD_BYTES,
+            "known pack version",
+        )?;
+        Ok(())
+    }
+}
+
+impl fmt::Display for KnownPack {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}@{}", self.namespace, self.id, self.version)
+    }
+}
+
+/// MC 1.21.1 `ClientboundSelectKnownPacks` / `ServerboundSelectKnownPacks`
+/// (`minecraft:select_known_packs`, configuration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectKnownPacksPacket {
+    pub known_packs: Vec<KnownPack>,
+}
+
+impl SelectKnownPacksPacket {
+    pub fn decode(bytes: &[u8], limits: ResourceSemanticsLimits) -> Result<Self> {
+        limits.validate()?;
+        let mut r = ComponentWireReader::with_max_bytes(bytes, limits.max_packet_bytes)?;
+        let count = r.read_count(limits.max_known_packs)?;
+        let mut known_packs = Vec::with_capacity(bounded_wire_capacity(count, r.remaining()));
+        let mut seen = BTreeSet::new();
+        for _ in 0..count {
+            let namespace = r.read_string(MAX_KNOWN_PACK_FIELD_BYTES)?;
+            let id = r.read_string(MAX_KNOWN_PACK_FIELD_BYTES)?;
+            let version = r.read_string(MAX_KNOWN_PACK_FIELD_BYTES)?;
+            let pack = KnownPack::new(namespace, id, version)?;
+            if !seen.insert(pack.clone()) {
+                return Err(Error::Duplicate(format!("known pack {pack}")));
+            }
+            known_packs.push(pack);
+        }
+        r.finish()?;
+        Ok(Self { known_packs })
+    }
+
+    pub fn encode(&self, limits: ResourceSemanticsLimits) -> Result<Vec<u8>> {
+        limits.validate()?;
+        if self.known_packs.len() > limits.max_known_packs {
+            return Err(Error::Limit("select known packs count"));
+        }
+        let mut w = ComponentWireWriter::new(limits.max_packet_bytes);
+        w.write_count(self.known_packs.len(), limits.max_known_packs)?;
+        let mut seen = BTreeSet::new();
+        for pack in &self.known_packs {
+            pack.validate()?;
+            if !seen.insert(pack) {
+                return Err(Error::Duplicate(format!("known pack {pack}")));
+            }
+            w.write_string(&pack.namespace, MAX_KNOWN_PACK_FIELD_BYTES)?;
+            w.write_string(&pack.id, MAX_KNOWN_PACK_FIELD_BYTES)?;
+            w.write_string(&pack.version, MAX_KNOWN_PACK_FIELD_BYTES)?;
+        }
+        Ok(w.finish())
+    }
+}
+
+/// One entry in MC 1.21.1 `ClientboundRegistryDataPacket`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryDataEntry {
+    pub id: Id,
+    pub data: Option<ItemNbt>,
+}
+
+/// MC 1.21.1 `ClientboundRegistryDataPacket` (`minecraft:registry_data`, configuration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryDataPacket {
+    pub registry: Id,
+    pub entries: Vec<RegistryDataEntry>,
+}
+
+impl RegistryDataPacket {
+    pub fn decode(bytes: &[u8], limits: ResourceSemanticsLimits) -> Result<Self> {
+        limits.validate()?;
+        let mut r = ComponentWireReader::with_max_bytes(bytes, limits.max_packet_bytes)?;
+        let registry = r.read_id()?;
+        let count = r.read_count(limits.max_registry_data_entries_per_packet)?;
+        let mut entries = Vec::with_capacity(bounded_wire_capacity(count, r.remaining()));
+        let mut seen = BTreeSet::new();
+        for _ in 0..count {
+            let id = r.read_id()?;
+            if !seen.insert(id.clone()) {
+                return Err(Error::Duplicate(format!(
+                    "registry_data entry {registry}::{id}"
+                )));
+            }
+            let present = r.read_bool()?;
+            let data = if present {
+                let mut budget = NbtBudget::default();
+                Some(decode_nbt_value(&mut r, &mut budget)?)
+            } else {
+                None
+            };
+            entries.push(RegistryDataEntry { id, data });
+        }
+        r.finish()?;
+        Ok(Self { registry, entries })
+    }
+
+    pub fn encode(&self, limits: ResourceSemanticsLimits) -> Result<Vec<u8>> {
+        limits.validate()?;
+        if self.entries.len() > limits.max_registry_data_entries_per_packet {
+            return Err(Error::Limit("registry_data entries"));
+        }
+        let mut w = ComponentWireWriter::new(limits.max_packet_bytes);
+        w.write_id(&self.registry)?;
+        w.write_count(
+            self.entries.len(),
+            limits.max_registry_data_entries_per_packet,
+        )?;
+        let mut seen = BTreeSet::new();
+        for entry in &self.entries {
+            if !seen.insert(&entry.id) {
+                return Err(Error::Duplicate(format!(
+                    "registry_data entry {}::{}",
+                    self.registry, entry.id
+                )));
+            }
+            w.write_id(&entry.id)?;
+            match &entry.data {
+                Some(nbt) => {
+                    w.write_bool(true)?;
+                    let mut budget = NbtBudget::default();
+                    encode_nbt_value(nbt, &mut w, &mut budget)?;
+                }
+                None => {
+                    w.write_bool(false)?;
+                }
+            }
+        }
+        Ok(w.finish())
+    }
+}
+
+fn validate_port(port_str: &str) -> Result<()> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::Invalid("resource pack URL port"));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| Error::Invalid("resource pack URL port"))?;
+    if port == 0 {
+        return Err(Error::Invalid("resource pack URL port"));
+    }
+    Ok(())
+}
+
+fn validate_host_label(host: &str) -> Result<()> {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return Err(Error::Invalid("resource pack URL host"));
+    }
+    if Ipv4Addr::from_str(host).is_ok() {
+        return Ok(());
+    }
+    if host
+        .split('.')
+        .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(Error::Invalid("resource pack URL IPv4 host"));
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            return Err(Error::Invalid("resource pack URL host"));
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::Invalid("resource pack URL host"));
+        }
+    }
+    Ok(())
+}
+
+/// Strict URL hygiene check for `ClientboundResourcePackPushPacket::url`.
+///
+/// Enforces bounded printable ASCII, `https://` scheme (`http://` only when
+/// `allow_http` is `true`), valid host (domain, IPv4, or bracketed IPv6),
+/// optional valid port `1..=65535`, no `@` credentials in authority, and no
+/// backslash or `..` traversal in path.
+pub fn validate_resource_pack_url(url: &str, allow_http: bool, max_bytes: usize) -> Result<()> {
+    if url.is_empty() {
+        return Err(Error::Invalid("empty resource pack URL"));
+    }
+    if url.len() > max_bytes || url.len() > MAX_RESOURCE_PACK_URL_BYTES {
+        return Err(Error::Limit("resource pack URL"));
+    }
+    if !url.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Invalid("resource pack URL characters"));
+    }
+    let rest = if let Some(after) = url.strip_prefix("https://") {
+        after
+    } else if let Some(after) = url.strip_prefix("http://") {
+        if !allow_http {
+            return Err(Error::Invalid("http resource pack URL refused"));
+        }
+        after
+    } else {
+        return Err(Error::Invalid("unsupported resource pack URL scheme"));
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return Err(Error::Invalid("resource pack URL authority"));
+    }
+
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let close = after_bracket
+            .find(']')
+            .ok_or(Error::Invalid("resource pack URL IPv6 host"))?;
+        let ipv6_str = &after_bracket[..close];
+        Ipv6Addr::from_str(ipv6_str).map_err(|_| Error::Invalid("resource pack URL IPv6 host"))?;
+        let after_close = &after_bracket[close + 1..];
+        if !after_close.is_empty() {
+            let port_str = after_close
+                .strip_prefix(':')
+                .ok_or(Error::Invalid("resource pack URL authority"))?;
+            validate_port(port_str)?;
+        }
+    } else if let Some((host, port_str)) = authority.split_once(':') {
+        if port_str.contains(':') {
+            return Err(Error::Invalid("resource pack URL authority"));
+        }
+        validate_host_label(host)?;
+        validate_port(port_str)?;
+    } else {
+        validate_host_label(authority)?;
+    }
+
+    let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
+    let path = &tail[..path_end];
+    if path.contains('\\') {
+        return Err(Error::Invalid("resource pack URL path backslash"));
+    }
+    let path_lower = path.to_ascii_lowercase();
+    if path_lower.contains("%2e%2e") || path_lower.contains("%5c") {
+        return Err(Error::Invalid("resource pack URL path traversal"));
+    }
+    for segment in path.split('/') {
+        if segment == ".." {
+            return Err(Error::Invalid("resource pack URL path traversal"));
+        }
+    }
+    Ok(())
+}
+
+/// MC 1.21.1 `ClientboundResourcePackPushPacket` (`minecraft:resource_pack_push`,
+/// configuration and play).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePackPushPacket {
+    pub id: [u8; 16],
+    pub url: String,
+    pub hash: String,
+    pub required: bool,
+    pub prompt: Option<ItemNbt>,
+}
+
+impl ResourcePackPushPacket {
+    pub fn decode(bytes: &[u8], limits: ResourceSemanticsLimits) -> Result<Self> {
+        limits.validate()?;
+        let mut r = ComponentWireReader::with_max_bytes(bytes, limits.max_packet_bytes)?;
+        let id = r.read_exact::<16>()?;
+        let url = r.read_string(limits.max_resource_pack_url_bytes)?;
+        let hash = r.read_string(MAX_RESOURCE_PACK_HASH_LEN)?;
+        let required = r.read_bool()?;
+        let has_prompt = r.read_bool()?;
+        let prompt = if has_prompt {
+            let mut budget = NbtBudget::default();
+            let value = decode_nbt_value(&mut r, &mut budget)?;
+            value.validate_text_component_envelope()?;
+            Some(value)
+        } else {
+            None
+        };
+        r.finish()?;
+        Ok(Self {
+            id,
+            url,
+            hash,
+            required,
+            prompt,
+        })
+    }
+
+    pub fn encode(&self, limits: ResourceSemanticsLimits) -> Result<Vec<u8>> {
+        limits.validate()?;
+        if self.hash.len() > MAX_RESOURCE_PACK_HASH_LEN {
+            return Err(Error::Limit("resource pack hash"));
+        }
+        let mut w = ComponentWireWriter::new(limits.max_packet_bytes);
+        w.write_slice(&self.id)?;
+        w.write_string(&self.url, limits.max_resource_pack_url_bytes)?;
+        w.write_string(&self.hash, MAX_RESOURCE_PACK_HASH_LEN)?;
+        w.write_bool(self.required)?;
+        match &self.prompt {
+            Some(value) => {
+                value.validate_text_component_envelope()?;
+                w.write_bool(true)?;
+                let mut budget = NbtBudget::default();
+                encode_nbt_value(value, &mut w, &mut budget)?;
+            }
+            None => {
+                w.write_bool(false)?;
+            }
+        }
+        Ok(w.finish())
+    }
+}
+
+/// MC 1.21.1 `ClientboundResourcePackPopPacket` (`minecraft:resource_pack_pop`,
+/// configuration and play).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePackPopPacket {
+    pub id: Option<[u8; 16]>,
+}
+
+impl ResourcePackPopPacket {
+    pub fn decode(bytes: &[u8], limits: ResourceSemanticsLimits) -> Result<Self> {
+        limits.validate()?;
+        let mut r = ComponentWireReader::with_max_bytes(bytes, limits.max_packet_bytes)?;
+        let present = r.read_bool()?;
+        let id = if present {
+            Some(r.read_exact::<16>()?)
+        } else {
+            None
+        };
+        r.finish()?;
+        Ok(Self { id })
+    }
+
+    pub fn encode(&self, limits: ResourceSemanticsLimits) -> Result<Vec<u8>> {
+        limits.validate()?;
+        let mut w = ComponentWireWriter::new(limits.max_packet_bytes);
+        match self.id {
+            Some(id) => {
+                w.write_bool(true)?;
+                w.write_slice(&id)?;
+            }
+            None => {
+                w.write_bool(false)?;
+            }
+        }
+        Ok(w.finish())
+    }
+}
+
+/// Exact MC 1.21.1 `ServerboundResourcePackPacket.Action` ordinals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(i32)]
+pub enum ResourcePackAction {
+    SuccessfullyLoaded = 0,
+    Declined = 1,
+    FailedDownload = 2,
+    Accepted = 3,
+    Downloaded = 4,
+    InvalidUrl = 5,
+    FailedReload = 6,
+    Discarded = 7,
+}
+
+impl ResourcePackAction {
+    pub fn from_ordinal(ordinal: i32) -> Result<Self> {
+        match ordinal {
+            0 => Ok(Self::SuccessfullyLoaded),
+            1 => Ok(Self::Declined),
+            2 => Ok(Self::FailedDownload),
+            3 => Ok(Self::Accepted),
+            4 => Ok(Self::Downloaded),
+            5 => Ok(Self::InvalidUrl),
+            6 => Ok(Self::FailedReload),
+            7 => Ok(Self::Discarded),
+            _ => Err(Error::Invalid("resource pack action ordinal")),
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Accepted | Self::Downloaded)
+    }
+}
+
+/// MC 1.21.1 `ServerboundResourcePackPacket` (`minecraft:resource_pack`,
+/// configuration and play).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourcePackResponsePacket {
+    pub id: [u8; 16],
+    pub action: ResourcePackAction,
+}
+
+impl ResourcePackResponsePacket {
+    pub fn decode(bytes: &[u8], limits: ResourceSemanticsLimits) -> Result<Self> {
+        limits.validate()?;
+        let mut r = ComponentWireReader::with_max_bytes(bytes, limits.max_packet_bytes)?;
+        let id = r.read_exact::<16>()?;
+        let action = ResourcePackAction::from_ordinal(r.read_varint()?)?;
+        r.finish()?;
+        Ok(Self { id, action })
+    }
+
+    pub fn encode(&self, limits: ResourceSemanticsLimits) -> Result<Vec<u8>> {
+        limits.validate()?;
+        let mut w = ComponentWireWriter::new(limits.max_packet_bytes);
+        w.write_slice(&self.id)?;
+        w.write_varint(self.action as i32)?;
+        Ok(w.finish())
+    }
+}
+
+// ============================================================================
+// Pack format and overlay metadata
+// ============================================================================
+
+/// Kind of Minecraft pack (`pack.mcmeta`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PackKind {
+    DataPack,
+    ResourcePack,
+}
+
+impl PackKind {
+    pub const fn expected_format_1_21_1(self) -> u32 {
+        match self {
+            Self::DataPack => DATA_PACK_FORMAT_1_21_1,
+            Self::ResourcePack => RESOURCE_PACK_FORMAT_1_21_1,
+        }
+    }
+}
+
+/// Inclusive pack format compatibility range (`supported_formats` / overlay `formats`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackFormatRange {
+    pub min_inclusive: u32,
+    pub max_inclusive: u32,
+}
+
+impl PackFormatRange {
+    pub fn single(format: u32) -> Result<Self> {
+        let range = Self {
+            min_inclusive: format,
+            max_inclusive: format,
+        };
+        range.validate()?;
+        Ok(range)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.min_inclusive == 0 || self.max_inclusive == 0 {
+            return Err(Error::Invalid("pack format must be positive"));
+        }
+        if self.min_inclusive > self.max_inclusive {
+            return Err(Error::Invalid("pack format range inverted"));
+        }
+        Ok(())
+    }
+
+    pub const fn contains(&self, format: u32) -> bool {
+        format >= self.min_inclusive && format <= self.max_inclusive
+    }
+}
+
+/// One overlay entry in `pack.mcmeta`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackOverlaySpec {
+    pub directory: String,
+    pub formats: PackFormatRange,
+    pub is_neoforge_overlay: bool,
+}
+
+impl PackOverlaySpec {
+    pub fn validate(&self) -> Result<()> {
+        validate_overlay_dir(&self.directory)?;
+        self.formats.validate()
+    }
+
+    pub fn is_active_for_1_21_1(&self, kind: PackKind) -> bool {
+        self.formats.contains(kind.expected_format_1_21_1())
+    }
+}
+
+/// Structured `pack.mcmeta` descriptor validated for MC 1.21.1 (`48` / `34`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackMetadata {
+    pub kind: PackKind,
+    pub pack_format: u32,
+    pub supported_formats: Option<PackFormatRange>,
+    pub overlays: Vec<PackOverlaySpec>,
+}
+
+impl PackMetadata {
+    /// Validate syntax, overlay invariants, and MC 1.21.1 format compatibility.
+    pub fn validate_for_1_21_1(&self, limits: &ResourceSemanticsLimits) -> Result<()> {
+        if self.pack_format == 0 {
+            return Err(Error::Invalid("pack_format must be positive"));
+        }
+        if self.overlays.len() > limits.max_resource_pack_overlays {
+            return Err(Error::Limit("pack overlays"));
+        }
+        let expected = self.kind.expected_format_1_21_1();
+        if let Some(range) = self.supported_formats {
+            range.validate()?;
+            if !range.contains(self.pack_format) {
+                return Err(Error::Invalid(
+                    "pack_format outside declared supported_formats",
+                ));
+            }
+            if !range.contains(expected) {
+                return Err(Error::Invalid(
+                    "pack supported_formats excludes MC 1.21.1 format",
+                ));
+            }
+        } else if self.pack_format != expected {
+            return Err(Error::Invalid("pack_format does not match MC 1.21.1"));
+        }
+
+        let mut seen_dirs = BTreeSet::new();
+        for overlay in &self.overlays {
+            overlay.validate()?;
+            if !seen_dirs.insert(overlay.directory.as_str()) {
+                return Err(Error::Duplicate(format!(
+                    "pack overlay {}",
+                    overlay.directory
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn active_overlay_dirs_for_1_21_1(&self) -> BTreeSet<&str> {
+        self.overlays
+            .iter()
+            .filter(|o| o.is_active_for_1_21_1(self.kind))
+            .map(|o| o.directory.as_str())
+            .collect()
+    }
+}
+
+// ============================================================================
+// Semantic domains, host attestation, and anti-forgery inventory
+// ============================================================================
+
+/// Semantic domain inside a datapack (`data/<namespace>/...`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DatapackSemanticDomain {
+    SyncedRegistryData(Id),
+    Tags(Id),
+    Recipes,
+    NeoForgeDataMaps(Id),
+    NeoForgeLoadConditions,
+    LootTables,
+    Advancements,
+    LootModifiersAndPredicates,
+    Worldgen,
+    Functions,
+    NeoForgeBiomeModifiers,
+    NeoForgeStructureModifiers,
+    Custom(Id),
+}
+
+impl DatapackSemanticDomain {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::SyncedRegistryData(_) => 1,
+            Self::Tags(_) => 2,
+            Self::Recipes => 3,
+            Self::NeoForgeDataMaps(_) => 4,
+            Self::NeoForgeLoadConditions => 5,
+            Self::LootTables => 6,
+            Self::Advancements => 7,
+            Self::LootModifiersAndPredicates => 8,
+            Self::Worldgen => 9,
+            Self::Functions => 10,
+            Self::NeoForgeBiomeModifiers => 11,
+            Self::NeoForgeStructureModifiers => 12,
+            Self::Custom(_) => 13,
+        }
+    }
+
+    fn id_str(&self) -> &str {
+        match self {
+            Self::SyncedRegistryData(id)
+            | Self::Tags(id)
+            | Self::NeoForgeDataMaps(id)
+            | Self::Custom(id) => id.as_str(),
+            _ => "",
+        }
+    }
+}
+
+/// Semantic domain inside a resource pack (`assets/<namespace>/...`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResourceAssetDomain {
+    Textures,
+    BlockstateDefinitions,
+    Models,
+    LanguageFiles,
+    Sounds,
+    Atlases,
+    Fonts,
+    CoreShaders,
+    PostEffectShaders,
+    Particles,
+    Texts,
+    PackOverlays,
+    NeoForgeCustomModelLoader(Id),
+    Custom(Id),
+}
+
+impl ResourceAssetDomain {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::Textures => 1,
+            Self::BlockstateDefinitions => 2,
+            Self::Models => 3,
+            Self::LanguageFiles => 4,
+            Self::Sounds => 5,
+            Self::Atlases => 6,
+            Self::Fonts => 7,
+            Self::CoreShaders => 8,
+            Self::PostEffectShaders => 9,
+            Self::Particles => 10,
+            Self::Texts => 11,
+            Self::PackOverlays => 12,
+            Self::NeoForgeCustomModelLoader(_) => 13,
+            Self::Custom(_) => 14,
+        }
+    }
+
+    fn id_str(&self) -> &str {
+        match self {
+            Self::NeoForgeCustomModelLoader(id) | Self::Custom(id) => id.as_str(),
+            _ => "",
+        }
+    }
+}
+
+/// Host attestation proving a semantic domain is genuinely implemented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImplementedDomainProof {
+    pub semantic_fingerprint: u64,
+    pub audit_tag: String,
+}
+
+impl ImplementedDomainProof {
+    pub fn new(semantic_fingerprint: u64, audit_tag: impl Into<String>) -> Result<Self> {
+        let audit_tag = audit_tag.into();
+        if semantic_fingerprint == 0 {
+            return Err(Error::Invalid("domain proof semantic_fingerprint is zero"));
+        }
+        validate_ascii_token(&audit_tag, MAX_AUDIT_TAG_BYTES, "domain proof audit tag")?;
+        Ok(Self {
+            semantic_fingerprint,
+            audit_tag,
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.semantic_fingerprint == 0 {
+            return Err(Error::Invalid("domain proof semantic_fingerprint is zero"));
+        }
+        validate_ascii_token(
+            &self.audit_tag,
+            MAX_AUDIT_TAG_BYTES,
+            "domain proof audit tag",
+        )
+    }
+}
+
+/// One local registry entry supplied by a host-certified known pack to resolve
+/// omitted (`data: None`) entries in `minecraft:registry_data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPackRegistryEntry {
+    pub registry: Id,
+    pub entry_id: Id,
+    pub data: ItemNbt,
+    pub semantic_fingerprint: u64,
+    pub audit_tag: String,
+}
+
+impl LocalPackRegistryEntry {
+    pub fn new(
+        registry: Id,
+        entry_id: Id,
+        data: ItemNbt,
+        semantic_fingerprint: u64,
+        audit_tag: impl Into<String>,
+    ) -> Result<Self> {
+        let entry = Self {
+            registry,
+            entry_id,
+            data,
+            semantic_fingerprint,
+            audit_tag: audit_tag.into(),
+        };
+        entry.validate()?;
+        Ok(entry)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !matches!(self.data, ItemNbt::Compound(_)) {
+            return Err(Error::Invalid(
+                "local pack registry entry must be an NBT compound",
+            ));
+        }
+        if self.semantic_fingerprint == 0 {
+            return Err(Error::Invalid(
+                "local pack registry entry semantic_fingerprint is zero",
+            ));
+        }
+        validate_ascii_token(
+            &self.audit_tag,
+            MAX_AUDIT_TAG_BYTES,
+            "local pack registry entry audit tag",
+        )?;
+        Ok(())
+    }
+}
+
+fn hash_bytes_len_prefixed(hasher: &mut Sha256Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
+}
+
+fn hash_datapack_domain(hasher: &mut Sha256Hasher, domain: &DatapackSemanticDomain) {
+    hasher.update(&[domain.tag()]);
+    hash_bytes_len_prefixed(hasher, domain.id_str().as_bytes());
+}
+
+fn hash_resource_domain(hasher: &mut Sha256Hasher, domain: &ResourceAssetDomain) {
+    hasher.update(&[domain.tag()]);
+    hash_bytes_len_prefixed(hasher, domain.id_str().as_bytes());
+}
+
+fn hash_item_nbt(hasher: &mut Sha256Hasher, nbt: &ItemNbt) {
+    hasher.update(&[nbt.tag_type()]);
+    match nbt {
+        ItemNbt::Byte(v) => hasher.update(&[*v as u8]),
+        ItemNbt::Short(v) => hasher.update(&v.to_be_bytes()),
+        ItemNbt::Int(v) => hasher.update(&v.to_be_bytes()),
+        ItemNbt::Long(v) => hasher.update(&v.to_be_bytes()),
+        ItemNbt::FloatBits(v) => hasher.update(&v.to_be_bytes()),
+        ItemNbt::DoubleBits(v) => hasher.update(&v.to_be_bytes()),
+        ItemNbt::ByteArray(vals) => {
+            hasher.update(&(vals.len() as u64).to_be_bytes());
+            for &v in vals {
+                hasher.update(&[v as u8]);
+            }
+        }
+        ItemNbt::String(s) => hash_bytes_len_prefixed(hasher, s.modified_utf8()),
+        ItemNbt::List {
+            element_type,
+            values,
+        } => {
+            hasher.update(&[*element_type]);
+            hasher.update(&(values.len() as u64).to_be_bytes());
+            for v in values {
+                hash_item_nbt(hasher, v);
+            }
+        }
+        ItemNbt::Compound(entries) => {
+            hasher.update(&(entries.len() as u64).to_be_bytes());
+            for (k, v) in entries {
+                hash_bytes_len_prefixed(hasher, k.modified_utf8());
+                hash_item_nbt(hasher, v);
+            }
+        }
+        ItemNbt::IntArray(vals) => {
+            hasher.update(&(vals.len() as u64).to_be_bytes());
+            for &v in vals {
+                hasher.update(&v.to_be_bytes());
+            }
+        }
+        ItemNbt::LongArray(vals) => {
+            hasher.update(&(vals.len() as u64).to_be_bytes());
+            for &v in vals {
+                hasher.update(&v.to_be_bytes());
+            }
+        }
+    }
+}
+
+/// Host-certified known datapack backed by explicit semantic domains and
+/// non-zero archive digest provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertifiedKnownPack {
+    pub known_pack: KnownPack,
+    pub metadata: PackMetadata,
+    pub archive_sha256: Sha256Digest,
+    pub contained_domains: BTreeSet<DatapackSemanticDomain>,
+    pub overlay_domains: BTreeMap<String, BTreeSet<DatapackSemanticDomain>>,
+    pub local_registry_entries: BTreeMap<Id, BTreeMap<Id, LocalPackRegistryEntry>>,
+    pub content_dependencies: BTreeSet<ContentDependency>,
+}
+
+impl CertifiedKnownPack {
+    /// Deterministic SHA-256 digest binding pack identity, metadata, archive
+    /// digest, semantic domains, overlay domains, content dependencies, and
+    /// local registry entries.
+    pub fn semantic_digest(&self) -> Sha256Digest {
+        let mut h = Sha256Hasher::new();
+        hash_bytes_len_prefixed(&mut h, b"horizon:certified_known_pack:v1");
+        hash_bytes_len_prefixed(&mut h, self.known_pack.namespace.as_bytes());
+        hash_bytes_len_prefixed(&mut h, self.known_pack.id.as_bytes());
+        hash_bytes_len_prefixed(&mut h, self.known_pack.version.as_bytes());
+        h.update(&self.metadata.pack_format.to_be_bytes());
+        match self.metadata.supported_formats {
+            Some(r) => {
+                h.update(&[1]);
+                h.update(&r.min_inclusive.to_be_bytes());
+                h.update(&r.max_inclusive.to_be_bytes());
+            }
+            None => h.update(&[0]),
+        }
+        h.update(&(self.metadata.overlays.len() as u64).to_be_bytes());
+        for ov in &self.metadata.overlays {
+            hash_bytes_len_prefixed(&mut h, ov.directory.as_bytes());
+            h.update(&ov.formats.min_inclusive.to_be_bytes());
+            h.update(&ov.formats.max_inclusive.to_be_bytes());
+            h.update(&[u8::from(ov.is_neoforge_overlay)]);
+        }
+        h.update(self.archive_sha256.as_bytes());
+        h.update(&(self.contained_domains.len() as u64).to_be_bytes());
+        for domain in &self.contained_domains {
+            hash_datapack_domain(&mut h, domain);
+        }
+        h.update(&(self.overlay_domains.len() as u64).to_be_bytes());
+        for (dir, domains) in &self.overlay_domains {
+            hash_bytes_len_prefixed(&mut h, dir.as_bytes());
+            h.update(&(domains.len() as u64).to_be_bytes());
+            for domain in domains {
+                hash_datapack_domain(&mut h, domain);
+            }
+        }
+        h.update(&(self.content_dependencies.len() as u64).to_be_bytes());
+        for dep in &self.content_dependencies {
+            hash_bytes_len_prefixed(&mut h, dep.registry.as_str().as_bytes());
+            hash_bytes_len_prefixed(&mut h, dep.entry.as_str().as_bytes());
+        }
+        h.update(&(self.local_registry_entries.len() as u64).to_be_bytes());
+        for (reg, entries) in &self.local_registry_entries {
+            hash_bytes_len_prefixed(&mut h, reg.as_str().as_bytes());
+            h.update(&(entries.len() as u64).to_be_bytes());
+            for (entry_id, entry) in entries {
+                hash_bytes_len_prefixed(&mut h, entry_id.as_str().as_bytes());
+                h.update(&entry.semantic_fingerprint.to_be_bytes());
+                hash_bytes_len_prefixed(&mut h, entry.audit_tag.as_bytes());
+                hash_item_nbt(&mut h, &entry.data);
+            }
+        }
+        Sha256Digest::from_bytes(h.finalize())
+    }
+}
+
+/// Explicit reason a host cannot attest resource/datapack semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceSemanticsUnavailableReason {
+    HostNotInitialized,
+    ProfileUnverified,
+    LifetimeRotated,
+    HashOnlyWithoutSemanticAudit,
+    MissingContentTransactionBinding,
+}
+
+/// Explicit host inventory state. Never defaults to empty or pass-through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceSemanticsInventoryState {
+    Unavailable(ResourceSemanticsUnavailableReason),
+    Known(Box<HostResourceSemanticsInventory>),
+}
+
+/// Host-owned, lifetime-bound semantic inventory for known packs, dynamic
+/// registries, and resource packs. Deliberately has no `Default`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostResourceSemanticsInventory {
+    lifetime: ContentLifetime,
+    limits: ResourceSemanticsLimits,
+    implemented_datapack_domains: BTreeMap<DatapackSemanticDomain, ImplementedDomainProof>,
+    implemented_resource_domains: BTreeMap<ResourceAssetDomain, ImplementedDomainProof>,
+    supported_dynamic_registries: BTreeSet<Id>,
+    required_content_registries: BTreeSet<Id>,
+    certified_known_packs: BTreeMap<KnownPack, CertifiedKnownPack>,
+}
+
+impl HostResourceSemanticsInventory {
+    /// Construct a non-empty semantic inventory. Rejects implicitly empty
+    /// inventories (use [`Self::known_empty`] explicitly), zero hashes,
+    /// unimplemented root or active-overlay domains, and mismatched local
+    /// registry entries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        lifetime: ContentLifetime,
+        limits: ResourceSemanticsLimits,
+        implemented_datapack_domains: BTreeMap<DatapackSemanticDomain, ImplementedDomainProof>,
+        implemented_resource_domains: BTreeMap<ResourceAssetDomain, ImplementedDomainProof>,
+        supported_dynamic_registries: BTreeSet<Id>,
+        required_content_registries: BTreeSet<Id>,
+        certified_known_packs: Vec<CertifiedKnownPack>,
+    ) -> Result<Self> {
+        limits.validate()?;
+        if implemented_datapack_domains.is_empty()
+            && implemented_resource_domains.is_empty()
+            && supported_dynamic_registries.is_empty()
+            && required_content_registries.is_empty()
+            && certified_known_packs.is_empty()
+        {
+            return Err(Error::Invalid(
+                "resource semantics inventory cannot be implicitly empty; use known_empty explicitly",
+            ));
+        }
+        if implemented_datapack_domains.len() > limits.max_domain_claims
+            || implemented_resource_domains.len() > limits.max_domain_claims
+        {
+            return Err(Error::Limit("resource semantics domain claims"));
+        }
+        if supported_dynamic_registries.len() > limits.max_pack_local_registries {
+            return Err(Error::Limit("supported dynamic registries"));
+        }
+        if certified_known_packs.len() > limits.max_known_packs {
+            return Err(Error::Limit("certified known packs"));
+        }
+
+        for proof in implemented_datapack_domains.values() {
+            proof.validate()?;
+        }
+        for proof in implemented_resource_domains.values() {
+            proof.validate()?;
+        }
+
+        for reg in &supported_dynamic_registries {
+            if !implemented_datapack_domains
+                .contains_key(&DatapackSemanticDomain::SyncedRegistryData(reg.clone()))
+            {
+                return Err(Error::Missing(format!(
+                    "dynamic registry {reg} lacks SyncedRegistryData domain attestation"
+                )));
+            }
+        }
+
+        let mut packs = BTreeMap::new();
+        for pack in certified_known_packs {
+            pack.known_pack.validate()?;
+            if pack.metadata.kind != PackKind::DataPack {
+                return Err(Error::Invalid("certified known pack must be a DataPack"));
+            }
+            pack.metadata.validate_for_1_21_1(&limits)?;
+            if pack.archive_sha256.is_zero() {
+                return Err(Error::Invalid(
+                    "certified known pack archive_sha256 must be non-zero",
+                ));
+            }
+            if pack.contained_domains.is_empty() {
+                return Err(Error::Invalid(
+                    "certified known pack must declare at least one semantic domain",
+                ));
+            }
+            if pack.contained_domains.len() > limits.max_domain_claims {
+                return Err(Error::Limit("known pack contained domains"));
+            }
+            for domain in &pack.contained_domains {
+                if !implemented_datapack_domains.contains_key(domain) {
+                    return Err(Error::UnsupportedTask(format!(
+                        "known pack {} requires unimplemented domain {:?}",
+                        pack.known_pack, domain
+                    )));
+                }
+            }
+            let declared_overlays: BTreeSet<&str> = pack
+                .metadata
+                .overlays
+                .iter()
+                .map(|o| o.directory.as_str())
+                .collect();
+            let active_overlays = pack.metadata.active_overlay_dirs_for_1_21_1();
+            for (dir, domains) in &pack.overlay_domains {
+                if !declared_overlays.contains(dir.as_str()) {
+                    return Err(Error::Invalid(
+                        "known pack overlay_domains references undeclared overlay",
+                    ));
+                }
+                if domains.len() > limits.max_domain_claims {
+                    return Err(Error::Limit("known pack overlay domains"));
+                }
+                if active_overlays.contains(dir.as_str()) {
+                    for domain in domains {
+                        if !implemented_datapack_domains.contains_key(domain) {
+                            return Err(Error::UnsupportedTask(format!(
+                                "known pack {} active overlay {dir} requires unimplemented domain {:?}",
+                                pack.known_pack, domain
+                            )));
+                        }
+                    }
+                }
+            }
+
+            if pack.local_registry_entries.len() > limits.max_pack_local_registries {
+                return Err(Error::Limit("known pack local registries"));
+            }
+            let mut total_entries = 0usize;
+            for (reg, entries) in &pack.local_registry_entries {
+                if !supported_dynamic_registries.contains(reg) {
+                    return Err(Error::Invalid(
+                        "known pack local registry is not in supported_dynamic_registries",
+                    ));
+                }
+                if !pack
+                    .contained_domains
+                    .contains(&DatapackSemanticDomain::SyncedRegistryData(reg.clone()))
+                {
+                    return Err(Error::Invalid(
+                        "known pack local registry missing from contained_domains",
+                    ));
+                }
+                if entries.len() > limits.max_pack_local_entries_per_registry {
+                    return Err(Error::Limit("known pack local entries per registry"));
+                }
+                total_entries = bounded_add(
+                    total_entries,
+                    entries.len(),
+                    limits.max_pack_total_local_entries,
+                    "known pack total local entries",
+                )?;
+                for (entry_key, entry) in entries {
+                    if &entry.registry != reg || &entry.entry_id != entry_key {
+                        return Err(Error::Invalid("known pack local entry key mismatch"));
+                    }
+                    entry.validate()?;
+                }
+            }
+
+            let key = pack.known_pack.clone();
+            if packs.insert(key.clone(), pack).is_some() {
+                return Err(Error::Duplicate(format!("certified known pack {key}")));
+            }
+        }
+
+        Ok(Self {
+            lifetime,
+            limits,
+            implemented_datapack_domains,
+            implemented_resource_domains,
+            supported_dynamic_registries,
+            required_content_registries,
+            certified_known_packs: packs,
+        })
+    }
+
+    /// Explicitly construct a known-empty inventory claiming zero known packs,
+    /// zero dynamic registries, and zero resource-pack asset domains.
+    pub fn known_empty(lifetime: ContentLifetime, limits: ResourceSemanticsLimits) -> Result<Self> {
+        limits.validate()?;
+        Ok(Self {
+            lifetime,
+            limits,
+            implemented_datapack_domains: BTreeMap::new(),
+            implemented_resource_domains: BTreeMap::new(),
+            supported_dynamic_registries: BTreeSet::new(),
+            required_content_registries: BTreeSet::new(),
+            certified_known_packs: BTreeMap::new(),
+        })
+    }
+
+    pub fn lifetime(&self) -> &ContentLifetime {
+        &self.lifetime
+    }
+
+    pub fn limits(&self) -> ResourceSemanticsLimits {
+        self.limits
+    }
+
+    pub fn implemented_datapack_domains(
+        &self,
+    ) -> &BTreeMap<DatapackSemanticDomain, ImplementedDomainProof> {
+        &self.implemented_datapack_domains
+    }
+
+    pub fn implemented_resource_domains(
+        &self,
+    ) -> &BTreeMap<ResourceAssetDomain, ImplementedDomainProof> {
+        &self.implemented_resource_domains
+    }
+
+    pub fn supported_dynamic_registries(&self) -> &BTreeSet<Id> {
+        &self.supported_dynamic_registries
+    }
+
+    pub fn required_content_registries(&self) -> &BTreeSet<Id> {
+        &self.required_content_registries
+    }
+
+    pub fn certified_known_packs(&self) -> &BTreeMap<KnownPack, CertifiedKnownPack> {
+        &self.certified_known_packs
+    }
+}
+
+// ============================================================================
+// Resource-pack archive descriptor and semantic validators
+// ============================================================================
+
+/// One asset entry inside a downloaded resource-pack archive descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePackAsset {
+    pub path: String,
+    pub overlay_dir: Option<String>,
+    pub domain: ResourceAssetDomain,
+    pub content_sha256: Sha256Digest,
+    pub content_references: BTreeSet<ContentDependency>,
+    pub semantic_fingerprint: u64,
+}
+
+impl ResourcePackAsset {
+    pub fn validate(&self) -> Result<()> {
+        validate_safe_relative_path(&self.path, MAX_ASSET_PATH_BYTES, "resource pack asset path")?;
+        if let Some(dir) = &self.overlay_dir {
+            validate_overlay_dir(dir)?;
+        }
+        if self.content_sha256.is_zero() {
+            return Err(Error::Invalid("resource pack asset sha256 is zero"));
+        }
+        if self.semantic_fingerprint == 0 {
+            return Err(Error::Invalid(
+                "resource pack asset semantic_fingerprint is zero",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Verified/downloaded resource-pack archive descriptor passed into semantic verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePackArchive {
+    pub raw_archive_bytes: Vec<u8>,
+    pub metadata: PackMetadata,
+    pub assets: Vec<ResourcePackAsset>,
+}
+
+impl ResourcePackArchive {
+    pub fn validate_shape(&self, limits: &ResourceSemanticsLimits) -> Result<()> {
+        if self.raw_archive_bytes.is_empty() {
+            return Err(Error::Invalid("empty resource pack archive"));
+        }
+        if self.raw_archive_bytes.len() > limits.max_resource_pack_archive_bytes {
+            return Err(Error::Limit("resource pack archive bytes"));
+        }
+        if self.assets.len() > limits.max_resource_pack_assets {
+            return Err(Error::Limit("resource pack assets"));
+        }
+        if self.metadata.kind != PackKind::ResourcePack {
+            return Err(Error::Invalid("archive metadata must be ResourcePack"));
+        }
+        self.metadata.validate_for_1_21_1(limits)?;
+
+        let declared_overlays: BTreeSet<&str> = self
+            .metadata
+            .overlays
+            .iter()
+            .map(|o| o.directory.as_str())
+            .collect();
+        let mut seen = BTreeSet::new();
+        for asset in &self.assets {
+            asset.validate()?;
+            if let Some(dir) = &asset.overlay_dir {
+                if !declared_overlays.contains(dir.as_str()) {
+                    return Err(Error::Invalid(
+                        "resource pack asset references undeclared overlay",
+                    ));
+                }
+            }
+            let key = (asset.overlay_dir.as_deref(), asset.path.as_str());
+            if !seen.insert(key) {
+                return Err(Error::Duplicate(format!(
+                    "resource pack asset {}",
+                    asset.path
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn semantic_digest(&self, sha1: Sha1Digest, sha256: Sha256Digest) -> Sha256Digest {
+        let mut h = Sha256Hasher::new();
+        hash_bytes_len_prefixed(&mut h, b"horizon:verified_resource_pack:v1");
+        h.update(sha1.as_bytes());
+        h.update(sha256.as_bytes());
+        h.update(&self.metadata.pack_format.to_be_bytes());
+        let mut sorted_assets: Vec<&ResourcePackAsset> = self.assets.iter().collect();
+        sorted_assets.sort_by(|a, b| {
+            (a.overlay_dir.as_deref(), a.path.as_str())
+                .cmp(&(b.overlay_dir.as_deref(), b.path.as_str()))
+        });
+        h.update(&(sorted_assets.len() as u64).to_be_bytes());
+        for asset in sorted_assets {
+            match asset.overlay_dir.as_deref() {
+                Some(dir) => {
+                    h.update(&[1]);
+                    hash_bytes_len_prefixed(&mut h, dir.as_bytes());
+                }
+                None => h.update(&[0]),
+            }
+            hash_bytes_len_prefixed(&mut h, asset.path.as_bytes());
+            hash_resource_domain(&mut h, &asset.domain);
+            h.update(asset.content_sha256.as_bytes());
+            h.update(&asset.semantic_fingerprint.to_be_bytes());
+            h.update(&(asset.content_references.len() as u64).to_be_bytes());
+            for dep in &asset.content_references {
+                hash_bytes_len_prefixed(&mut h, dep.registry.as_str().as_bytes());
+                hash_bytes_len_prefixed(&mut h, dep.entry.as_str().as_bytes());
+            }
+        }
+        Sha256Digest::from_bytes(h.finalize())
+    }
+}
+
+/// Origin of a resolved dynamic registry entry inside `minecraft:registry_data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedDatapackEntrySource {
+    NetworkInline,
+    KnownPack {
+        known_pack: KnownPack,
+        archive_sha256: Sha256Digest,
+        semantic_fingerprint: u64,
+    },
+}
+
+/// Optional host-supplied semantic validator for `minecraft:registry_data` entries.
+pub trait DatapackEntrySemanticValidator: Send + Sync {
+    fn validate_entry(
+        &self,
+        registry: &Id,
+        entry_id: &Id,
+        data: &ItemNbt,
+        source: &ResolvedDatapackEntrySource,
+    ) -> Result<()>;
+}
+
+/// Optional host-supplied semantic validator for downloaded resource packs.
+pub trait ResourcePackSemanticValidator: Send + Sync {
+    fn validate_pack(
+        &self,
+        pack_id: [u8; 16],
+        archive: &ResourcePackArchive,
+        snapshot: Option<&PublishedContentSnapshot>,
+    ) -> Result<()>;
+}
+
+/// Specific reason a resource pack was rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourcePackRejectionReason {
+    InventoryUnavailable,
+    InvalidUrl,
+    MalformedHash,
+    UnhashedPackRefused,
+    DownloadHashMismatch,
+    UnsupportedPackFormat,
+    UnsupportedOverlay,
+    UnsupportedResourceDomain(ResourceAssetDomain),
+    MissingContentReference(ContentDependency),
+    CustomSemanticValidationFailed(String),
+    HostApplyFailed(String),
+}
+
+// ============================================================================
+// Published state, transactional consumer trait, and concrete endpoint
+// ============================================================================
+
+/// One resolved dynamic registry entry ready for publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDynamicRegistryEntry {
+    pub id: Id,
+    pub data: ItemNbt,
+    pub source: ResolvedDatapackEntrySource,
+}
+
+/// One resolved dynamic registry from `minecraft:registry_data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDynamicRegistry {
+    pub registry: Id,
+    pub entries: BTreeMap<Id, ResolvedDynamicRegistryEntry>,
+}
+
+/// Atomically published datapack & dynamic registry state for one epoch.
+#[derive(Debug, Clone)]
+pub struct PublishedDatapackState {
+    pub epoch: u64,
+    pub lifetime: ContentLifetime,
+    pub claimed_known_packs: Vec<KnownPack>,
+    pub registries: BTreeMap<Id, ResolvedDynamicRegistry>,
+    pub semantic_digest: Sha256Digest,
+    pub content_snapshot: Option<PublishedContentSnapshot>,
+}
+
+impl PublishedDatapackState {
+    pub fn is_valid_for(&self, epoch: u64, lifetime: &ContentLifetime) -> bool {
+        self.epoch == epoch
+            && &self.lifetime == lifetime
+            && self
+                .content_snapshot
+                .as_ref()
+                .is_none_or(|s| !s.is_revoked() && s.epoch() == epoch && s.lifetime() == lifetime)
+    }
+}
+
+/// Atomically published, semantically verified resource pack.
+#[derive(Debug, Clone)]
+pub struct VerifiedResourcePack {
+    pub id: [u8; 16],
+    pub url: String,
+    pub sha1: Sha1Digest,
+    pub sha256: Sha256Digest,
+    pub semantic_digest: Sha256Digest,
+    pub applied_domains: BTreeSet<ResourceAssetDomain>,
+    pub required: bool,
+    pub epoch: u64,
+    pub lifetime: ContentLifetime,
+    pub content_publication_id: Option<u64>,
+    pub content_snapshot: Option<PublishedContentSnapshot>,
+}
+
+impl VerifiedResourcePack {
+    pub fn is_valid_for(&self, epoch: u64, lifetime: &ContentLifetime) -> bool {
+        self.epoch == epoch
+            && &self.lifetime == lifetime
+            && self
+                .content_snapshot
+                .as_ref()
+                .is_none_or(|s| !s.is_revoked() && s.epoch() == epoch && s.lifetime() == lifetime)
+    }
+}
+
+/// Transactional host consumer receiving two-phase datapack and resource-pack commits.
+///
+/// Rollback and revoke hooks MUST NOT panic (they run in `Drop` guards during unwind).
+pub trait ResourceSemanticsConsumer {
+    fn stage_datapack_state(&mut self, epoch: u64, state: &PublishedDatapackState) -> Result<()>;
+    fn activate_datapack_state(&mut self, epoch: u64) -> Result<()>;
+    fn rollback_datapack_state(&mut self, epoch: u64);
+
+    fn stage_resource_pack(&mut self, epoch: u64, pack: &VerifiedResourcePack) -> Result<()>;
+    fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()>;
+    fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]);
+    fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>);
+
+    fn revoke_epoch(&mut self, epoch: u64);
+    fn verify_clean_state(&self) -> Result<()>;
+}
+
+/// Concrete in-memory transactional consumer for Step 24.
+#[derive(Debug, Default)]
+pub struct ResourceSemanticsEndpoint {
+    staged_datapack: Option<PublishedDatapackState>,
+    active_datapack: Option<PublishedDatapackState>,
+
+    staged_packs: BTreeMap<[u8; 16], VerifiedResourcePack>,
+    active_packs: BTreeMap<[u8; 16], VerifiedResourcePack>,
+}
+
+impl ResourceSemanticsEndpoint {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the active datapack state only if `(epoch, lifetime)` matches and
+    /// any bound Step 19 snapshot remains unrevoked.
+    pub fn active_datapack_state(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+    ) -> Option<&PublishedDatapackState> {
+        self.active_datapack
+            .as_ref()
+            .filter(|s| s.is_valid_for(epoch, lifetime))
+    }
+
+    /// Return all active verified resource packs matching `(epoch, lifetime)`
+    /// whose bound Step 19 snapshot (if any) remains unrevoked.
+    pub fn active_resource_packs(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+    ) -> Vec<&VerifiedResourcePack> {
+        self.active_packs
+            .values()
+            .filter(|p| p.is_valid_for(epoch, lifetime))
+            .collect()
+    }
+
+    /// Look up one resolved dynamic registry entry, failing closed on wrong
+    /// epoch/lifetime, missing entry, or revoked Step 19 content snapshot.
+    pub fn resolve_datapack_entry(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+        registry: &Id,
+        entry: &Id,
+    ) -> Result<&ResolvedDynamicRegistryEntry> {
+        let state = self
+            .active_datapack_state(epoch, lifetime)
+            .ok_or(Error::State("no valid published datapack state"))?;
+        let reg = state
+            .registries
+            .get(registry)
+            .ok_or_else(|| Error::Missing(format!("dynamic registry {registry}")))?;
+        reg.entries
+            .get(entry)
+            .ok_or_else(|| Error::Missing(format!("dynamic registry entry {registry}::{entry}")))
+    }
+}
+
+impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
+    fn stage_datapack_state(&mut self, epoch: u64, state: &PublishedDatapackState) -> Result<()> {
+        if epoch == 0 || state.epoch != epoch {
+            return Err(Error::State("staged datapack epoch mismatch"));
+        }
+        if self.staged_datapack.is_some() {
+            return Err(Error::State("datapack stage already in progress"));
+        }
+        self.staged_datapack = Some(state.clone());
+        Ok(())
+    }
+
+    fn activate_datapack_state(&mut self, epoch: u64) -> Result<()> {
+        match self.staged_datapack.as_ref() {
+            Some(s) if s.epoch == epoch => {}
+            _ => return Err(Error::State("no staged datapack state for epoch")),
+        }
+        let staged = self
+            .staged_datapack
+            .take()
+            .ok_or(Error::State("no staged datapack state"))?;
+        self.active_datapack = Some(staged);
+        Ok(())
+    }
+
+    fn rollback_datapack_state(&mut self, epoch: u64) {
+        if self
+            .staged_datapack
+            .as_ref()
+            .is_some_and(|s| s.epoch == epoch)
+        {
+            self.staged_datapack = None;
+        }
+        if self
+            .active_datapack
+            .as_ref()
+            .is_some_and(|s| s.epoch == epoch)
+        {
+            self.active_datapack = None;
+        }
+    }
+
+    fn stage_resource_pack(&mut self, epoch: u64, pack: &VerifiedResourcePack) -> Result<()> {
+        if epoch == 0 || pack.epoch != epoch {
+            return Err(Error::State("staged resource pack epoch mismatch"));
+        }
+        if self.staged_packs.contains_key(&pack.id) {
+            return Err(Error::State("resource pack stage already in progress"));
+        }
+        self.staged_packs.insert(pack.id, pack.clone());
+        Ok(())
+    }
+
+    fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
+        match self.staged_packs.get(&pack_id) {
+            Some(p) if p.epoch == epoch => {}
+            _ => return Err(Error::State("no staged resource pack for epoch")),
+        }
+        let staged = self
+            .staged_packs
+            .remove(&pack_id)
+            .ok_or(Error::State("no staged resource pack"))?;
+        self.active_packs.insert(pack_id, staged);
+        Ok(())
+    }
+
+    fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) {
+        if self
+            .staged_packs
+            .get(&pack_id)
+            .is_some_and(|p| p.epoch == epoch)
+        {
+            self.staged_packs.remove(&pack_id);
+        }
+        if self
+            .active_packs
+            .get(&pack_id)
+            .is_some_and(|p| p.epoch == epoch)
+        {
+            self.active_packs.remove(&pack_id);
+        }
+    }
+
+    fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+        match pack_id {
+            Some(id) => {
+                if self.staged_packs.get(&id).is_some_and(|p| p.epoch == epoch) {
+                    self.staged_packs.remove(&id);
+                }
+                if self.active_packs.get(&id).is_some_and(|p| p.epoch == epoch) {
+                    self.active_packs.remove(&id);
+                }
+            }
+            None => {
+                self.staged_packs.retain(|_, p| p.epoch != epoch);
+                self.active_packs.retain(|_, p| p.epoch != epoch);
+            }
+        }
+    }
+
+    fn revoke_epoch(&mut self, epoch: u64) {
+        if self
+            .staged_datapack
+            .as_ref()
+            .is_some_and(|s| s.epoch == epoch)
+        {
+            self.staged_datapack = None;
+        }
+        if self
+            .active_datapack
+            .as_ref()
+            .is_some_and(|s| s.epoch == epoch)
+        {
+            self.active_datapack = None;
+        }
+        self.pop_resource_pack(epoch, None);
+    }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        if self.staged_datapack.is_some()
+            || self.active_datapack.is_some()
+            || !self.staged_packs.is_empty()
+            || !self.active_packs.is_empty()
+        {
+            return Err(Error::State(
+                "resource semantics endpoint retains active or staged state",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Session outcomes, evidence, and rollback guards
+// ============================================================================
+
+/// Lifecycle state of [`ResourceSemanticsSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceSessionState {
+    Active,
+    Failed,
+    Closed,
+}
+
+/// Outcome of handling `minecraft:select_known_packs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownPacksSelectionOutcome {
+    pub claimed: Vec<KnownPack>,
+    pub skipped_uncertified: Vec<KnownPack>,
+    pub response: SelectKnownPacksPacket,
+    pub response_wire: Vec<u8>,
+}
+
+/// Summary of one accepted `minecraft:registry_data` packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRegistryDataSummary {
+    pub registry: Id,
+    pub total_entries: usize,
+    pub resolved_from_known_packs: usize,
+    pub inline_entries: usize,
+}
+
+/// Decision produced by `handle_resource_pack_push`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourcePackPushDecision {
+    Accepted {
+        id: [u8; 16],
+        required: bool,
+        expected_sha1: ResourcePackHash,
+        response: ResourcePackResponsePacket,
+    },
+    Rejected {
+        id: [u8; 16],
+        required: bool,
+        reason: ResourcePackRejectionReason,
+        response: ResourcePackResponsePacket,
+        epoch_poisoned: bool,
+    },
+}
+
+/// Outcome produced by `verify_and_apply_resource_pack`.
+#[derive(Debug, Clone)]
+pub enum ResourcePackApplyOutcome {
+    Applied {
+        pack: Box<VerifiedResourcePack>,
+        responses: Vec<ResourcePackResponsePacket>,
+    },
+    Rejected {
+        id: [u8; 16],
+        required: bool,
+        reason: ResourcePackRejectionReason,
+        responses: Vec<ResourcePackResponsePacket>,
+        epoch_poisoned: bool,
+    },
+}
+
+/// Outcome produced by `handle_resource_pack_pop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourcePackPopOutcome {
+    pub popped_active: Vec<[u8; 16]>,
+    pub discarded_pending: Vec<[u8; 16]>,
+    pub responses: Vec<ResourcePackResponsePacket>,
+}
+
+/// Task-local readiness evidence for Step 24.
+///
+/// This is **not** permission to finish configuration or enter play.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceSemanticsEvidence {
+    pub epoch: u64,
+    pub lifetime: ContentLifetime,
+    pub claimed_known_packs: Vec<KnownPack>,
+    pub committed_registry_count: usize,
+    pub datapack_semantic_digest: Sha256Digest,
+    pub active_resource_pack_ids: Vec<[u8; 16]>,
+    pub content_publication_id: Option<u64>,
+}
+
+struct PendingResourcePack {
+    id: [u8; 16],
+    url: String,
+    expected_sha1: ResourcePackHash,
+    required: bool,
+}
+
+struct DatapackCommitGuard<'a, C: ResourceSemanticsConsumer> {
+    consumer: &'a mut C,
+    epoch: u64,
+    armed: bool,
+    session_state: &'a mut ResourceSessionState,
+    failure: &'a mut Option<Error>,
+    revocation_failed: &'a mut bool,
+}
+
+impl<C: ResourceSemanticsConsumer> Drop for DatapackCommitGuard<'_, C> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let epoch = self.epoch;
+        let panicking = std::thread::panicking();
+        if panicking {
+            *self.session_state = ResourceSessionState::Failed;
+            self.failure
+                .get_or_insert(Error::State("datapack commit panicked"));
+        }
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.consumer.rollback_datapack_state(epoch);
+        }))
+        .is_err()
+        {
+            *self.revocation_failed = true;
+        }
+        if panicking
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.consumer.revoke_epoch(epoch);
+            }))
+            .is_err()
+        {
+            *self.revocation_failed = true;
+        }
+    }
+}
+
+struct ResourcePackCommitGuard<'a, C: ResourceSemanticsConsumer> {
+    consumer: &'a mut C,
+    epoch: u64,
+    pack_id: [u8; 16],
+    armed: bool,
+    session_state: &'a mut ResourceSessionState,
+    failure: &'a mut Option<Error>,
+    revocation_failed: &'a mut bool,
+}
+
+impl<C: ResourceSemanticsConsumer> Drop for ResourcePackCommitGuard<'_, C> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let epoch = self.epoch;
+        let pack_id = self.pack_id;
+        let panicking = std::thread::panicking();
+        if panicking {
+            *self.session_state = ResourceSessionState::Failed;
+            self.failure
+                .get_or_insert(Error::State("resource pack commit panicked"));
+        }
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.consumer.rollback_resource_pack(epoch, pack_id);
+        }))
+        .is_err()
+        {
+            *self.revocation_failed = true;
+        }
+        if panicking
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.consumer.revoke_epoch(epoch);
+            }))
+            .is_err()
+        {
+            *self.revocation_failed = true;
+        }
+    }
+}
+
+/// Epoch-scoped coordinator enforcing resource and datapack semantic parity.
+/// Deliberately has no `Default`.
+pub struct ResourceSemanticsSession<C: ResourceSemanticsConsumer> {
+    epoch: u64,
+    inventory_state: ResourceSemanticsInventoryState,
+    current_lifetime: Option<ContentLifetime>,
+    consumer: Option<C>,
+    state: ResourceSessionState,
+    failure: Option<Error>,
+    revocation_failed: bool,
+    entered_play: bool,
+
+    content_snapshot: Option<PublishedContentSnapshot>,
+    datapack_validator: Option<Arc<dyn DatapackEntrySemanticValidator>>,
+    resource_pack_validator: Option<Arc<dyn ResourcePackSemanticValidator>>,
+
+    select_known_packs_done: bool,
+    claimed_known_packs: Vec<KnownPack>,
+    staged_registries: BTreeMap<Id, ResolvedDynamicRegistry>,
+    total_registry_data_entries: usize,
+    datapack_committed: bool,
+    datapack_digest: Option<Sha256Digest>,
+
+    resource_pack_events: usize,
+    pending_packs: BTreeMap<[u8; 16], PendingResourcePack>,
+    active_pack_ids: BTreeSet<[u8; 16]>,
+}
+
+impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
+    /// Construct an explicitly unavailable session. All known-pack claims and
+    /// resource-pack semantic approvals fail closed.
+    pub fn unavailable(
+        epoch: u64,
+        reason: ResourceSemanticsUnavailableReason,
+        consumer: C,
+    ) -> Result<Self> {
+        if epoch == 0 {
+            return Err(Error::Invalid("resource semantics epoch must be non-zero"));
+        }
+        consumer.verify_clean_state()?;
+        Ok(Self {
+            epoch,
+            inventory_state: ResourceSemanticsInventoryState::Unavailable(reason),
+            current_lifetime: None,
+            consumer: Some(consumer),
+            state: ResourceSessionState::Active,
+            failure: None,
+            revocation_failed: false,
+            entered_play: false,
+            content_snapshot: None,
+            datapack_validator: None,
+            resource_pack_validator: None,
+            select_known_packs_done: false,
+            claimed_known_packs: Vec::new(),
+            staged_registries: BTreeMap::new(),
+            total_registry_data_entries: 0,
+            datapack_committed: false,
+            datapack_digest: None,
+            resource_pack_events: 0,
+            pending_packs: BTreeMap::new(),
+            active_pack_ids: BTreeSet::new(),
+        })
+    }
+
+    /// Construct a session backed by a validated [`HostResourceSemanticsInventory`].
+    pub fn new(epoch: u64, inventory: HostResourceSemanticsInventory, consumer: C) -> Result<Self> {
+        if epoch == 0 {
+            return Err(Error::Invalid("resource semantics epoch must be non-zero"));
+        }
+        consumer.verify_clean_state()?;
+        let lifetime = inventory.lifetime().clone();
+        Ok(Self {
+            epoch,
+            inventory_state: ResourceSemanticsInventoryState::Known(Box::new(inventory)),
+            current_lifetime: Some(lifetime),
+            consumer: Some(consumer),
+            state: ResourceSessionState::Active,
+            failure: None,
+            revocation_failed: false,
+            entered_play: false,
+            content_snapshot: None,
+            datapack_validator: None,
+            resource_pack_validator: None,
+            select_known_packs_done: false,
+            claimed_known_packs: Vec::new(),
+            staged_registries: BTreeMap::new(),
+            total_registry_data_entries: 0,
+            datapack_committed: false,
+            datapack_digest: None,
+            resource_pack_events: 0,
+            pending_packs: BTreeMap::new(),
+            active_pack_ids: BTreeSet::new(),
+        })
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn state(&self) -> ResourceSessionState {
+        self.state
+    }
+
+    pub fn failure(&self) -> Option<&Error> {
+        self.failure.as_ref()
+    }
+
+    pub fn consumer(&self) -> Option<&C> {
+        self.consumer.as_ref()
+    }
+
+    pub fn set_datapack_validator(&mut self, validator: Arc<dyn DatapackEntrySemanticValidator>) {
+        self.datapack_validator = Some(validator);
+    }
+
+    pub fn set_resource_pack_validator(
+        &mut self,
+        validator: Arc<dyn ResourcePackSemanticValidator>,
+    ) {
+        self.resource_pack_validator = Some(validator);
+    }
+
+    /// Bind an unrevoked Step 19 [`PublishedContentSnapshot`] for exact
+    /// `(epoch, lifetime)` alignment and content-reference validation.
+    pub fn bind_content_snapshot(&mut self, snapshot: PublishedContentSnapshot) -> Result<()> {
+        self.ensure_active()?;
+        if self.content_snapshot.is_some() {
+            return Err(self.poison(Error::State("content snapshot already bound for epoch")));
+        }
+        let inv = self.known_inventory_checked()?;
+        if snapshot.is_revoked() {
+            return Err(self.poison(Error::State("bound content snapshot is revoked")));
+        }
+        if snapshot.epoch() != self.epoch || snapshot.lifetime() != inv.lifetime() {
+            return Err(self.poison(Error::State("content snapshot epoch or lifetime mismatch")));
+        }
+        for req in inv.required_content_registries() {
+            if snapshot.table(req).is_err() {
+                return Err(self.poison(Error::Missing(format!(
+                    "required content registry {req} missing from bound snapshot"
+                ))));
+            }
+        }
+        self.content_snapshot = Some(snapshot);
+        Ok(())
+    }
+
+    fn ensure_active(&mut self) -> Result<()> {
+        if self.state != ResourceSessionState::Active {
+            return Err(Error::State("resource semantics session is not active"));
+        }
+        if self
+            .content_snapshot
+            .as_ref()
+            .is_some_and(PublishedContentSnapshot::is_revoked)
+        {
+            return Err(self.poison(Error::State("bound content snapshot was revoked")));
+        }
+        Ok(())
+    }
+
+    fn ensure_configuration_phase(&mut self) -> Result<()> {
+        if self.entered_play {
+            return Err(self.poison(Error::State("configuration operation after play phase")));
+        }
+        Ok(())
+    }
+
+    fn observe_phase(&mut self, phase: Phase) -> Result<()> {
+        match phase {
+            Phase::Configuration if self.entered_play => {
+                Err(self.poison(Error::State("configuration packet after play phase")))
+            }
+            Phase::Play => {
+                self.entered_play = true;
+                Ok(())
+            }
+            Phase::Configuration => Ok(()),
+        }
+    }
+
+    fn known_inventory_checked(&self) -> Result<&HostResourceSemanticsInventory> {
+        match &self.inventory_state {
+            ResourceSemanticsInventoryState::Unavailable(_) => {
+                Err(Error::State("resource semantics inventory is unavailable"))
+            }
+            ResourceSemanticsInventoryState::Known(inv) => {
+                if self.current_lifetime.as_ref() != Some(inv.lifetime()) {
+                    return Err(Error::State("resource semantics lifetime rotated"));
+                }
+                Ok(inv)
+            }
+        }
+    }
+
+    fn limits_or_default(&self) -> ResourceSemanticsLimits {
+        match &self.inventory_state {
+            ResourceSemanticsInventoryState::Known(inv) => inv.limits(),
+            ResourceSemanticsInventoryState::Unavailable(_) => ResourceSemanticsLimits::default(),
+        }
+    }
+
+    fn poison(&mut self, err: Error) -> Error {
+        self.state = ResourceSessionState::Failed;
+        if self.failure.is_none() {
+            self.failure = Some(err.clone());
+        }
+        self.revoke_consumer();
+        self.pending_packs.clear();
+        self.active_pack_ids.clear();
+        self.staged_registries.clear();
+        self.datapack_committed = false;
+        err
+    }
+
+    fn revoke_consumer(&mut self) {
+        if let Some(consumer) = self.consumer.as_mut() {
+            let epoch = self.epoch;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                consumer.revoke_epoch(epoch);
+            }))
+            .is_err()
+            {
+                self.revocation_failed = true;
+            }
+        }
+    }
+
+    /// Handle `minecraft:select_known_packs` (one-shot, before `registry_data`).
+    ///
+    /// Claims ONLY the certified subset of server-offered packs whose content
+    /// dependencies are satisfied by the live unrevoked Step 19 snapshot.
+    pub fn handle_select_known_packs(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<KnownPacksSelectionOutcome> {
+        self.ensure_active()?;
+        self.ensure_configuration_phase()?;
+        let (limits, lifetime_ok, has_required_regs) = match &self.inventory_state {
+            ResourceSemanticsInventoryState::Unavailable(_) => {
+                return Err(self.poison(Error::State(
+                    "cannot select known packs with unavailable inventory",
+                )));
+            }
+            ResourceSemanticsInventoryState::Known(inv) => (
+                inv.limits(),
+                self.current_lifetime.as_ref() == Some(inv.lifetime()),
+                !inv.required_content_registries().is_empty(),
+            ),
+        };
+        if !lifetime_ok {
+            return Err(self.poison(Error::State("resource semantics lifetime rotated")));
+        }
+        if self.select_known_packs_done {
+            return Err(self.poison(Error::State("duplicate select_known_packs")));
+        }
+        if has_required_regs && self.content_snapshot.is_none() {
+            return Err(self.poison(Error::State(
+                "required content snapshot not bound before select_known_packs",
+            )));
+        }
+
+        let pkt = match SelectKnownPacksPacket::decode(bytes, limits) {
+            Ok(p) => p,
+            Err(err) => return Err(self.poison(err)),
+        };
+
+        let mut claimed = Vec::new();
+        let mut skipped_uncertified = Vec::new();
+        if let ResourceSemanticsInventoryState::Known(inv) = &self.inventory_state {
+            for offered in pkt.known_packs {
+                if let Some(cert) = inv.certified_known_packs().get(&offered) {
+                    if cert.archive_sha256.is_zero() {
+                        skipped_uncertified.push(offered);
+                        continue;
+                    }
+                    let deps_ok = cert.content_dependencies.iter().all(|dep| {
+                        self.content_snapshot.as_ref().is_some_and(|snap| {
+                            !snap.is_revoked()
+                                && snap
+                                    .table(&dep.registry)
+                                    .ok()
+                                    .is_some_and(|t| t.lookup_by_name(&dep.entry).is_ok())
+                        })
+                    });
+                    if deps_ok {
+                        claimed.push(offered);
+                    } else {
+                        skipped_uncertified.push(offered);
+                    }
+                } else {
+                    skipped_uncertified.push(offered);
+                }
+            }
+        }
+
+        let response = SelectKnownPacksPacket {
+            known_packs: claimed.clone(),
+        };
+        let response_wire = match response.encode(limits) {
+            Ok(w) => w,
+            Err(err) => return Err(self.poison(err)),
+        };
+
+        self.select_known_packs_done = true;
+        self.claimed_known_packs = claimed.clone();
+        Ok(KnownPacksSelectionOutcome {
+            claimed,
+            skipped_uncertified,
+            response,
+            response_wire,
+        })
+    }
+
+    /// Handle one `minecraft:registry_data` packet.
+    ///
+    /// Omitted (`data: None`) entries resolve strictly from claimed certified
+    /// known packs in reverse claim order (later claimed packs override earlier
+    /// ones). Any missing, unclaimed, unsupported, duplicate, or invalid entry
+    /// fails closed and poisons the epoch.
+    pub fn handle_registry_data(&mut self, bytes: &[u8]) -> Result<ResolvedRegistryDataSummary> {
+        self.ensure_active()?;
+        self.ensure_configuration_phase()?;
+        let limits = match self.known_inventory_checked() {
+            Ok(inv) => inv.limits(),
+            Err(err) => return Err(self.poison(err)),
+        };
+        if !self.select_known_packs_done {
+            return Err(self.poison(Error::State(
+                "registry_data received before select_known_packs",
+            )));
+        }
+        if self.datapack_committed {
+            return Err(self.poison(Error::State("registry_data received after datapack commit")));
+        }
+        if self.staged_registries.len() >= limits.max_registry_data_packets_per_epoch {
+            return Err(self.poison(Error::Limit("registry_data packets per epoch")));
+        }
+
+        let pkt = match RegistryDataPacket::decode(bytes, limits) {
+            Ok(p) => p,
+            Err(err) => return Err(self.poison(err)),
+        };
+        if self.staged_registries.contains_key(&pkt.registry) {
+            return Err(self.poison(Error::Duplicate(format!(
+                "duplicate registry_data packet for {}",
+                pkt.registry
+            ))));
+        }
+
+        let next_total = match bounded_add(
+            self.total_registry_data_entries,
+            pkt.entries.len(),
+            limits.max_registry_data_total_entries,
+            "registry_data total entries",
+        ) {
+            Ok(n) => n,
+            Err(err) => return Err(self.poison(err)),
+        };
+
+        let is_supported = match &self.inventory_state {
+            ResourceSemanticsInventoryState::Known(inv) => {
+                inv.supported_dynamic_registries().contains(&pkt.registry)
+            }
+            ResourceSemanticsInventoryState::Unavailable(_) => false,
+        };
+        if !is_supported {
+            return Err(self.poison(Error::UnsupportedTask(format!(
+                "unsupported dynamic registry {}",
+                pkt.registry
+            ))));
+        }
+
+        let mut resolved_entries = BTreeMap::new();
+        let mut from_known_packs = 0usize;
+        let mut inline_entries = 0usize;
+        let validator = self.datapack_validator.clone();
+
+        for entry in pkt.entries {
+            let (data, source) = match entry.data {
+                Some(nbt) => {
+                    if !matches!(nbt, ItemNbt::Compound(_)) {
+                        return Err(self.poison(Error::Invalid(
+                            "registry_data inline entry must be an NBT compound",
+                        )));
+                    }
+                    inline_entries += 1;
+                    (nbt, ResolvedDatapackEntrySource::NetworkInline)
+                }
+                None => {
+                    if self.claimed_known_packs.is_empty() {
+                        return Err(self.poison(Error::Missing(format!(
+                            "omitted registry_data entry {}::{} with no claimed known packs",
+                            pkt.registry, entry.id
+                        ))));
+                    }
+                    let found = self.lookup_claimed_known_pack_entry(&pkt.registry, &entry.id);
+                    let Some((local_nbt, source)) = found else {
+                        return Err(self.poison(Error::Missing(format!(
+                            "omitted registry_data entry {}::{} absent from claimed known packs",
+                            pkt.registry, entry.id
+                        ))));
+                    };
+                    from_known_packs += 1;
+                    (local_nbt, source)
+                }
+            };
+
+            if let Some(ref v) = validator {
+                if let Err(err) = v.validate_entry(&pkt.registry, &entry.id, &data, &source) {
+                    return Err(self.poison(err));
+                }
+            }
+
+            resolved_entries.insert(
+                entry.id.clone(),
+                ResolvedDynamicRegistryEntry {
+                    id: entry.id,
+                    data,
+                    source,
+                },
+            );
+        }
+
+        let summary = ResolvedRegistryDataSummary {
+            registry: pkt.registry.clone(),
+            total_entries: resolved_entries.len(),
+            resolved_from_known_packs: from_known_packs,
+            inline_entries,
+        };
+        self.staged_registries.insert(
+            pkt.registry.clone(),
+            ResolvedDynamicRegistry {
+                registry: pkt.registry,
+                entries: resolved_entries,
+            },
+        );
+        self.total_registry_data_entries = next_total;
+        Ok(summary)
+    }
+
+    fn lookup_claimed_known_pack_entry(
+        &self,
+        registry: &Id,
+        entry_id: &Id,
+    ) -> Option<(ItemNbt, ResolvedDatapackEntrySource)> {
+        let ResourceSemanticsInventoryState::Known(inv) = &self.inventory_state else {
+            return None;
+        };
+        // Later claimed packs override earlier ones, matching datapack stack order.
+        for pack_id in self.claimed_known_packs.iter().rev() {
+            if let Some(cert) = inv.certified_known_packs().get(pack_id) {
+                if let Some(local) = cert
+                    .local_registry_entries
+                    .get(registry)
+                    .and_then(|m| m.get(entry_id))
+                {
+                    return Some((
+                        local.data.clone(),
+                        ResolvedDatapackEntrySource::KnownPack {
+                            known_pack: cert.known_pack.clone(),
+                            archive_sha256: cert.archive_sha256,
+                            semantic_fingerprint: local.semantic_fingerprint,
+                        },
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn compute_datapack_digest(&self) -> Sha256Digest {
+        let mut h = Sha256Hasher::new();
+        hash_bytes_len_prefixed(&mut h, b"horizon:published_datapack_state:v1");
+        h.update(&self.epoch.to_be_bytes());
+        h.update(&(self.claimed_known_packs.len() as u64).to_be_bytes());
+        for pack in &self.claimed_known_packs {
+            hash_bytes_len_prefixed(&mut h, pack.namespace.as_bytes());
+            hash_bytes_len_prefixed(&mut h, pack.id.as_bytes());
+            hash_bytes_len_prefixed(&mut h, pack.version.as_bytes());
+            if let ResourceSemanticsInventoryState::Known(inv) = &self.inventory_state {
+                if let Some(cert) = inv.certified_known_packs().get(pack) {
+                    h.update(cert.semantic_digest().as_bytes());
+                }
+            }
+        }
+        h.update(&(self.staged_registries.len() as u64).to_be_bytes());
+        for (reg_id, reg) in &self.staged_registries {
+            hash_bytes_len_prefixed(&mut h, reg_id.as_str().as_bytes());
+            h.update(&(reg.entries.len() as u64).to_be_bytes());
+            for (entry_id, entry) in &reg.entries {
+                hash_bytes_len_prefixed(&mut h, entry_id.as_str().as_bytes());
+                hash_item_nbt(&mut h, &entry.data);
+                match &entry.source {
+                    ResolvedDatapackEntrySource::NetworkInline => h.update(&[0]),
+                    ResolvedDatapackEntrySource::KnownPack {
+                        known_pack,
+                        archive_sha256,
+                        semantic_fingerprint,
+                    } => {
+                        h.update(&[1]);
+                        hash_bytes_len_prefixed(&mut h, known_pack.namespace.as_bytes());
+                        hash_bytes_len_prefixed(&mut h, known_pack.id.as_bytes());
+                        hash_bytes_len_prefixed(&mut h, known_pack.version.as_bytes());
+                        h.update(archive_sha256.as_bytes());
+                        h.update(&semantic_fingerprint.to_be_bytes());
+                    }
+                }
+            }
+        }
+        Sha256Digest::from_bytes(h.finalize())
+    }
+
+    /// Atomically commit claimed known packs and resolved dynamic registries to
+    /// the consumer under a panic-safe rollback guard.
+    pub fn commit_datapack_state(&mut self) -> Result<PublishedDatapackState> {
+        self.ensure_active()?;
+        self.ensure_configuration_phase()?;
+        let lifetime = match self.known_inventory_checked() {
+            Ok(inv) => inv.lifetime().clone(),
+            Err(err) => return Err(self.poison(err)),
+        };
+        if !self.select_known_packs_done {
+            return Err(self.poison(Error::State(
+                "cannot commit datapack state before select_known_packs",
+            )));
+        }
+        if self.datapack_committed {
+            return Err(self.poison(Error::State("datapack state already committed")));
+        }
+
+        let digest = self.compute_datapack_digest();
+        let state = PublishedDatapackState {
+            epoch: self.epoch,
+            lifetime,
+            claimed_known_packs: self.claimed_known_packs.clone(),
+            registries: self.staged_registries.clone(),
+            semantic_digest: digest,
+            content_snapshot: self.content_snapshot.clone(),
+        };
+
+        let epoch = self.epoch;
+        let commit_res = {
+            let Some(consumer) = self.consumer.as_mut() else {
+                return Err(self.poison(Error::State("resource semantics consumer missing")));
+            };
+            let mut guard = DatapackCommitGuard {
+                consumer,
+                epoch,
+                armed: false,
+                session_state: &mut self.state,
+                failure: &mut self.failure,
+                revocation_failed: &mut self.revocation_failed,
+            };
+            guard.armed = true;
+            match guard.consumer.stage_datapack_state(epoch, &state) {
+                Ok(()) => match guard.consumer.activate_datapack_state(epoch) {
+                    Ok(()) => {
+                        guard.armed = false;
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err),
+            }
+        };
+
+        if let Err(err) = commit_res {
+            return Err(self.poison(err));
+        }
+        self.datapack_committed = true;
+        self.datapack_digest = Some(digest);
+        Ok(state)
+    }
+
+    /// Handle `minecraft:resource_pack_push` in `Configuration` or `Play`.
+    ///
+    /// Enforces event/active limits, duplicate UUID checks, URL hygiene, and
+    /// hash policy. Emits `Accepted` only when pre-download checks pass.
+    pub fn handle_resource_pack_push(
+        &mut self,
+        phase: Phase,
+        bytes: &[u8],
+    ) -> Result<ResourcePackPushDecision> {
+        self.ensure_active()?;
+        self.observe_phase(phase)?;
+        let limits = self.limits_or_default();
+        let next_events = match bounded_add(
+            self.resource_pack_events,
+            1,
+            limits.max_resource_pack_events_per_epoch,
+            "resource pack events per epoch",
+        ) {
+            Ok(n) => n,
+            Err(err) => return Err(self.poison(err)),
+        };
+        let pkt = match ResourcePackPushPacket::decode(bytes, limits) {
+            Ok(p) => p,
+            Err(err) => return Err(self.poison(err)),
+        };
+        if self.pending_packs.contains_key(&pkt.id) || self.active_pack_ids.contains(&pkt.id) {
+            return Err(self.poison(Error::Duplicate("duplicate resource pack UUID".into())));
+        }
+        if self
+            .pending_packs
+            .len()
+            .saturating_add(self.active_pack_ids.len())
+            >= limits.max_active_resource_packs
+        {
+            return Err(self.poison(Error::Limit("active resource packs")));
+        }
+        self.resource_pack_events = next_events;
+
+        if matches!(
+            self.inventory_state,
+            ResourceSemanticsInventoryState::Unavailable(_)
+        ) {
+            return Ok(self.reject_push(
+                pkt.id,
+                pkt.required,
+                ResourcePackRejectionReason::InventoryUnavailable,
+                ResourcePackAction::Declined,
+                Error::State("resource semantics inventory unavailable"),
+            ));
+        }
+        if let Err(err) = self.known_inventory_checked() {
+            return Ok(self.reject_push(
+                pkt.id,
+                pkt.required,
+                ResourcePackRejectionReason::InventoryUnavailable,
+                ResourcePackAction::Declined,
+                err,
+            ));
+        }
+
+        if let Err(err) = validate_resource_pack_url(
+            &pkt.url,
+            limits.allow_http_resource_pack_urls,
+            limits.max_resource_pack_url_bytes,
+        ) {
+            return Ok(self.reject_push(
+                pkt.id,
+                pkt.required,
+                ResourcePackRejectionReason::InvalidUrl,
+                ResourcePackAction::InvalidUrl,
+                err,
+            ));
+        }
+
+        let expected_sha1 =
+            match ResourcePackHash::parse(&pkt.hash, limits.allow_unhashed_resource_packs) {
+                Ok(h) => h,
+                Err(err) => {
+                    let (reason, action) = if pkt.hash.is_empty() {
+                        (
+                            ResourcePackRejectionReason::UnhashedPackRefused,
+                            ResourcePackAction::Declined,
+                        )
+                    } else {
+                        (
+                            ResourcePackRejectionReason::MalformedHash,
+                            ResourcePackAction::FailedDownload,
+                        )
+                    };
+                    return Ok(self.reject_push(pkt.id, pkt.required, reason, action, err));
+                }
+            };
+
+        self.pending_packs.insert(
+            pkt.id,
+            PendingResourcePack {
+                id: pkt.id,
+                url: pkt.url,
+                expected_sha1,
+                required: pkt.required,
+            },
+        );
+        Ok(ResourcePackPushDecision::Accepted {
+            id: pkt.id,
+            required: pkt.required,
+            expected_sha1,
+            response: ResourcePackResponsePacket {
+                id: pkt.id,
+                action: ResourcePackAction::Accepted,
+            },
+        })
+    }
+
+    fn reject_push(
+        &mut self,
+        id: [u8; 16],
+        required: bool,
+        reason: ResourcePackRejectionReason,
+        action: ResourcePackAction,
+        err: Error,
+    ) -> ResourcePackPushDecision {
+        let poison = required;
+        if poison {
+            self.poison(err);
+        }
+        ResourcePackPushDecision::Rejected {
+            id,
+            required,
+            reason,
+            response: ResourcePackResponsePacket { id, action },
+            epoch_poisoned: poison,
+        }
+    }
+
+    /// Verify a downloaded resource pack's SHA-1/SHA-256 digests, format `34`,
+    /// active overlays, asset domains, Step 19 content references, and optional
+    /// custom validator, then atomically stage and activate it.
+    ///
+    /// Emits `Downloaded` + `SuccessfullyLoaded` **only** when every check and
+    /// atomic apply succeeds. Semantic/apply failures emit `Downloaded` +
+    /// `FailedReload`; hash mismatches emit `FailedDownload`.
+    pub fn verify_and_apply_resource_pack(
+        &mut self,
+        pack_id: [u8; 16],
+        archive: &ResourcePackArchive,
+    ) -> Result<ResourcePackApplyOutcome> {
+        self.ensure_active()?;
+        let pending = match self.pending_packs.remove(&pack_id) {
+            Some(p) => p,
+            None => {
+                return Err(
+                    self.poison(Error::Missing("unknown pending resource pack UUID".into()))
+                );
+            }
+        };
+        let (limits, lifetime, implemented_domains, has_required_regs) = match &self.inventory_state
+        {
+            ResourceSemanticsInventoryState::Unavailable(_) => {
+                return Ok(self.reject_apply(
+                    pending,
+                    ResourcePackRejectionReason::InventoryUnavailable,
+                    true,
+                    false,
+                    Error::State("resource semantics inventory unavailable"),
+                ));
+            }
+            ResourceSemanticsInventoryState::Known(inv) => {
+                if self.current_lifetime.as_ref() != Some(inv.lifetime()) {
+                    return Err(self.poison(Error::State("resource semantics lifetime rotated")));
+                }
+                (
+                    inv.limits(),
+                    inv.lifetime().clone(),
+                    inv.implemented_resource_domains().clone(),
+                    !inv.required_content_registries().is_empty(),
+                )
+            }
+        };
+
+        if archive.raw_archive_bytes.is_empty() {
+            let err = Error::Invalid("empty resource pack archive");
+            return Ok(self.reject_apply(
+                pending,
+                ResourcePackRejectionReason::HostApplyFailed(err.to_string()),
+                true,
+                limits.fail_epoch_on_optional_pack_semantic_rejection,
+                err,
+            ));
+        }
+        if archive.raw_archive_bytes.len() > limits.max_resource_pack_archive_bytes {
+            let err = Error::Limit("resource pack archive bytes");
+            return Ok(self.reject_apply(
+                pending,
+                ResourcePackRejectionReason::HostApplyFailed(err.to_string()),
+                true,
+                limits.fail_epoch_on_optional_pack_semantic_rejection,
+                err,
+            ));
+        }
+
+        let sha1 = Sha1Digest::compute(&archive.raw_archive_bytes);
+        if let ResourcePackHash::Sha1(expected) = pending.expected_sha1 {
+            if sha1 != expected {
+                return Ok(self.reject_apply(
+                    pending,
+                    ResourcePackRejectionReason::DownloadHashMismatch,
+                    false,
+                    false,
+                    Error::Invalid("resource pack SHA-1 mismatch"),
+                ));
+            }
+        }
+        let sha256 = Sha256Digest::compute(&archive.raw_archive_bytes);
+
+        if let Err(err) = archive.validate_shape(&limits) {
+            let reason = match err {
+                Error::Invalid("pack_format does not match MC 1.21.1")
+                | Error::Invalid("pack supported_formats excludes MC 1.21.1 format")
+                | Error::Invalid("archive metadata must be ResourcePack")
+                | Error::Invalid("pack_format outside declared supported_formats")
+                | Error::Invalid("pack format must be positive")
+                | Error::Invalid("pack format range inverted") => {
+                    ResourcePackRejectionReason::UnsupportedPackFormat
+                }
+                Error::Invalid("empty resource pack archive")
+                | Error::Limit("resource pack archive bytes")
+                | Error::Limit("resource pack assets") => {
+                    ResourcePackRejectionReason::HostApplyFailed(err.to_string())
+                }
+                _ => ResourcePackRejectionReason::UnsupportedOverlay,
+            };
+            return Ok(self.reject_apply(
+                pending,
+                reason,
+                true,
+                limits.fail_epoch_on_optional_pack_semantic_rejection,
+                err,
+            ));
+        }
+
+        let active_overlays = archive.metadata.active_overlay_dirs_for_1_21_1();
+        if !active_overlays.is_empty()
+            && !implemented_domains.contains_key(&ResourceAssetDomain::PackOverlays)
+        {
+            return Ok(self.reject_apply(
+                pending,
+                ResourcePackRejectionReason::UnsupportedOverlay,
+                true,
+                limits.fail_epoch_on_optional_pack_semantic_rejection,
+                Error::UnsupportedTask("active pack overlays lack PackOverlays attestation".into()),
+            ));
+        }
+
+        let mut applied_domains = BTreeSet::new();
+        for asset in &archive.assets {
+            if let Some(dir) = &asset.overlay_dir {
+                if !active_overlays.contains(dir.as_str()) {
+                    continue;
+                }
+            }
+            if !implemented_domains.contains_key(&asset.domain) {
+                let domain = asset.domain.clone();
+                return Ok(self.reject_apply(
+                    pending,
+                    ResourcePackRejectionReason::UnsupportedResourceDomain(domain.clone()),
+                    true,
+                    limits.fail_epoch_on_optional_pack_semantic_rejection,
+                    Error::UnsupportedTask(format!(
+                        "resource pack uses unimplemented asset domain {domain:?}"
+                    )),
+                ));
+            }
+            applied_domains.insert(asset.domain.clone());
+
+            for dep in &asset.content_references {
+                let ok = self.content_snapshot.as_ref().is_some_and(|snap| {
+                    !snap.is_revoked()
+                        && snap.epoch() == self.epoch
+                        && snap.lifetime() == &lifetime
+                        && snap
+                            .table(&dep.registry)
+                            .ok()
+                            .is_some_and(|t| t.lookup_by_name(&dep.entry).is_ok())
+                });
+                if !ok {
+                    return Ok(self.reject_apply(
+                        pending,
+                        ResourcePackRejectionReason::MissingContentReference(dep.clone()),
+                        true,
+                        limits.fail_epoch_on_optional_pack_semantic_rejection,
+                        Error::Missing(format!(
+                            "resource pack asset references unpublished {}::{}",
+                            dep.registry, dep.entry
+                        )),
+                    ));
+                }
+            }
+        }
+
+        if has_required_regs && self.content_snapshot.is_none() {
+            return Ok(self.reject_apply(
+                pending,
+                ResourcePackRejectionReason::HostApplyFailed(
+                    "required content snapshot not bound".into(),
+                ),
+                true,
+                limits.fail_epoch_on_optional_pack_semantic_rejection,
+                Error::State("required content snapshot not bound"),
+            ));
+        }
+
+        if let Some(ref validator) = self.resource_pack_validator {
+            if let Err(err) =
+                validator.validate_pack(pending.id, archive, self.content_snapshot.as_ref())
+            {
+                let msg = err.to_string();
+                return Ok(self.reject_apply(
+                    pending,
+                    ResourcePackRejectionReason::CustomSemanticValidationFailed(msg),
+                    true,
+                    limits.fail_epoch_on_optional_pack_semantic_rejection,
+                    err,
+                ));
+            }
+        }
+
+        let verified = VerifiedResourcePack {
+            id: pending.id,
+            url: pending.url.clone(),
+            sha1,
+            sha256,
+            semantic_digest: archive.semantic_digest(sha1, sha256),
+            applied_domains,
+            required: pending.required,
+            epoch: self.epoch,
+            lifetime,
+            content_publication_id: self
+                .content_snapshot
+                .as_ref()
+                .map(PublishedContentSnapshot::publication_id),
+            content_snapshot: self.content_snapshot.clone(),
+        };
+
+        let epoch = self.epoch;
+        let apply_res = {
+            let Some(consumer) = self.consumer.as_mut() else {
+                return Err(self.poison(Error::State("resource semantics consumer missing")));
+            };
+            let mut guard = ResourcePackCommitGuard {
+                consumer,
+                epoch,
+                pack_id: verified.id,
+                armed: false,
+                session_state: &mut self.state,
+                failure: &mut self.failure,
+                revocation_failed: &mut self.revocation_failed,
+            };
+            guard.armed = true;
+            match guard.consumer.stage_resource_pack(epoch, &verified) {
+                Ok(()) => match guard.consumer.activate_resource_pack(epoch, verified.id) {
+                    Ok(()) => {
+                        guard.armed = false;
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                },
+                Err(err) => Err(err),
+            }
+        };
+
+        if let Err(err) = apply_res {
+            let msg = err.to_string();
+            return Ok(self.reject_apply(
+                pending,
+                ResourcePackRejectionReason::HostApplyFailed(msg),
+                true,
+                limits.fail_epoch_on_optional_pack_semantic_rejection,
+                err,
+            ));
+        }
+
+        self.active_pack_ids.insert(verified.id);
+        let id = verified.id;
+        Ok(ResourcePackApplyOutcome::Applied {
+            pack: Box::new(verified),
+            responses: vec![
+                ResourcePackResponsePacket {
+                    id,
+                    action: ResourcePackAction::Downloaded,
+                },
+                ResourcePackResponsePacket {
+                    id,
+                    action: ResourcePackAction::SuccessfullyLoaded,
+                },
+            ],
+        })
+    }
+
+    fn reject_apply(
+        &mut self,
+        pending: PendingResourcePack,
+        reason: ResourcePackRejectionReason,
+        downloaded: bool,
+        poison_optional: bool,
+        err: Error,
+    ) -> ResourcePackApplyOutcome {
+        let should_poison = pending.required || poison_optional;
+        if should_poison {
+            self.poison(err);
+        }
+        let responses = if downloaded {
+            vec![
+                ResourcePackResponsePacket {
+                    id: pending.id,
+                    action: ResourcePackAction::Downloaded,
+                },
+                ResourcePackResponsePacket {
+                    id: pending.id,
+                    action: ResourcePackAction::FailedReload,
+                },
+            ]
+        } else {
+            vec![ResourcePackResponsePacket {
+                id: pending.id,
+                action: ResourcePackAction::FailedDownload,
+            }]
+        };
+        ResourcePackApplyOutcome::Rejected {
+            id: pending.id,
+            required: pending.required,
+            reason,
+            responses,
+            epoch_poisoned: should_poison,
+        }
+    }
+
+    /// Record a download failure for a pending resource pack.
+    /// Emits `FailedDownload`; poisons the epoch if `required`.
+    pub fn report_resource_pack_download_failed(
+        &mut self,
+        pack_id: [u8; 16],
+    ) -> Result<ResourcePackResponsePacket> {
+        self.ensure_active()?;
+        let Some(pending) = self.pending_packs.remove(&pack_id) else {
+            return Err(self.poison(Error::Missing("unknown pending resource pack UUID".into())));
+        };
+        if pending.required {
+            self.poison(Error::State("required resource pack download failed"));
+        }
+        Ok(ResourcePackResponsePacket {
+            id: pending.id,
+            action: ResourcePackAction::FailedDownload,
+        })
+    }
+
+    /// Decline an optional pending resource pack. Fails closed and poisons if `required`.
+    pub fn decline_optional_resource_pack(
+        &mut self,
+        pack_id: [u8; 16],
+    ) -> Result<ResourcePackResponsePacket> {
+        self.ensure_active()?;
+        let Some(pending) = self.pending_packs.remove(&pack_id) else {
+            return Err(self.poison(Error::Missing("unknown pending resource pack UUID".into())));
+        };
+        if pending.required {
+            return Err(self.poison(Error::State("cannot decline required resource pack")));
+        }
+        Ok(ResourcePackResponsePacket {
+            id: pending.id,
+            action: ResourcePackAction::Declined,
+        })
+    }
+
+    /// Handle `minecraft:resource_pack_pop` in `Configuration` or `Play`.
+    ///
+    /// `Some(id)` cancels a pending pack (emitting `Discarded`) or pops an
+    /// active pack. `None` cancels all pending packs (emitting `Discarded` for
+    /// each) and clears all active packs.
+    pub fn handle_resource_pack_pop(
+        &mut self,
+        phase: Phase,
+        bytes: &[u8],
+    ) -> Result<ResourcePackPopOutcome> {
+        self.ensure_active()?;
+        self.observe_phase(phase)?;
+        let limits = self.limits_or_default();
+        let next_events = match bounded_add(
+            self.resource_pack_events,
+            1,
+            limits.max_resource_pack_events_per_epoch,
+            "resource pack events per epoch",
+        ) {
+            Ok(n) => n,
+            Err(err) => return Err(self.poison(err)),
+        };
+        let pkt = match ResourcePackPopPacket::decode(bytes, limits) {
+            Ok(p) => p,
+            Err(err) => return Err(self.poison(err)),
+        };
+        self.resource_pack_events = next_events;
+        let mut popped_active = Vec::new();
+        let mut discarded_pending = Vec::new();
+        let mut responses = Vec::new();
+
+        match pkt.id {
+            Some(id) => {
+                if self.pending_packs.remove(&id).is_some() {
+                    discarded_pending.push(id);
+                    responses.push(ResourcePackResponsePacket {
+                        id,
+                        action: ResourcePackAction::Discarded,
+                    });
+                }
+                if self.active_pack_ids.remove(&id) {
+                    popped_active.push(id);
+                }
+                if let Some(consumer) = self.consumer.as_mut() {
+                    consumer.pop_resource_pack(self.epoch, Some(id));
+                }
+            }
+            None => {
+                let pending_ids: Vec<[u8; 16]> = self.pending_packs.keys().copied().collect();
+                self.pending_packs.clear();
+                for id in pending_ids {
+                    discarded_pending.push(id);
+                    responses.push(ResourcePackResponsePacket {
+                        id,
+                        action: ResourcePackAction::Discarded,
+                    });
+                }
+                let active_ids: Vec<[u8; 16]> = self.active_pack_ids.iter().copied().collect();
+                self.active_pack_ids.clear();
+                popped_active.extend(active_ids);
+                if let Some(consumer) = self.consumer.as_mut() {
+                    consumer.pop_resource_pack(self.epoch, None);
+                }
+            }
+        }
+
+        Ok(ResourcePackPopOutcome {
+            popped_active,
+            discarded_pending,
+            responses,
+        })
+    }
+
+    /// Rotate the live [`ContentLifetime`]. Any change immediately poisons this
+    /// session and revokes the consumer so stale packs cannot survive reload.
+    pub fn rotate_lifetime(&mut self, new_lifetime: ContentLifetime) {
+        if matches!(
+            self.inventory_state,
+            ResourceSemanticsInventoryState::Unavailable(_)
+        ) {
+            self.poison(Error::State("resource semantics lifetime rotated"));
+            return;
+        }
+        let changed = self
+            .current_lifetime
+            .as_ref()
+            .is_none_or(|live| live != &new_lifetime);
+        self.current_lifetime = Some(new_lifetime);
+        if changed {
+            self.poison(Error::State("resource semantics lifetime rotated"));
+        }
+    }
+
+    /// Verify task-local Step 24 completion evidence.
+    ///
+    /// Does **not** authorize configuration finish or play entry.
+    pub fn verify_ready_for_play_evidence(&self) -> Result<ResourceSemanticsEvidence> {
+        if self.state != ResourceSessionState::Active {
+            return Err(Error::State("resource semantics session is not active"));
+        }
+        let inv = self.known_inventory_checked()?;
+        if self
+            .content_snapshot
+            .as_ref()
+            .is_some_and(PublishedContentSnapshot::is_revoked)
+        {
+            return Err(Error::State("bound content snapshot was revoked"));
+        }
+        if !inv.required_content_registries().is_empty() && self.content_snapshot.is_none() {
+            return Err(Error::State("required content snapshot not bound"));
+        }
+        if !self.datapack_committed {
+            return Err(Error::State("datapack state has not been committed"));
+        }
+        if self.pending_packs.values().any(|p| p.required) {
+            return Err(Error::State("required resource pack still pending"));
+        }
+        let digest = self
+            .datapack_digest
+            .ok_or(Error::State("missing committed datapack digest"))?;
+        Ok(ResourceSemanticsEvidence {
+            epoch: self.epoch,
+            lifetime: inv.lifetime().clone(),
+            claimed_known_packs: self.claimed_known_packs.clone(),
+            committed_registry_count: self.staged_registries.len(),
+            datapack_semantic_digest: digest,
+            active_resource_pack_ids: self.active_pack_ids.iter().copied().collect(),
+            content_publication_id: self
+                .content_snapshot
+                .as_ref()
+                .map(PublishedContentSnapshot::publication_id),
+        })
+    }
+
+    /// Close this session and revoke all epoch state on the consumer (idempotent).
+    pub fn close(&mut self) {
+        self.revoke_consumer();
+        self.pending_packs.clear();
+        self.active_pack_ids.clear();
+        self.staged_registries.clear();
+        self.datapack_committed = false;
+        if self.state != ResourceSessionState::Failed {
+            self.state = ResourceSessionState::Closed;
+        }
+    }
+
+    /// Close this session, revoke the epoch, verify clean consumer state, and
+    /// return ownership of the consumer for reuse in a fresh reconnect epoch.
+    pub fn into_consumer(mut self) -> Result<C> {
+        self.close();
+        let Some(consumer) = self.consumer.take() else {
+            return Err(Error::State("resource semantics consumer already taken"));
+        };
+        if self.revocation_failed || consumer.verify_clean_state().is_err() {
+            return Err(Error::State(
+                "consumer cleanup failed during resource semantics handoff",
+            ));
+        }
+        Ok(consumer)
+    }
+}
+
+impl<C: ResourceSemanticsConsumer> Drop for ResourceSemanticsSession<C> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

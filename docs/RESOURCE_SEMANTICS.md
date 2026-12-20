@@ -1,0 +1,115 @@
+# Resource and datapack semantic parity (`GOAL.md` step 24, `resource-semantics`)
+
+Targets exact baseline MC 1.21.1 / protocol 767 / NeoForge 21.1.248 only.
+
+## Overview (`src/resource_semantics.rs`)
+
+Implements host-attested, fail-closed semantic verification, wire codecs, and
+transactional epoch lifecycle for known packs, dynamic registry data, and
+configuration/play resource packs on top of
+[`src/content_transaction.rs`](../src/content_transaction.rs),
+[`src/items.rs`](../src/items.rs), and [`src/recipes_tags.rs`](../src/recipes_tags.rs):
+
+- **Core invariant — a matching hash or pack name is never enough**:
+  - `HostResourceSemanticsInventory` has no `Default`. Implicitly empty
+    inventories are refused; an empty-only host must call
+    `HostResourceSemanticsInventory::known_empty` explicitly.
+  - `ResourceSemanticsSession::unavailable` explicitly represents an unverified
+    or hash-only host and fails closed on every known-pack claim and
+    resource-pack push.
+- **Exact MC 1.21.1 / protocol 767 wire codecs**:
+  - `SelectKnownPacksPacket` (`minecraft:select_known_packs`, configuration,
+    inbound & outbound) with `KnownPack` namespace/path/version validation and
+    duplicate rejection.
+  - `RegistryDataPacket` (`minecraft:registry_data`, configuration, inbound)
+    with optional nameless-root `ItemNbt` payloads bounded by `NbtBudget`.
+  - `ResourcePackPushPacket` (`minecraft:resource_pack_push`, configuration &
+    play, inbound) with strict UUID, URL, SHA-1 hex, canonical boolean, and
+    text-component prompt-envelope validation.
+  - `ResourcePackPopPacket` (`minecraft:resource_pack_pop`, configuration &
+    play, inbound) for selective (`Some(id)`) and clear-all (`None`) removal.
+  - `ResourcePackResponsePacket` (`minecraft:resource_pack`, configuration &
+    play, outbound) with exact MC 1.21.1 `Action` ordinals `0..=7`.
+- **Cryptographic digests (pure Rust FIPS 180-4, `#![forbid(unsafe_code)]`)**:
+  - `Sha256Digest` reuses `crate::recipes_tags::Sha256Hasher`.
+  - `Sha1Digest` uses an internal FIPS 180-4 `Sha1Hasher` for
+    `resource_pack_push.hash`.
+  - Empty SHA-1 hashes are refused by default
+    (`allow_unhashed_resource_packs = false`, emitting `Declined` with
+    `UnhashedPackRefused`); non-empty hashes must be exact 40-character
+    hexadecimal strings (otherwise emitting `FailedDownload` with
+    `MalformedHash`).
+- **URL hygiene and pack metadata**:
+  - `validate_resource_pack_url` enforces `https://` (`http://` only with
+    explicit `allow_http_resource_pack_urls = true`), valid DNS/IPv4/bracketed
+    IPv6 hosts, valid ports `1..=65535`, no `@` credentials in authority, and no
+    backslash or `..` traversal in paths.
+  - `PackMetadata` enforces MC 1.21.1 `pack_format` `48` (datapacks) and `34`
+    (resource packs), `supported_formats` containment, unique non-traversal
+    overlay directories, and active vs. inactive overlay filtering.
+- **Anti-forgery datapack & known-pack attestation (`CertifiedKnownPack`)**:
+  - Every claimed known pack must carry a non-zero `archive_sha256`, non-empty
+    `contained_domains`, full host attestation for all root domains AND all
+    format-48-active `overlay_domains`, valid `local_registry_entries`
+    compounds, and satisfied Step 19 `content_dependencies`.
+  - `handle_select_known_packs` claims only the certified subset of
+    server-offered packs (never invents packs).
+  - `handle_registry_data` resolves omitted (`data: None`) entries strictly from
+    claimed certified known packs in reverse claim order (later claimed packs
+    override earlier ones, matching datapack stack order), validates inline
+    entries as NBT compounds, runs optional `DatapackEntrySemanticValidator`,
+    and poisons the epoch on any missing, unclaimed, unsupported, out-of-order,
+    or duplicate registry/entry.
+- **Anti-forgery resource-pack verification (`ResourcePackArchive`)**:
+  - `verify_and_apply_resource_pack` validates archive emptiness and
+    `max_resource_pack_archive_bytes` **before** computing SHA-1/SHA-256, then
+    checks digests, format `34`, `PackOverlays` capability whenever format-34
+    overlays exist, every root and active-overlay asset domain (including
+    `NeoForgeCustomModelLoader` IDs and `BUILTIN_NEOFORGE_MODEL_LOADERS`), every
+    `content_references` entry against the live unrevoked Step 19
+    `PublishedContentSnapshot`, and optional `ResourcePackSemanticValidator`.
+  - Matching SHA-1 + SHA-256 + `pack_format == 34` still emits `Downloaded` +
+    `FailedReload` (never `SuccessfullyLoaded`) on any semantic or apply
+    failure. Hash mismatches emit `FailedDownload`.
+  - Required pack failures (or optional semantic rejections when
+    `fail_epoch_on_optional_pack_semantic_rejection = true`) poison and revoke
+    the entire epoch; optional rejections otherwise preserve previously active
+    packs.
+- **Monotonic phase, pop budgeting, and transactional consumer**:
+  - `ResourceSemanticsSession` enforces monotonic `Configuration -> Play` phase
+    progression (rejecting and poisoning any configuration operation or packet
+    after `Phase::Play` is observed), rejects double `bind_content_snapshot` per
+    epoch, and counts both `push` and `pop` packets against
+    `max_resource_pack_events_per_epoch`.
+  - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
+    two-phase `stage` -> `activate` commits under `Drop` rollback guards that
+    catch panics on rollback, mark the session `Failed`, and revoke the full
+    epoch if `stage` or `activate` unwinds.
+  - Live reads on `ResourceSemanticsEndpoint` automatically fail closed once a
+    bound Step 19 `PublishedContentSnapshot::is_revoked()` becomes `true`.
+  - `into_consumer()` closes, revokes, verifies clean consumer state, and
+    supports clean reconnect handoff across fresh epochs/lifetimes.
+- **Content surface audit alignment (`src/recipes_tags.rs`)**:
+  - Replaces `ContentSurfaceDisposition::DeferredToStep24` with
+    `ImplementedInStep24` and promotes all 9 Step 24 wire packets
+    (`minecraft:select_known_packs` in/out, `minecraft:registry_data` in,
+    `minecraft:resource_pack_push` config/play in, `minecraft:resource_pack_pop`
+    config/play in, `minecraft:resource_pack` config/play out).
+
+## Scope and limits
+
+- Exact target baseline: Minecraft 1.21.1 / protocol 767 / NeoForge 21.1.248
+  only.
+- Modified/added files: `src/resource_semantics.rs`, `src/lib.rs`,
+  `src/recipes_tags.rs`, `tests/resource_semantics.rs`, `tests/recipes_tags.rs`,
+  `docs/RESOURCE_SEMANTICS.md`, `docs/RECIPES_TAGS.md`, and `SHA256SUMS`.
+- Does **not** modify `Cargo.toml`/`Cargo.lock`, `GOAL.md`,
+  `COMPATIBILITY_PROGRESS.md`, `progress/compatibility.json`, `NEXT_AGENT.md`,
+  `src/loader.rs`, `src/negotiation.rs`, `src/task_order.rs`,
+  `src/content_transaction.rs`, `src/items.rs`, or
+  `integration/horizon-early-configuration.patch`.
+- Both production finish refusals (`Loader::finish_configuration`,
+  `Negotiation::finish_configuration`,
+  `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
+  latch) and all default opt-outs remain intact. Offline deterministic tests
+  only; no Minecraft server was started. **CANNOT JOIN.**
