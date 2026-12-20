@@ -3250,3 +3250,118 @@ fn panicking_pop_resource_pack_poisons_and_revokes_consumer() {
         }
     }
 }
+
+#[test]
+fn optional_pack_rollback_panic_on_activate_error_poisons_session() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (_host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw = b"rollback-panic-opt";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    let flags = Rc::new(RefCell::new(FaultFlags {
+        fail_rp_activate: true,
+        panic_rp_rollback: true,
+        ..Default::default()
+    }));
+    let mut sess = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt, limits),
+        FaultConsumer::new(flags.clone()),
+    )
+    .unwrap();
+    sess.bind_content_snapshot(snap).unwrap();
+    let p = pack_uuid(91);
+    let tok = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(p, "https://cdn.example.org/opt-rb.zip", &sha1, false, None),
+    );
+    assert!(matches!(
+        sess.verify_and_apply_resource_pack(tok, &arch),
+        Err(Error::State(_))
+    ));
+    assert_eq!(sess.state(), ResourceSessionState::Failed);
+    assert!(sess.failure().is_some());
+    assert_eq!(flags.borrow().rp_rollbacks, vec![(1, p)]);
+    assert_eq!(flags.borrow().revokes, vec![1]);
+    assert!(sess.into_consumer().is_err());
+}
+
+#[test]
+fn optional_pack_validator_err_after_snapshot_revocation_poisons_immediately() {
+    thread_local! {
+        static REVOKING_HOST: RefCell<Option<ContentTransactionHost>> = const { RefCell::new(None) };
+    }
+    struct RevokingErrPackValidator {
+        next_lt: ContentLifetime,
+    }
+    impl ResourcePackSemanticValidator for RevokingErrPackValidator {
+        fn validate_pack(
+            &self,
+            _pack_id: [u8; 16],
+            _archive: &ResourcePackArchive,
+            _snapshot: Option<&PublishedContentSnapshot>,
+        ) -> Result<()> {
+            REVOKING_HOST.with(|slot| {
+                if let Some(host) = slot.borrow_mut().as_mut() {
+                    host.rotate_lifetime(self.next_lt.clone());
+                }
+            });
+            Err(Error::Invalid("validator rejected after revocation"))
+        }
+    }
+
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (host, snap) = commit_step19_snapshot(1, lt.clone());
+    REVOKING_HOST.with(|slot| {
+        *slot.borrow_mut() = Some(host);
+    });
+    let offer = SelectKnownPacksPacket {
+        known_packs: vec![],
+    }
+    .encode(limits)
+    .unwrap();
+    let raw = b"val-err-revoked";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    let mut sess = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    sess.bind_content_snapshot(snap).unwrap();
+    sess.handle_select_known_packs(&offer).unwrap();
+    sess.commit_datapack_state().unwrap();
+    sess.set_resource_pack_validator(Arc::new(RevokingErrPackValidator {
+        next_lt: lifetime(2),
+    }));
+
+    let tok = accept_push(
+        &mut sess,
+        Phase::Configuration,
+        &push_wire(
+            pack_uuid(92),
+            "https://cdn.example.org/val-rev.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    let res = sess.verify_and_apply_resource_pack(tok, &arch);
+    REVOKING_HOST.with(|slot| {
+        let _ = slot.borrow_mut().take();
+    });
+    assert!(matches!(res, Err(Error::State(_))));
+    assert_eq!(sess.state(), ResourceSessionState::Failed);
+    assert!(sess
+        .consumer()
+        .unwrap()
+        .active_datapack_state(1, &lt)
+        .is_none());
+    assert!(sess.verify_ready_for_play_evidence().is_err());
+}

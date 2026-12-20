@@ -2664,6 +2664,11 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         if self.state != ResourceSessionState::Active {
             return Err(Error::State("resource semantics session is not active"));
         }
+        if self.revocation_failed {
+            return Err(self.poison(Error::State(
+                "resource semantics consumer revocation previously failed",
+            )));
+        }
         if self
             .content_snapshot
             .as_ref()
@@ -3477,27 +3482,17 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         }
 
         if let Some(ref validator) = self.resource_pack_validator {
-            let validation_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                validator.validate_pack(pending.id, archive, self.content_snapshot.as_ref())
-            }));
-            match validation_res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    let msg = err.to_string();
-                    return Ok(self.reject_apply(
-                        pending,
-                        ResourcePackRejectionReason::CustomSemanticValidationFailed(msg),
-                        true,
-                        limits.fail_epoch_on_optional_pack_semantic_rejection,
-                        err,
-                    ));
-                }
-                Err(_) => {
-                    return Err(
-                        self.poison(Error::State("resource pack semantic validator panicked"))
-                    );
-                }
-            }
+            let validation_outcome =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    validator.validate_pack(pending.id, archive, self.content_snapshot.as_ref())
+                })) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Err(
+                            self.poison(Error::State("resource pack semantic validator panicked"))
+                        );
+                    }
+                };
             if self
                 .content_snapshot
                 .as_ref()
@@ -3506,6 +3501,16 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                 return Err(self.poison(Error::State(
                     "bound content snapshot was revoked during resource pack validation",
                 )));
+            }
+            if let Err(err) = validation_outcome {
+                let msg = err.to_string();
+                return Ok(self.reject_apply(
+                    pending,
+                    ResourcePackRejectionReason::CustomSemanticValidationFailed(msg),
+                    true,
+                    limits.fail_epoch_on_optional_pack_semantic_rejection,
+                    err,
+                ));
             }
         }
 
@@ -3564,10 +3569,11 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         };
 
         if let Err(err) = apply_res {
-            if self
-                .content_snapshot
-                .as_ref()
-                .is_some_and(PublishedContentSnapshot::is_revoked)
+            if self.revocation_failed
+                || self
+                    .content_snapshot
+                    .as_ref()
+                    .is_some_and(PublishedContentSnapshot::is_revoked)
             {
                 return Err(self.poison(err));
             }

@@ -91,17 +91,21 @@ configuration/play resource packs on top of
     `FailedReload` (never `SuccessfullyLoaded`) on any semantic or apply
     failure. Hash mismatches emit `FailedDownload`.
   - Required pack failures (or optional semantic rejections when
-    `fail_epoch_on_optional_pack_semantic_rejection = true`, or snapshot
-    revocation during validation/commit) poison and revoke the entire epoch;
-    optional rejections otherwise preserve previously active packs.
+    `fail_epoch_on_optional_pack_semantic_rejection = true`, snapshot
+    revocation during validation/commit including before returning an optional
+    validator error, or a panicking consumer rollback) poison and revoke the
+    entire epoch; optional rejections otherwise preserve previously active
+    packs.
 - **Monotonic phase, pop budgeting, and transactional consumer**:
   - `ResourceSemanticsSession` enforces monotonic `Configuration -> Play` phase
     progression (rejecting and poisoning any configuration operation or packet
-    after `Phase::Play` is observed), requires `bind_content_snapshot` before
-    datapack or resource-pack processing begins (matching NeoForge 21.1.248
-    `neoforge:sync_registries` ordering), rejects double
-    `bind_content_snapshot` per epoch, and counts both `push` and `pop` packets
-    against `max_resource_pack_events_per_epoch`.
+    after `Phase::Play` is observed), requires any `bind_content_snapshot` call
+    to happen before datapack or resource-pack processing begins (optional when
+    `required_content_registries` is empty and no pack depends on Step 19
+    content; required before processing whenever `required_content_registries`
+    is non-empty, matching NeoForge 21.1.248 `neoforge:sync_registries`
+    ordering), rejects double `bind_content_snapshot` per epoch, and counts both
+    `push` and `pop` packets against `max_resource_pack_events_per_epoch`.
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
     validate registry wire-order integrity, reject already-revoked snapshots,
