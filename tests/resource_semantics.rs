@@ -20,12 +20,12 @@ use horizon_neoforge_compat::{
         LocalPackRegistryEntry, PackFormatRange, PackKind, PackMetadata, PackOverlaySpec,
         PublishedDatapackState, ResolvedDatapackEntrySource, ResourceAssetDomain,
         ResourcePackAction, ResourcePackApplyOutcome, ResourcePackArchive, ResourcePackAsset,
-        ResourcePackHash, ResourcePackPopPacket, ResourcePackPushDecision, ResourcePackPushPacket,
-        ResourcePackRejectionReason, ResourcePackResponsePacket, ResourcePackSemanticValidator,
-        ResourceSemanticsConsumer, ResourceSemanticsEndpoint, ResourceSemanticsLimits,
-        ResourceSemanticsSession, ResourceSemanticsUnavailableReason, ResourceSessionState,
-        SelectKnownPacksPacket, Sha1Digest, Sha256Digest, VerifiedResourcePack,
-        DATA_PACK_FORMAT_1_21_1, RESOURCE_PACK_FORMAT_1_21_1,
+        ResourcePackHash, ResourcePackOfferToken, ResourcePackPopPacket, ResourcePackPushDecision,
+        ResourcePackPushPacket, ResourcePackRejectionReason, ResourcePackResponsePacket,
+        ResourcePackSemanticValidator, ResourceSemanticsConsumer, ResourceSemanticsEndpoint,
+        ResourceSemanticsLimits, ResourceSemanticsSession, ResourceSemanticsUnavailableReason,
+        ResourceSessionState, SelectKnownPacksPacket, Sha1Digest, Sha256Digest,
+        VerifiedResourcePack, DATA_PACK_FORMAT_1_21_1, RESOURCE_PACK_FORMAT_1_21_1,
     },
     task_order::{ConfigurationTaskBundle, ConfigurationTaskRunner, TaskGraphPolicy},
     Error, Result, MINECRAFT, NEOFORGE, PROTOCOL,
@@ -330,7 +330,7 @@ impl ResourcePackSemanticValidator for RejectingPackValidator {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct FaultFlags {
     fail_dp_stage: bool,
     fail_dp_activate: bool,
@@ -341,6 +341,9 @@ struct FaultFlags {
     panic_rp_stage: bool,
     panic_rp_activate: bool,
     panic_rp_rollback: bool,
+    panic_rp_pop: bool,
+    rotate_on_dp_activate: Option<(Rc<RefCell<ContentTransactionHost>>, ContentLifetime)>,
+    rotate_on_rp_activate: Option<(Rc<RefCell<ContentTransactionHost>>, ContentLifetime)>,
     leave_dirty_on_revoke: bool,
     dp_rollbacks: Vec<u64>,
     rp_rollbacks: Vec<(u64, [u8; 16])>,
@@ -375,15 +378,21 @@ impl ResourceSemanticsConsumer for FaultConsumer {
     }
 
     fn activate_datapack_state(&mut self, epoch: u64) -> Result<()> {
-        let f = self.flags.borrow();
-        if f.panic_dp_activate {
-            panic!("injected dp activate panic");
+        let rotate = {
+            let mut f = self.flags.borrow_mut();
+            if f.panic_dp_activate {
+                panic!("injected dp activate panic");
+            }
+            if f.fail_dp_activate {
+                return Err(Error::State("injected dp activate error"));
+            }
+            f.rotate_on_dp_activate.take()
+        };
+        let res = self.inner.activate_datapack_state(epoch);
+        if let Some((host, next_lt)) = rotate {
+            host.borrow_mut().rotate_lifetime(next_lt);
         }
-        if f.fail_dp_activate {
-            return Err(Error::State("injected dp activate error"));
-        }
-        drop(f);
-        self.inner.activate_datapack_state(epoch)
+        res
     }
 
     fn rollback_datapack_state(&mut self, epoch: u64) {
@@ -404,15 +413,21 @@ impl ResourceSemanticsConsumer for FaultConsumer {
     }
 
     fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
-        let f = self.flags.borrow();
-        if f.panic_rp_activate {
-            panic!("injected rp activate panic");
+        let rotate = {
+            let mut f = self.flags.borrow_mut();
+            if f.panic_rp_activate {
+                panic!("injected rp activate panic");
+            }
+            if f.fail_rp_activate {
+                return Err(Error::State("injected rp activate error"));
+            }
+            f.rotate_on_rp_activate.take()
+        };
+        let res = self.inner.activate_resource_pack(epoch, pack_id);
+        if let Some((host, next_lt)) = rotate {
+            host.borrow_mut().rotate_lifetime(next_lt);
         }
-        if f.fail_rp_activate {
-            return Err(Error::State("injected rp activate error"));
-        }
-        drop(f);
-        self.inner.activate_resource_pack(epoch, pack_id)
+        res
     }
 
     fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) {
@@ -428,6 +443,9 @@ impl ResourceSemanticsConsumer for FaultConsumer {
     }
 
     fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+        if self.flags.borrow().panic_rp_pop {
+            panic!("injected rp pop panic");
+        }
         self.inner.pop_resource_pack(epoch, pack_id);
     }
 
@@ -447,6 +465,17 @@ impl ResourceSemanticsConsumer for FaultConsumer {
             return Err(Error::State("consumer left dirty on revoke"));
         }
         self.inner.verify_clean_state()
+    }
+}
+
+fn accept_push<C: ResourceSemanticsConsumer>(
+    sess: &mut ResourceSemanticsSession<C>,
+    phase: Phase,
+    wire: &[u8],
+) -> ResourcePackOfferToken {
+    match sess.handle_resource_pack_push(phase, wire).unwrap() {
+        ResourcePackPushDecision::Accepted { offer, .. } => offer,
+        other => panic!("expected Accepted resource pack push, got {other:?}"),
     }
 }
 
@@ -756,6 +785,10 @@ fn pack_metadata_validates_mc_1_21_1_formats_and_overlays() {
 #[test]
 fn resource_pack_url_hygiene_and_hash_policy() {
     assert!(validate_resource_pack_url("https://cdn.example.org/p.zip", false, 2048).is_ok());
+    assert!(
+        validate_resource_pack_url("https://cdn.example.org/my%20pack%2B1.zip", false, 2048)
+            .is_ok()
+    );
     assert!(validate_resource_pack_url("https://127.0.0.1:8443/p.zip", false, 2048).is_ok());
     assert!(validate_resource_pack_url("https://[::1]:8443/p.zip", false, 2048).is_ok());
     assert!(validate_resource_pack_url("http://cdn.example.org/p.zip", false, 2048).is_err());
@@ -766,7 +799,17 @@ fn resource_pack_url_hygiene_and_hash_policy() {
         "ftp://example.org/p.zip",
         "https://user:pass@example.org/p.zip",
         "https://example.org/../secret.zip",
+        "https://example.org/./secret.zip",
+        "https://example.org/%2e/secret.zip",
         "https://example.org/%2e%2e/secret.zip",
+        "https://example.org/.%2e/secret.zip",
+        "https://example.org/%2e./secret.zip",
+        "https://example.org/%2E%2e/secret.zip",
+        "https://example.org/a%2fb.zip",
+        "https://example.org/a%5Cb.zip",
+        "https://example.org/a%00b.zip",
+        "https://example.org/a%2",
+        "https://example.org/a%zz",
         "https://example.org/a\\b.zip",
         "https://example.org:0/p.zip",
         "https://example.org:99999/p.zip",
@@ -1248,11 +1291,11 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
     .unwrap();
     sess.bind_content_snapshot(snap.clone()).unwrap();
     let p1 = pack_uuid(1);
-    sess.handle_resource_pack_push(
+    let t1 = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p1, "https://cdn.example.org/p1.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     let arch1 = sample_archive(
         raw,
         resource_meta(vec![]),
@@ -1263,7 +1306,7 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
             vec![],
         )],
     );
-    match sess.verify_and_apply_resource_pack(p1, &arch1).unwrap() {
+    match sess.verify_and_apply_resource_pack(t1, &arch1).unwrap() {
         ResourcePackApplyOutcome::Rejected {
             reason,
             responses,
@@ -1285,16 +1328,18 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
             );
             assert!(!epoch_poisoned);
         }
-        ResourcePackApplyOutcome::Applied { .. } => panic!("must not forge pack support"),
+        ResourcePackApplyOutcome::Applied { .. } | ResourcePackApplyOutcome::StaleOffer { .. } => {
+            panic!("must not forge pack support")
+        }
     }
 
     // Case 2: unimplemented NeoForge custom model loader.
     let p2 = pack_uuid(2);
-    sess.handle_resource_pack_push(
+    let t2 = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p2, "https://cdn.example.org/p2.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     let arch2 = sample_archive(
         raw,
         resource_meta(vec![]),
@@ -1306,7 +1351,7 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
         )],
     );
     assert!(matches!(
-        sess.verify_and_apply_resource_pack(p2, &arch2).unwrap(),
+        sess.verify_and_apply_resource_pack(t2, &arch2).unwrap(),
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::UnsupportedResourceDomain(
                 ResourceAssetDomain::NeoForgeCustomModelLoader(_)
@@ -1317,11 +1362,11 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
 
     // Case 3: active format-34 overlay with unimplemented domain (Fonts).
     let p3 = pack_uuid(3);
-    sess.handle_resource_pack_push(
+    let t3 = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p3, "https://cdn.example.org/p3.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     let arch3 = sample_archive(
         raw,
         resource_meta(vec![PackOverlaySpec {
@@ -1337,7 +1382,7 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
         )],
     );
     assert!(matches!(
-        sess.verify_and_apply_resource_pack(p3, &arch3).unwrap(),
+        sess.verify_and_apply_resource_pack(t3, &arch3).unwrap(),
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::UnsupportedResourceDomain(
                 ResourceAssetDomain::Fonts
@@ -1362,12 +1407,11 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
     let mut s_no_ov =
         ResourceSemanticsSession::new(1, no_ov_inv, ResourceSemanticsEndpoint::new()).unwrap();
     let p4 = pack_uuid(4);
-    s_no_ov
-        .handle_resource_pack_push(
-            Phase::Configuration,
-            &push_wire(p4, "https://cdn.example.org/p4.zip", &sha1, true, None),
-        )
-        .unwrap();
+    let t4 = accept_push(
+        &mut s_no_ov,
+        Phase::Configuration,
+        &push_wire(p4, "https://cdn.example.org/p4.zip", &sha1, true, None),
+    );
     let arch4 = sample_archive(
         raw,
         resource_meta(vec![PackOverlaySpec {
@@ -1382,7 +1426,7 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
             vec![],
         )],
     );
-    match s_no_ov.verify_and_apply_resource_pack(p4, &arch4).unwrap() {
+    match s_no_ov.verify_and_apply_resource_pack(t4, &arch4).unwrap() {
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::UnsupportedOverlay,
             epoch_poisoned: true,
@@ -1409,11 +1453,11 @@ fn resource_pack_inactive_overlay_ignored_and_builtin_neoforge_loader_supported(
     .unwrap();
     sess.bind_content_snapshot(snap).unwrap();
     let pid = pack_uuid(10);
-    sess.handle_resource_pack_push(
+    let tok = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(pid, "https://cdn.example.org/good.zip", &sha1, true, None),
-    )
-    .unwrap();
+    );
 
     let arch = sample_archive(
         raw,
@@ -1438,7 +1482,7 @@ fn resource_pack_inactive_overlay_ignored_and_builtin_neoforge_loader_supported(
             ),
         ],
     );
-    match sess.verify_and_apply_resource_pack(pid, &arch).unwrap() {
+    match sess.verify_and_apply_resource_pack(tok, &arch).unwrap() {
         ResourcePackApplyOutcome::Applied { pack, responses } => {
             assert_eq!(pack.sha1, Sha1Digest::compute(raw));
             assert_eq!(pack.sha256, Sha256Digest::compute(raw));
@@ -1452,6 +1496,9 @@ fn resource_pack_inactive_overlay_ignored_and_builtin_neoforge_loader_supported(
         }
         ResourcePackApplyOutcome::Rejected { reason, .. } => {
             panic!("unexpected rejection: {reason:?}")
+        }
+        ResourcePackApplyOutcome::StaleOffer { offer } => {
+            panic!("unexpected stale offer: {offer:?}")
         }
     }
 }
@@ -1475,11 +1522,11 @@ fn resource_pack_content_references_validator_and_hash_mismatch() {
 
     // Missing content reference.
     let p1 = pack_uuid(1);
-    sess.handle_resource_pack_push(
+    let t1 = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p1, "https://cdn.example.org/p1.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     let arch_missing = sample_archive(
         raw,
         resource_meta(vec![]),
@@ -1491,7 +1538,7 @@ fn resource_pack_content_references_validator_and_hash_mismatch() {
         )],
     );
     assert!(matches!(
-        sess.verify_and_apply_resource_pack(p1, &arch_missing)
+        sess.verify_and_apply_resource_pack(t1, &arch_missing)
             .unwrap(),
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::MissingContentReference(_),
@@ -1501,11 +1548,11 @@ fn resource_pack_content_references_validator_and_hash_mismatch() {
 
     // Custom validator rejection.
     let p2 = pack_uuid(2);
-    sess.handle_resource_pack_push(
+    let t2 = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p2, "https://cdn.example.org/p2.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     let arch_bad = sample_archive(
         raw,
         resource_meta(vec![]),
@@ -1517,7 +1564,7 @@ fn resource_pack_content_references_validator_and_hash_mismatch() {
         )],
     );
     assert!(matches!(
-        sess.verify_and_apply_resource_pack(p2, &arch_bad).unwrap(),
+        sess.verify_and_apply_resource_pack(t2, &arch_bad).unwrap(),
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::CustomSemanticValidationFailed(_),
             ..
@@ -1526,14 +1573,14 @@ fn resource_pack_content_references_validator_and_hash_mismatch() {
 
     // Download SHA-1 mismatch emits FailedDownload only.
     let p3 = pack_uuid(3);
-    sess.handle_resource_pack_push(
+    let t3 = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p3, "https://cdn.example.org/p3.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     let arch_tampered = sample_archive(b"tampered", resource_meta(vec![]), vec![]);
     match sess
-        .verify_and_apply_resource_pack(p3, &arch_tampered)
+        .verify_and_apply_resource_pack(t3, &arch_tampered)
         .unwrap()
     {
         ResourcePackApplyOutcome::Rejected {
@@ -1553,7 +1600,8 @@ fn resource_pack_content_references_validator_and_hash_mismatch() {
     // Empty archive maps to HostApplyFailed.
     let p4 = pack_uuid(4);
     let empty_sha1 = Sha1Digest::compute(b"").to_hex();
-    sess.handle_resource_pack_push(
+    let t4 = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(
             p4,
@@ -1562,11 +1610,10 @@ fn resource_pack_content_references_validator_and_hash_mismatch() {
             false,
             None,
         ),
-    )
-    .unwrap();
+    );
     let arch_empty = sample_archive(b"", resource_meta(vec![]), vec![]);
     assert!(matches!(
-        sess.verify_and_apply_resource_pack(p4, &arch_empty)
+        sess.verify_and_apply_resource_pack(t4, &arch_empty)
             .unwrap(),
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::HostApplyFailed(_),
@@ -1600,11 +1647,11 @@ fn resource_pack_required_vs_optional_failure_policy_and_decline() {
 
     // Apply one good pack first.
     let p_good = pack_uuid(1);
-    sess.handle_resource_pack_push(
+    let t_good = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p_good, "https://cdn.example.org/g.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     let good_arch = sample_archive(
         raw,
         resource_meta(vec![]),
@@ -1616,7 +1663,7 @@ fn resource_pack_required_vs_optional_failure_policy_and_decline() {
         )],
     );
     assert!(matches!(
-        sess.verify_and_apply_resource_pack(p_good, &good_arch)
+        sess.verify_and_apply_resource_pack(t_good, &good_arch)
             .unwrap(),
         ResourcePackApplyOutcome::Applied { .. }
     ));
@@ -1651,23 +1698,27 @@ fn resource_pack_required_vs_optional_failure_policy_and_decline() {
 
     // Optional decline & download failure keep session active.
     let p_opt = pack_uuid(3);
-    sess.handle_resource_pack_push(
+    let t_opt = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p_opt, "https://cdn.example.org/o.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     assert_eq!(
-        sess.decline_optional_resource_pack(p_opt).unwrap().action,
+        sess.decline_optional_resource_pack(t_opt)
+            .unwrap()
+            .unwrap()
+            .action,
         ResourcePackAction::Declined
     );
     let p_dl = pack_uuid(4);
-    sess.handle_resource_pack_push(
+    let t_dl = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p_dl, "https://cdn.example.org/d.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     assert_eq!(
-        sess.report_resource_pack_download_failed(p_dl)
+        sess.report_resource_pack_download_failed(t_dl)
+            .unwrap()
             .unwrap()
             .action,
         ResourcePackAction::FailedDownload
@@ -1675,15 +1726,15 @@ fn resource_pack_required_vs_optional_failure_policy_and_decline() {
 
     // Pending required pack blocks verify_ready_for_play_evidence.
     let p_req = pack_uuid(5);
-    sess.handle_resource_pack_push(
+    let t_req = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p_req, "https://cdn.example.org/r.zip", &sha1, true, None),
-    )
-    .unwrap();
+    );
     assert!(sess.verify_ready_for_play_evidence().is_err());
 
     // Declining required pack poisons epoch and revokes consumer.
-    assert!(sess.decline_optional_resource_pack(p_req).is_err());
+    assert!(sess.decline_optional_resource_pack(t_req).is_err());
     assert_eq!(sess.state(), ResourceSessionState::Failed);
     assert!(sess
         .consumer()
@@ -1704,12 +1755,11 @@ fn resource_pack_required_vs_optional_failure_policy_and_decline() {
     .unwrap();
     s_strict.bind_content_snapshot(snap).unwrap();
     let p_s = pack_uuid(6);
-    s_strict
-        .handle_resource_pack_push(
-            Phase::Configuration,
-            &push_wire(p_s, "https://cdn.example.org/s.zip", &sha1, false, None),
-        )
-        .unwrap();
+    let t_s = accept_push(
+        &mut s_strict,
+        Phase::Configuration,
+        &push_wire(p_s, "https://cdn.example.org/s.zip", &sha1, false, None),
+    );
     let bad_arch = sample_archive(
         raw,
         resource_meta(vec![]),
@@ -1722,7 +1772,7 @@ fn resource_pack_required_vs_optional_failure_policy_and_decline() {
     );
     assert!(matches!(
         s_strict
-            .verify_and_apply_resource_pack(p_s, &bad_arch)
+            .verify_and_apply_resource_pack(t_s, &bad_arch)
             .unwrap(),
         ResourcePackApplyOutcome::Rejected {
             epoch_poisoned: true,
@@ -1764,19 +1814,19 @@ fn resource_pack_configuration_and_play_push_apply_pop_lifecycle() {
     let p1 = pack_uuid(1);
     let p2 = pack_uuid(2);
     let p3 = pack_uuid(3);
-    sess.handle_resource_pack_push(
+    let t1 = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(p1, "https://cdn.example.org/1.zip", &sha1, false, None),
-    )
-    .unwrap();
-    sess.verify_and_apply_resource_pack(p1, &arch).unwrap();
+    );
+    sess.verify_and_apply_resource_pack(t1, &arch).unwrap();
 
-    sess.handle_resource_pack_push(
+    let t2 = accept_push(
+        &mut sess,
         Phase::Play,
         &push_wire(p2, "https://cdn.example.org/2.zip", &sha1, false, None),
-    )
-    .unwrap();
-    sess.verify_and_apply_resource_pack(p2, &arch).unwrap();
+    );
+    sess.verify_and_apply_resource_pack(t2, &arch).unwrap();
 
     sess.handle_resource_pack_push(
         Phase::Play,
@@ -1905,11 +1955,11 @@ fn full_step19_integration_and_revocation_cascades_immediately() {
     let raw = b"step19-pack";
     let sha1 = Sha1Digest::compute(raw).to_hex();
     let pid = pack_uuid(9);
-    sess.handle_resource_pack_push(
+    let tok = accept_push(
+        &mut sess,
         Phase::Configuration,
         &push_wire(pid, "https://cdn.example.org/s19.zip", &sha1, true, None),
-    )
-    .unwrap();
+    );
     let arch = sample_archive(
         raw,
         resource_meta(vec![]),
@@ -1921,7 +1971,7 @@ fn full_step19_integration_and_revocation_cascades_immediately() {
         )],
     );
     assert!(matches!(
-        sess.verify_and_apply_resource_pack(pid, &arch).unwrap(),
+        sess.verify_and_apply_resource_pack(tok, &arch).unwrap(),
         ResourcePackApplyOutcome::Applied { .. }
     ));
 
@@ -2016,23 +2066,23 @@ fn transactional_error_and_panic_rollback_for_datapacks_and_resource_packs() {
     .unwrap();
     s3.bind_content_snapshot(snap.clone()).unwrap();
     let p_keep = pack_uuid(1);
-    s3.handle_resource_pack_push(
+    let t_keep = accept_push(
+        &mut s3,
         Phase::Play,
         &push_wire(p_keep, "https://cdn.example.org/k.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     assert!(matches!(
-        s3.verify_and_apply_resource_pack(p_keep, &arch).unwrap(),
+        s3.verify_and_apply_resource_pack(t_keep, &arch).unwrap(),
         ResourcePackApplyOutcome::Applied { .. }
     ));
     f3.borrow_mut().fail_rp_activate = true;
     let p_fail = pack_uuid(2);
-    s3.handle_resource_pack_push(
+    let t_fail = accept_push(
+        &mut s3,
         Phase::Play,
         &push_wire(p_fail, "https://cdn.example.org/f.zip", &sha1, false, None),
-    )
-    .unwrap();
-    match s3.verify_and_apply_resource_pack(p_fail, &arch).unwrap() {
+    );
+    match s3.verify_and_apply_resource_pack(t_fail, &arch).unwrap() {
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::HostApplyFailed(_),
             responses,
@@ -2070,7 +2120,8 @@ fn transactional_error_and_panic_rollback_for_datapacks_and_resource_packs() {
     .unwrap();
     s4.bind_content_snapshot(snap.clone()).unwrap();
     let p_prev = pack_uuid(10);
-    s4.handle_resource_pack_push(
+    let t_prev = accept_push(
+        &mut s4,
         Phase::Play,
         &push_wire(
             p_prev,
@@ -2079,10 +2130,9 @@ fn transactional_error_and_panic_rollback_for_datapacks_and_resource_packs() {
             false,
             None,
         ),
-    )
-    .unwrap();
+    );
     assert!(matches!(
-        s4.verify_and_apply_resource_pack(p_prev, &arch).unwrap(),
+        s4.verify_and_apply_resource_pack(t_prev, &arch).unwrap(),
         ResourcePackApplyOutcome::Applied { .. }
     ));
     assert_eq!(
@@ -2096,13 +2146,13 @@ fn transactional_error_and_panic_rollback_for_datapacks_and_resource_packs() {
     f4.borrow_mut().panic_rp_stage = true;
     f4.borrow_mut().leave_dirty_on_revoke = true;
     let p_pan = pack_uuid(3);
-    s4.handle_resource_pack_push(
+    let t_pan = accept_push(
+        &mut s4,
         Phase::Play,
         &push_wire(p_pan, "https://cdn.example.org/p.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     assert!(catch_unwind(AssertUnwindSafe(|| {
-        let _ = s4.verify_and_apply_resource_pack(p_pan, &arch);
+        let _ = s4.verify_and_apply_resource_pack(t_pan, &arch);
     }))
     .is_err());
     assert_eq!(s4.state(), ResourceSessionState::Failed);
@@ -2119,7 +2169,8 @@ fn transactional_error_and_panic_rollback_for_datapacks_and_resource_packs() {
     .unwrap();
     s5.bind_content_snapshot(snap).unwrap();
     let p_prev5 = pack_uuid(11);
-    s5.handle_resource_pack_push(
+    let t_prev5 = accept_push(
+        &mut s5,
         Phase::Play,
         &push_wire(
             p_prev5,
@@ -2128,22 +2179,21 @@ fn transactional_error_and_panic_rollback_for_datapacks_and_resource_packs() {
             false,
             None,
         ),
-    )
-    .unwrap();
+    );
     assert!(matches!(
-        s5.verify_and_apply_resource_pack(p_prev5, &arch).unwrap(),
+        s5.verify_and_apply_resource_pack(t_prev5, &arch).unwrap(),
         ResourcePackApplyOutcome::Applied { .. }
     ));
     f5.borrow_mut().panic_rp_stage = true;
     f5.borrow_mut().panic_rp_rollback = true;
     let p_pan5 = pack_uuid(12);
-    s5.handle_resource_pack_push(
+    let t_pan5 = accept_push(
+        &mut s5,
         Phase::Play,
         &push_wire(p_pan5, "https://cdn.example.org/p5.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     assert!(catch_unwind(AssertUnwindSafe(|| {
-        let _ = s5.verify_and_apply_resource_pack(p_pan5, &arch);
+        let _ = s5.verify_and_apply_resource_pack(t_pan5, &arch);
     }))
     .is_err());
     assert_eq!(s5.state(), ResourceSessionState::Failed);
@@ -2180,14 +2230,13 @@ fn clean_reconnect_handoff_via_into_consumer_isolates_epochs() {
     let raw = b"ep1-pack";
     let sha1 = Sha1Digest::compute(raw).to_hex();
     let p1 = pack_uuid(1);
+    let t1 = accept_push(
+        &mut sess1,
+        Phase::Play,
+        &push_wire(p1, "https://cdn.example.org/e1.zip", &sha1, false, None),
+    );
     sess1
-        .handle_resource_pack_push(
-            Phase::Play,
-            &push_wire(p1, "https://cdn.example.org/e1.zip", &sha1, false, None),
-        )
-        .unwrap();
-    sess1
-        .verify_and_apply_resource_pack(p1, &sample_archive(raw, resource_meta(vec![]), vec![]))
+        .verify_and_apply_resource_pack(t1, &sample_archive(raw, resource_meta(vec![]), vec![]))
         .unwrap();
 
     let ep = sess1.into_consumer().expect("clean handoff");
@@ -2404,17 +2453,20 @@ fn unhashed_and_malformed_hash_resource_pack_policies() {
     .unwrap();
     s2.bind_content_snapshot(snap).unwrap();
     let p_unh = pack_uuid(4);
-    assert!(matches!(
-        s2.handle_resource_pack_push(
+    let t_unh = match s2
+        .handle_resource_pack_push(
             Phase::Play,
-            &push_wire(p_unh, "https://cdn.example.org/ok.zip", "", false, None)
+            &push_wire(p_unh, "https://cdn.example.org/ok.zip", "", false, None),
         )
-        .unwrap(),
+        .unwrap()
+    {
         ResourcePackPushDecision::Accepted {
+            offer,
             expected_sha1: ResourcePackHash::None,
             ..
-        }
-    ));
+        } => offer,
+        other => panic!("expected Accepted unhashing pack, got {other:?}"),
+    };
     let unimpl_arch = sample_archive(
         b"unhashed-but-unimplemented",
         resource_meta(vec![]),
@@ -2426,7 +2478,7 @@ fn unhashed_and_malformed_hash_resource_pack_policies() {
         )],
     );
     assert!(matches!(
-        s2.verify_and_apply_resource_pack(p_unh, &unimpl_arch)
+        s2.verify_and_apply_resource_pack(t_unh, &unimpl_arch)
             .unwrap(),
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::UnsupportedResourceDomain(
@@ -2459,14 +2511,14 @@ fn direct_session_rotate_lifetime_revokes_consumer_and_poisons() {
     let raw = b"lt-pack";
     let sha1 = Sha1Digest::compute(raw).to_hex();
     let p1 = pack_uuid(1);
-    sess.handle_resource_pack_push(
+    let t1 = accept_push(
+        &mut sess,
         Phase::Play,
         &push_wire(p1, "https://cdn.example.org/lt.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     assert!(matches!(
         sess.verify_and_apply_resource_pack(
-            p1,
+            t1,
             &sample_archive(raw, resource_meta(vec![]), vec![])
         )
         .unwrap(),
@@ -2526,14 +2578,14 @@ fn double_bind_backward_phase_and_oversized_archive_refuse() {
     .unwrap();
     s2.bind_content_snapshot(snap.clone()).unwrap();
     let p_big = pack_uuid(1);
-    s2.handle_resource_pack_push(
+    let t_big = accept_push(
+        &mut s2,
         Phase::Configuration,
         &push_wire(p_big, "https://cdn.example.org/big.zip", &sha1, false, None),
-    )
-    .unwrap();
+    );
     let big_arch = sample_archive(b"0123456789abcdefX", resource_meta(vec![]), vec![]);
     assert!(matches!(
-        s2.verify_and_apply_resource_pack(p_big, &big_arch).unwrap(),
+        s2.verify_and_apply_resource_pack(t_big, &big_arch).unwrap(),
         ResourcePackApplyOutcome::Rejected {
             reason: ResourcePackRejectionReason::HostApplyFailed(_),
             responses,
@@ -2597,4 +2649,604 @@ fn double_bind_backward_phase_and_oversized_archive_refuse() {
         Err(Error::State(_))
     ));
     assert_eq!(s4.state(), ResourceSessionState::Failed);
+}
+
+#[test]
+fn registry_data_preserves_wire_order_numeric_ids_and_digest_sensitivity() {
+    use horizon_neoforge_compat::resource_semantics::{RegistryDataEntry, RegistryDataPacket};
+
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let empty_offer = SelectKnownPacksPacket {
+        known_packs: vec![],
+    }
+    .encode(limits)
+    .unwrap();
+
+    let mk_inventory = || {
+        let mut dp = BTreeMap::new();
+        dp.insert(
+            DatapackSemanticDomain::SyncedRegistryData(id("minecraft:damage_type")),
+            proof(1),
+        );
+        HostResourceSemanticsInventory::new(
+            lt.clone(),
+            limits,
+            dp,
+            BTreeMap::new(),
+            BTreeSet::from([id("minecraft:damage_type")]),
+            BTreeSet::new(),
+            vec![],
+        )
+        .unwrap()
+    };
+
+    let entry_z = RegistryDataEntry {
+        id: id("test:z"),
+        data: Some(nbt_compound(&[("msg", "z")])),
+    };
+    let entry_a = RegistryDataEntry {
+        id: id("test:a"),
+        data: Some(nbt_compound(&[("msg", "a")])),
+    };
+
+    let rd_za = RegistryDataPacket {
+        registry: id("minecraft:damage_type"),
+        entries: vec![entry_z.clone(), entry_a.clone()],
+    }
+    .encode(limits)
+    .unwrap();
+    let rd_az = RegistryDataPacket {
+        registry: id("minecraft:damage_type"),
+        entries: vec![entry_a, entry_z],
+    }
+    .encode(limits)
+    .unwrap();
+
+    let mut s_za =
+        ResourceSemanticsSession::new(1, mk_inventory(), ResourceSemanticsEndpoint::new()).unwrap();
+    s_za.handle_select_known_packs(&empty_offer).unwrap();
+    s_za.handle_registry_data(&rd_za).unwrap();
+    let pub_za = s_za.commit_datapack_state().unwrap();
+
+    let reg_za = pub_za.registries.get(&id("minecraft:damage_type")).unwrap();
+    assert_eq!(reg_za.ordered_ids, vec![id("test:z"), id("test:a")]);
+    assert_eq!(reg_za.resolve_by_wire_id(0).unwrap().id, id("test:z"));
+    assert_eq!(reg_za.resolve_by_wire_id(0).unwrap().wire_id, 0);
+    assert_eq!(reg_za.resolve_by_wire_id(1).unwrap().id, id("test:a"));
+    assert_eq!(reg_za.resolve_by_wire_id(1).unwrap().wire_id, 1);
+    assert!(reg_za.resolve_by_wire_id(2).is_none());
+    let wire_iter_ids: Vec<&Id> = reg_za.iter_wire_order().map(|e| &e.id).collect();
+    assert_eq!(wire_iter_ids, vec![&id("test:z"), &id("test:a")]);
+
+    let ep = s_za.consumer().unwrap();
+    assert_eq!(
+        ep.resolve_datapack_entry_by_wire_id(1, &lt, &id("minecraft:damage_type"), 0)
+            .unwrap()
+            .id,
+        id("test:z")
+    );
+    assert_eq!(
+        ep.resolve_datapack_entry_by_wire_id(1, &lt, &id("minecraft:damage_type"), 1)
+            .unwrap()
+            .id,
+        id("test:a")
+    );
+    assert!(ep
+        .resolve_datapack_entry_by_wire_id(1, &lt, &id("minecraft:damage_type"), 2)
+        .is_err());
+    assert!(ep
+        .resolve_datapack_entry_by_wire_id(2, &lt, &id("minecraft:damage_type"), 0)
+        .is_err());
+    assert!(ep
+        .resolve_datapack_entry_by_wire_id(1, &lifetime(2), &id("minecraft:damage_type"), 0)
+        .is_err());
+
+    let mut s_az =
+        ResourceSemanticsSession::new(1, mk_inventory(), ResourceSemanticsEndpoint::new()).unwrap();
+    s_az.handle_select_known_packs(&empty_offer).unwrap();
+    s_az.handle_registry_data(&rd_az).unwrap();
+    let pub_az = s_az.commit_datapack_state().unwrap();
+
+    let reg_az = pub_az.registries.get(&id("minecraft:damage_type")).unwrap();
+    assert_eq!(reg_az.ordered_ids, vec![id("test:a"), id("test:z")]);
+    assert_eq!(reg_az.resolve_by_wire_id(0).unwrap().id, id("test:a"));
+    assert_eq!(reg_az.resolve_by_wire_id(1).unwrap().id, id("test:z"));
+    assert_ne!(pub_za.semantic_digest, pub_az.semantic_digest);
+
+    // Endpoint rejects tampered wire_id / ordered_ids during stage_datapack_state.
+    let mut bad_state = pub_za.clone();
+    bad_state
+        .registries
+        .get_mut(&id("minecraft:damage_type"))
+        .unwrap()
+        .ordered_ids
+        .swap(0, 1);
+    let mut clean_ep = ResourceSemanticsEndpoint::new();
+    assert!(matches!(
+        clean_ep.stage_datapack_state(1, &bad_state),
+        Err(Error::State(_))
+    ));
+}
+
+#[test]
+fn stale_canceled_resource_pack_offer_does_not_clobber_same_uuid_replacement() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (_host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw1 = b"first-offer-bytes";
+    let sha1_1 = Sha1Digest::compute(raw1).to_hex();
+    let raw2 = b"replacement-offer-bytes";
+    let sha1_2 = Sha1Digest::compute(raw2).to_hex();
+    let shared_uuid = pack_uuid(42);
+
+    let mut sess = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    sess.bind_content_snapshot(snap.clone()).unwrap();
+
+    // Push -> Pop -> Re-Push with the exact same protocol UUID.
+    let tok1 = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(
+            shared_uuid,
+            "https://cdn.example.org/v1.zip",
+            &sha1_1,
+            true,
+            None,
+        ),
+    );
+    let pop = sess
+        .handle_resource_pack_pop(Phase::Play, &pop_wire(Some(shared_uuid)))
+        .unwrap();
+    assert_eq!(pop.discarded_pending, vec![shared_uuid]);
+    assert_eq!(pop.discarded_offers, vec![tok1]);
+
+    let tok2 = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(
+            shared_uuid,
+            "https://cdn.example.org/v2.zip",
+            &sha1_2,
+            true,
+            None,
+        ),
+    );
+    assert_ne!(tok1, tok2);
+    assert_eq!(tok1.id(), tok2.id());
+    assert!(tok2.offer_seq() > tok1.offer_seq());
+
+    // Late apply, download failure, and decline for canceled tok1 are ignored without poisoning
+    // and without touching replacement tok2.
+    let arch1 = sample_archive(raw1, resource_meta(vec![]), vec![]);
+    assert!(matches!(
+        sess.verify_and_apply_resource_pack(tok1, &arch1).unwrap(),
+        ResourcePackApplyOutcome::StaleOffer { offer } if offer == tok1
+    ));
+    assert_eq!(
+        sess.report_resource_pack_download_failed(tok1).unwrap(),
+        None
+    );
+    assert_eq!(sess.decline_optional_resource_pack(tok1).unwrap(), None);
+    assert_eq!(sess.state(), ResourceSessionState::Active);
+
+    // Replacement tok2 remains pending and applies cleanly.
+    let arch2 = sample_archive(raw2, resource_meta(vec![]), vec![]);
+    assert!(matches!(
+        sess.verify_and_apply_resource_pack(tok2, &arch2).unwrap(),
+        ResourcePackApplyOutcome::Applied { pack, .. } if pack.id == shared_uuid && pack.sha1 == Sha1Digest::compute(raw2)
+    ));
+    assert_eq!(
+        sess.consumer().unwrap().active_resource_packs(1, &lt).len(),
+        1
+    );
+
+    // Replaying already-applied tok2 fails closed and poisons.
+    assert!(matches!(
+        sess.verify_and_apply_resource_pack(tok2, &arch2),
+        Err(Error::Missing(_))
+    ));
+    assert_eq!(sess.state(), ResourceSessionState::Failed);
+
+    // Cross-epoch offer token from epoch 1 fails closed on epoch 2.
+    let (_h2, snap2) = commit_step19_snapshot(2, lt.clone());
+    let mut sess2 = ResourceSemanticsSession::new(
+        2,
+        default_resource_inventory(lt, limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    sess2.bind_content_snapshot(snap2).unwrap();
+    assert!(matches!(
+        sess2.verify_and_apply_resource_pack(tok1, &arch1),
+        Err(Error::State(_))
+    ));
+    assert_eq!(sess2.state(), ResourceSessionState::Failed);
+}
+
+#[test]
+fn late_bind_content_snapshot_after_selection_or_push_refuses_and_poisons() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (_host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw = b"late-bind-pack";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let offer = SelectKnownPacksPacket {
+        known_packs: vec![],
+    }
+    .encode(limits)
+    .unwrap();
+
+    let mk_no_req_inv = || {
+        let mut rp = BTreeMap::new();
+        rp.insert(ResourceAssetDomain::Textures, proof(1));
+        HostResourceSemanticsInventory::new(
+            lt.clone(),
+            limits,
+            BTreeMap::new(),
+            rp,
+            BTreeSet::new(),
+            BTreeSet::new(),
+            vec![],
+        )
+        .unwrap()
+    };
+
+    // After select_known_packs + commit_datapack_state.
+    let mut s1 =
+        ResourceSemanticsSession::new(1, mk_no_req_inv(), ResourceSemanticsEndpoint::new())
+            .unwrap();
+    s1.handle_select_known_packs(&offer).unwrap();
+    s1.commit_datapack_state().unwrap();
+    assert!(matches!(
+        s1.bind_content_snapshot(snap.clone()),
+        Err(Error::State(_))
+    ));
+    assert_eq!(s1.state(), ResourceSessionState::Failed);
+    assert!(s1
+        .consumer()
+        .unwrap()
+        .active_datapack_state(1, &lt)
+        .is_none());
+
+    // After handle_resource_pack_push (pending).
+    let mut s2 =
+        ResourceSemanticsSession::new(1, mk_no_req_inv(), ResourceSemanticsEndpoint::new())
+            .unwrap();
+    accept_push(
+        &mut s2,
+        Phase::Configuration,
+        &push_wire(
+            pack_uuid(1),
+            "https://cdn.example.org/p.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        s2.bind_content_snapshot(snap.clone()),
+        Err(Error::State(_))
+    ));
+    assert_eq!(s2.state(), ResourceSessionState::Failed);
+
+    // After verify_and_apply_resource_pack (active).
+    let mut s3 =
+        ResourceSemanticsSession::new(1, mk_no_req_inv(), ResourceSemanticsEndpoint::new())
+            .unwrap();
+    let tok = accept_push(
+        &mut s3,
+        Phase::Configuration,
+        &push_wire(
+            pack_uuid(2),
+            "https://cdn.example.org/p2.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    s3.verify_and_apply_resource_pack(tok, &sample_archive(raw, resource_meta(vec![]), vec![]))
+        .unwrap();
+    assert!(matches!(
+        s3.bind_content_snapshot(snap),
+        Err(Error::State(_))
+    ));
+    assert_eq!(s3.state(), ResourceSessionState::Failed);
+    assert!(s3
+        .consumer()
+        .unwrap()
+        .active_resource_packs(1, &lt)
+        .is_empty());
+}
+
+#[test]
+fn panicking_validators_poison_session_and_block_readiness() {
+    use horizon_neoforge_compat::resource_semantics::{RegistryDataEntry, RegistryDataPacket};
+
+    struct PanickingPackValidator;
+    impl ResourcePackSemanticValidator for PanickingPackValidator {
+        fn validate_pack(
+            &self,
+            _pack_id: [u8; 16],
+            _archive: &ResourcePackArchive,
+            _snapshot: Option<&PublishedContentSnapshot>,
+        ) -> Result<()> {
+            panic!("pack validator boom");
+        }
+    }
+
+    struct PanickingDatapackValidator;
+    impl DatapackEntrySemanticValidator for PanickingDatapackValidator {
+        fn validate_entry(
+            &self,
+            _registry: &Id,
+            _entry_id: &Id,
+            _data: &ItemNbt,
+            _source: &ResolvedDatapackEntrySource,
+        ) -> Result<()> {
+            panic!("datapack validator boom");
+        }
+    }
+
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (_host, snap) = commit_step19_snapshot(1, lt.clone());
+    let offer = SelectKnownPacksPacket {
+        known_packs: vec![],
+    }
+    .encode(limits)
+    .unwrap();
+    let raw = b"panic-validator-pack";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    // Required pack validator panic poisons and blocks verify_ready_for_play_evidence.
+    let mut s_req = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    s_req.bind_content_snapshot(snap.clone()).unwrap();
+    s_req.handle_select_known_packs(&offer).unwrap();
+    s_req.commit_datapack_state().unwrap();
+    s_req.set_resource_pack_validator(Arc::new(PanickingPackValidator));
+    let tok_req = accept_push(
+        &mut s_req,
+        Phase::Configuration,
+        &push_wire(
+            pack_uuid(1),
+            "https://cdn.example.org/r.zip",
+            &sha1,
+            true,
+            None,
+        ),
+    );
+    assert!(matches!(
+        s_req.verify_and_apply_resource_pack(tok_req, &arch),
+        Err(Error::State(_))
+    ));
+    assert_eq!(s_req.state(), ResourceSessionState::Failed);
+    assert!(s_req.verify_ready_for_play_evidence().is_err());
+    assert!(s_req
+        .consumer()
+        .unwrap()
+        .active_datapack_state(1, &lt)
+        .is_none());
+
+    // Optional pack validator panic also poisons and revokes consumer.
+    let mut s_opt = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    s_opt.bind_content_snapshot(snap.clone()).unwrap();
+    s_opt.handle_select_known_packs(&offer).unwrap();
+    s_opt.commit_datapack_state().unwrap();
+    s_opt.set_resource_pack_validator(Arc::new(PanickingPackValidator));
+    let tok_opt = accept_push(
+        &mut s_opt,
+        Phase::Configuration,
+        &push_wire(
+            pack_uuid(2),
+            "https://cdn.example.org/o.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        s_opt.verify_and_apply_resource_pack(tok_opt, &arch),
+        Err(Error::State(_))
+    ));
+    assert_eq!(s_opt.state(), ResourceSessionState::Failed);
+    assert!(s_opt.verify_ready_for_play_evidence().is_err());
+
+    // Datapack validator panic poisons and revokes consumer.
+    let mut s_dp = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt, limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    s_dp.bind_content_snapshot(snap).unwrap();
+    s_dp.set_datapack_validator(Arc::new(PanickingDatapackValidator));
+    s_dp.handle_select_known_packs(&offer).unwrap();
+    let rd = RegistryDataPacket {
+        registry: id("minecraft:damage_type"),
+        entries: vec![RegistryDataEntry {
+            id: id("minecraft:generic"),
+            data: Some(nbt_compound(&[("msg", "boom")])),
+        }],
+    }
+    .encode(limits)
+    .unwrap();
+    assert!(matches!(
+        s_dp.handle_registry_data(&rd),
+        Err(Error::State(_))
+    ));
+    assert_eq!(s_dp.state(), ResourceSessionState::Failed);
+}
+
+#[test]
+fn snapshot_revocation_during_commit_callbacks_rolls_back_and_poisons() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let offer = SelectKnownPacksPacket {
+        known_packs: vec![],
+    }
+    .encode(limits)
+    .unwrap();
+    let raw = b"revoke-during-commit";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    // 1. Revoking Step 19 snapshot inside activate_datapack_state rolls back and poisons.
+    let (h1, snap1) = commit_step19_snapshot(1, lt.clone());
+    let h1_rc = Rc::new(RefCell::new(h1));
+    let f1 = Rc::new(RefCell::new(FaultFlags {
+        rotate_on_dp_activate: Some((h1_rc.clone(), lifetime(2))),
+        ..Default::default()
+    }));
+    let mut s1 = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        FaultConsumer::new(f1.clone()),
+    )
+    .unwrap();
+    s1.bind_content_snapshot(snap1.clone()).unwrap();
+    s1.handle_select_known_packs(&offer).unwrap();
+    assert!(matches!(s1.commit_datapack_state(), Err(Error::State(_))));
+    assert_eq!(s1.state(), ResourceSessionState::Failed);
+    assert_eq!(f1.borrow().dp_rollbacks, vec![1]);
+    assert_eq!(f1.borrow().revokes, vec![1]);
+    assert!(s1.consumer().unwrap().inner.verify_clean_state().is_ok());
+
+    // 2. Revoking Step 19 snapshot inside activate_resource_pack (even for optional pack)
+    // rolls back, poisons, and never reports SuccessfullyLoaded.
+    let (h2, snap2) = commit_step19_snapshot(1, lt.clone());
+    let h2_rc = Rc::new(RefCell::new(h2));
+    let f2 = Rc::new(RefCell::new(FaultFlags {
+        rotate_on_rp_activate: Some((h2_rc, lifetime(2))),
+        ..Default::default()
+    }));
+    let mut s2 = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        FaultConsumer::new(f2.clone()),
+    )
+    .unwrap();
+    s2.bind_content_snapshot(snap2).unwrap();
+    let p_opt = pack_uuid(7);
+    let tok = accept_push(
+        &mut s2,
+        Phase::Play,
+        &push_wire(p_opt, "https://cdn.example.org/opt.zip", &sha1, false, None),
+    );
+    assert!(matches!(
+        s2.verify_and_apply_resource_pack(tok, &arch),
+        Err(Error::State(_))
+    ));
+    assert_eq!(s2.state(), ResourceSessionState::Failed);
+    assert_eq!(f2.borrow().rp_rollbacks, vec![(1, p_opt)]);
+    assert_eq!(f2.borrow().revokes, vec![1]);
+    assert!(s2.consumer().unwrap().inner.verify_clean_state().is_ok());
+
+    // 3. ResourceSemanticsEndpoint directly rejects already-revoked snapshots on stage_*.
+    let revoked_dp = PublishedDatapackState {
+        epoch: 1,
+        lifetime: lt.clone(),
+        claimed_known_packs: vec![],
+        registries: BTreeMap::new(),
+        semantic_digest: Sha256Digest::compute(b"revoked-dp"),
+        content_snapshot: Some(snap1.clone()),
+    };
+    let revoked_rp = VerifiedResourcePack {
+        id: pack_uuid(8),
+        url: "https://cdn.example.org/rev.zip".into(),
+        sha1: Sha1Digest::compute(raw),
+        sha256: Sha256Digest::compute(raw),
+        semantic_digest: Sha256Digest::compute(b"revoked-rp"),
+        applied_domains: BTreeSet::new(),
+        required: false,
+        epoch: 1,
+        lifetime: lt,
+        content_publication_id: Some(snap1.publication_id()),
+        content_snapshot: Some(snap1),
+    };
+    let mut ep = ResourceSemanticsEndpoint::new();
+    assert!(matches!(
+        ep.stage_datapack_state(1, &revoked_dp),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        ep.stage_resource_pack(1, &revoked_rp),
+        Err(Error::State(_))
+    ));
+}
+
+#[test]
+fn panicking_pop_resource_pack_poisons_and_revokes_consumer() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (_host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw = b"pop-panic-pack";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    for (pop_target, leave_dirty) in [(Some(pack_uuid(1)), false), (None, true)] {
+        let flags = Rc::new(RefCell::new(FaultFlags::default()));
+        let mut sess = ResourceSemanticsSession::new(
+            1,
+            default_resource_inventory(lt.clone(), limits),
+            FaultConsumer::new(flags.clone()),
+        )
+        .unwrap();
+        sess.bind_content_snapshot(snap.clone()).unwrap();
+        let offer = SelectKnownPacksPacket {
+            known_packs: vec![],
+        }
+        .encode(limits)
+        .unwrap();
+        sess.handle_select_known_packs(&offer).unwrap();
+        sess.commit_datapack_state().unwrap();
+
+        let p1 = pack_uuid(1);
+        let tok = accept_push(
+            &mut sess,
+            Phase::Play,
+            &push_wire(p1, "https://cdn.example.org/p1.zip", &sha1, false, None),
+        );
+        assert!(matches!(
+            sess.verify_and_apply_resource_pack(tok, &arch).unwrap(),
+            ResourcePackApplyOutcome::Applied { .. }
+        ));
+
+        flags.borrow_mut().panic_rp_pop = true;
+        flags.borrow_mut().leave_dirty_on_revoke = leave_dirty;
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            let _ = sess.handle_resource_pack_pop(Phase::Play, &pop_wire(pop_target));
+        }))
+        .is_err());
+        assert_eq!(sess.state(), ResourceSessionState::Failed);
+        assert_eq!(flags.borrow().revokes, vec![1]);
+        assert!(sess.verify_ready_for_play_evidence().is_err());
+        if leave_dirty {
+            assert!(sess.into_consumer().is_err());
+        } else {
+            assert!(sess
+                .consumer()
+                .unwrap()
+                .inner
+                .active_resource_packs(1, &lt)
+                .is_empty());
+            assert!(sess.into_consumer().is_ok());
+        }
+    }
 }

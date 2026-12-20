@@ -831,12 +831,43 @@ pub fn validate_resource_pack_url(url: &str, allow_http: bool, max_bytes: usize)
     if path.contains('\\') {
         return Err(Error::Invalid("resource pack URL path backslash"));
     }
-    let path_lower = path.to_ascii_lowercase();
-    if path_lower.contains("%2e%2e") || path_lower.contains("%5c") {
-        return Err(Error::Invalid("resource pack URL path traversal"));
-    }
+    let decode_hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
     for segment in path.split('/') {
-        if segment == ".." {
+        let bytes = segment.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return Err(Error::Invalid("resource pack URL invalid percent encoding"));
+                }
+                let hi = decode_hex(bytes[i + 1])
+                    .ok_or(Error::Invalid("resource pack URL invalid percent encoding"))?;
+                let lo = decode_hex(bytes[i + 2])
+                    .ok_or(Error::Invalid("resource pack URL invalid percent encoding"))?;
+                i += 3;
+                (hi << 4) | lo
+            } else {
+                let raw = bytes[i];
+                i += 1;
+                raw
+            };
+            if b == 0x00 {
+                return Err(Error::Invalid("resource pack URL null byte"));
+            }
+            if b == b'/' || b == b'\\' {
+                return Err(Error::Invalid("resource pack URL path traversal"));
+            }
+            decoded.push(b);
+        }
+        if decoded == b"." || decoded == b".." {
             return Err(Error::Invalid("resource pack URL path traversal"));
         }
     }
@@ -1862,6 +1893,9 @@ pub enum ResourcePackRejectionReason {
 /// One resolved dynamic registry entry ready for publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDynamicRegistryEntry {
+    /// Zero-based sequential numeric ID assigned from `minecraft:registry_data`
+    /// wire order (MC 1.21.1 / NeoForge 21.1.248).
+    pub wire_id: u32,
     pub id: Id,
     pub data: ItemNbt,
     pub source: ResolvedDatapackEntrySource,
@@ -1871,7 +1905,28 @@ pub struct ResolvedDynamicRegistryEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDynamicRegistry {
     pub registry: Id,
+    /// Entry IDs in exact `minecraft:registry_data` wire order such that
+    /// `ordered_ids[wire_id as usize]` identifies the entry with that `wire_id`.
+    pub ordered_ids: Vec<Id>,
     pub entries: BTreeMap<Id, ResolvedDynamicRegistryEntry>,
+}
+
+impl ResolvedDynamicRegistry {
+    /// Resolve an entry by its 0-based `minecraft:registry_data` wire numeric ID.
+    pub fn resolve_by_wire_id(&self, wire_id: u32) -> Option<&ResolvedDynamicRegistryEntry> {
+        let idx = usize::try_from(wire_id).ok()?;
+        let id = self.ordered_ids.get(idx)?;
+        self.entries
+            .get(id)
+            .filter(|entry| entry.wire_id == wire_id)
+    }
+
+    /// Iterate resolved entries in exact `minecraft:registry_data` wire order.
+    pub fn iter_wire_order(&self) -> impl Iterator<Item = &ResolvedDynamicRegistryEntry> {
+        self.ordered_ids
+            .iter()
+            .filter_map(|id| self.entries.get(id))
+    }
 }
 
 /// Atomically published datapack & dynamic registry state for one epoch.
@@ -2000,12 +2055,50 @@ impl ResourceSemanticsEndpoint {
             .get(entry)
             .ok_or_else(|| Error::Missing(format!("dynamic registry entry {registry}::{entry}")))
     }
+
+    /// Look up one resolved dynamic registry entry by its 0-based
+    /// `minecraft:registry_data` wire numeric ID, failing closed on wrong
+    /// epoch/lifetime, missing entry, or revoked Step 19 content snapshot.
+    pub fn resolve_datapack_entry_by_wire_id(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+        registry: &Id,
+        wire_id: u32,
+    ) -> Result<&ResolvedDynamicRegistryEntry> {
+        let state = self
+            .active_datapack_state(epoch, lifetime)
+            .ok_or(Error::State("no valid published datapack state"))?;
+        let reg = state
+            .registries
+            .get(registry)
+            .ok_or_else(|| Error::Missing(format!("dynamic registry {registry}")))?;
+        reg.resolve_by_wire_id(wire_id)
+            .ok_or_else(|| Error::Missing(format!("dynamic registry entry {registry}#{wire_id}")))
+    }
 }
 
 impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
     fn stage_datapack_state(&mut self, epoch: u64, state: &PublishedDatapackState) -> Result<()> {
         if epoch == 0 || state.epoch != epoch {
             return Err(Error::State("staged datapack epoch mismatch"));
+        }
+        if !state.is_valid_for(epoch, &state.lifetime) {
+            return Err(Error::State(
+                "staged datapack content snapshot is revoked or invalid",
+            ));
+        }
+        for (reg_id, reg) in &state.registries {
+            if &reg.registry != reg_id || reg.ordered_ids.len() != reg.entries.len() {
+                return Err(Error::State("staged datapack registry wire order mismatch"));
+            }
+            for (idx, id) in reg.ordered_ids.iter().enumerate() {
+                match reg.entries.get(id) {
+                    Some(entry)
+                        if usize::try_from(entry.wire_id).ok() == Some(idx) && &entry.id == id => {}
+                    _ => return Err(Error::State("staged datapack entry wire_id mismatch")),
+                }
+            }
         }
         if self.staged_datapack.is_some() {
             return Err(Error::State("datapack stage already in progress"));
@@ -2016,7 +2109,13 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
 
     fn activate_datapack_state(&mut self, epoch: u64) -> Result<()> {
         match self.staged_datapack.as_ref() {
-            Some(s) if s.epoch == epoch => {}
+            Some(s) if s.epoch == epoch => {
+                if !s.is_valid_for(epoch, &s.lifetime) {
+                    return Err(Error::State(
+                        "staged datapack content snapshot was revoked before activation",
+                    ));
+                }
+            }
             _ => return Err(Error::State("no staged datapack state for epoch")),
         }
         let staged = self
@@ -2048,6 +2147,11 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         if epoch == 0 || pack.epoch != epoch {
             return Err(Error::State("staged resource pack epoch mismatch"));
         }
+        if !pack.is_valid_for(epoch, &pack.lifetime) {
+            return Err(Error::State(
+                "staged resource pack content snapshot is revoked or invalid",
+            ));
+        }
         if self.staged_packs.contains_key(&pack.id) {
             return Err(Error::State("resource pack stage already in progress"));
         }
@@ -2057,7 +2161,13 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
 
     fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
         match self.staged_packs.get(&pack_id) {
-            Some(p) if p.epoch == epoch => {}
+            Some(p) if p.epoch == epoch => {
+                if !p.is_valid_for(epoch, &p.lifetime) {
+                    return Err(Error::State(
+                        "staged resource pack content snapshot was revoked before activation",
+                    ));
+                }
+            }
             _ => return Err(Error::State("no staged resource pack for epoch")),
         }
         let staged = self
@@ -2164,10 +2274,35 @@ pub struct ResolvedRegistryDataSummary {
     pub inline_entries: usize,
 }
 
+/// Monotonic per-epoch offer token distinguishing repeated
+/// `minecraft:resource_pack_push` offers that reuse the same protocol UUID
+/// after `minecraft:resource_pack_pop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourcePackOfferToken {
+    epoch: u64,
+    id: [u8; 16],
+    offer_seq: u64,
+}
+
+impl ResourcePackOfferToken {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn id(&self) -> [u8; 16] {
+        self.id
+    }
+
+    pub fn offer_seq(&self) -> u64 {
+        self.offer_seq
+    }
+}
+
 /// Decision produced by `handle_resource_pack_push`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResourcePackPushDecision {
     Accepted {
+        offer: ResourcePackOfferToken,
         id: [u8; 16],
         required: bool,
         expected_sha1: ResourcePackHash,
@@ -2196,6 +2331,10 @@ pub enum ResourcePackApplyOutcome {
         responses: Vec<ResourcePackResponsePacket>,
         epoch_poisoned: bool,
     },
+    /// The offer token was previously canceled by `minecraft:resource_pack_pop`
+    /// (for example before a same-UUID re-push). No live replacement offer was
+    /// touched and the epoch was not poisoned.
+    StaleOffer { offer: ResourcePackOfferToken },
 }
 
 /// Outcome produced by `handle_resource_pack_pop`.
@@ -2203,6 +2342,7 @@ pub enum ResourcePackApplyOutcome {
 pub struct ResourcePackPopOutcome {
     pub popped_active: Vec<[u8; 16]>,
     pub discarded_pending: Vec<[u8; 16]>,
+    pub discarded_offers: Vec<ResourcePackOfferToken>,
     pub responses: Vec<ResourcePackResponsePacket>,
 }
 
@@ -2221,10 +2361,16 @@ pub struct ResourceSemanticsEvidence {
 }
 
 struct PendingResourcePack {
+    offer: ResourcePackOfferToken,
     id: [u8; 16],
     url: String,
     expected_sha1: ResourcePackHash,
     required: bool,
+}
+
+enum PendingOfferLookup {
+    Active(PendingResourcePack),
+    StaleCanceled,
 }
 
 struct DatapackCommitGuard<'a, C: ResourceSemanticsConsumer> {
@@ -2307,6 +2453,44 @@ impl<C: ResourceSemanticsConsumer> Drop for ResourcePackCommitGuard<'_, C> {
     }
 }
 
+struct PopUnwindGuard<'a, C: ResourceSemanticsConsumer> {
+    consumer: &'a mut C,
+    epoch: u64,
+    armed: bool,
+    session_state: &'a mut ResourceSessionState,
+    failure: &'a mut Option<Error>,
+    revocation_failed: &'a mut bool,
+    pending_packs: &'a mut BTreeMap<[u8; 16], PendingResourcePack>,
+    active_pack_ids: &'a mut BTreeSet<[u8; 16]>,
+    canceled_offers: &'a mut BTreeSet<ResourcePackOfferToken>,
+    staged_registries: &'a mut BTreeMap<Id, ResolvedDynamicRegistry>,
+    datapack_committed: &'a mut bool,
+}
+
+impl<C: ResourceSemanticsConsumer> Drop for PopUnwindGuard<'_, C> {
+    fn drop(&mut self) {
+        if !self.armed || !std::thread::panicking() {
+            return;
+        }
+        *self.session_state = ResourceSessionState::Failed;
+        self.failure
+            .get_or_insert(Error::State("resource pack pop panicked"));
+        self.pending_packs.clear();
+        self.active_pack_ids.clear();
+        self.canceled_offers.clear();
+        self.staged_registries.clear();
+        *self.datapack_committed = false;
+        let epoch = self.epoch;
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.consumer.revoke_epoch(epoch);
+        }))
+        .is_err()
+        {
+            *self.revocation_failed = true;
+        }
+    }
+}
+
 /// Epoch-scoped coordinator enforcing resource and datapack semantic parity.
 /// Deliberately has no `Default`.
 pub struct ResourceSemanticsSession<C: ResourceSemanticsConsumer> {
@@ -2331,7 +2515,9 @@ pub struct ResourceSemanticsSession<C: ResourceSemanticsConsumer> {
     datapack_digest: Option<Sha256Digest>,
 
     resource_pack_events: usize,
+    next_offer_seq: u64,
     pending_packs: BTreeMap<[u8; 16], PendingResourcePack>,
+    canceled_offers: BTreeSet<ResourcePackOfferToken>,
     active_pack_ids: BTreeSet<[u8; 16]>,
 }
 
@@ -2366,7 +2552,9 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             datapack_committed: false,
             datapack_digest: None,
             resource_pack_events: 0,
+            next_offer_seq: 0,
             pending_packs: BTreeMap::new(),
+            canceled_offers: BTreeSet::new(),
             active_pack_ids: BTreeSet::new(),
         })
     }
@@ -2397,7 +2585,9 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             datapack_committed: false,
             datapack_digest: None,
             resource_pack_events: 0,
+            next_offer_seq: 0,
             pending_packs: BTreeMap::new(),
+            canceled_offers: BTreeSet::new(),
             active_pack_ids: BTreeSet::new(),
         })
     }
@@ -2431,10 +2621,26 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
 
     /// Bind an unrevoked Step 19 [`PublishedContentSnapshot`] for exact
     /// `(epoch, lifetime)` alignment and content-reference validation.
+    ///
+    /// Must be called before datapack or resource-pack processing begins,
+    /// matching NeoForge 21.1.248 configuration order (`neoforge:sync_registries`
+    /// precedes `minecraft:synchronize_registries` and
+    /// `minecraft:server_resource_pack`).
     pub fn bind_content_snapshot(&mut self, snapshot: PublishedContentSnapshot) -> Result<()> {
         self.ensure_active()?;
         if self.content_snapshot.is_some() {
             return Err(self.poison(Error::State("content snapshot already bound for epoch")));
+        }
+        if self.select_known_packs_done
+            || self.datapack_committed
+            || !self.pending_packs.is_empty()
+            || !self.active_pack_ids.is_empty()
+            || self.resource_pack_events > 0
+            || self.entered_play
+        {
+            return Err(self.poison(Error::State(
+                "content snapshot must be bound before datapack or resource-pack processing",
+            )));
         }
         let inv = self.known_inventory_checked()?;
         if snapshot.is_revoked() {
@@ -2517,6 +2723,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         self.revoke_consumer();
         self.pending_packs.clear();
         self.active_pack_ids.clear();
+        self.canceled_offers.clear();
         self.staged_registries.clear();
         self.datapack_committed = false;
         err
@@ -2681,11 +2888,16 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         }
 
         let mut resolved_entries = BTreeMap::new();
+        let mut ordered_ids = Vec::with_capacity(pkt.entries.len());
         let mut from_known_packs = 0usize;
         let mut inline_entries = 0usize;
         let validator = self.datapack_validator.clone();
 
-        for entry in pkt.entries {
+        for (wire_idx, entry) in pkt.entries.into_iter().enumerate() {
+            let wire_id = match u32::try_from(wire_idx) {
+                Ok(id) => id,
+                Err(_) => return Err(self.poison(Error::Limit("registry_data wire_id"))),
+            };
             let (data, source) = match entry.data {
                 Some(nbt) => {
                     if !matches!(nbt, ItemNbt::Compound(_)) {
@@ -2716,14 +2928,34 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             };
 
             if let Some(ref v) = validator {
-                if let Err(err) = v.validate_entry(&pkt.registry, &entry.id, &data, &source) {
-                    return Err(self.poison(err));
+                let validation_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    v.validate_entry(&pkt.registry, &entry.id, &data, &source)
+                }));
+                match validation_res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return Err(self.poison(err)),
+                    Err(_) => {
+                        return Err(
+                            self.poison(Error::State("datapack entry semantic validator panicked"))
+                        );
+                    }
+                }
+                if self
+                    .content_snapshot
+                    .as_ref()
+                    .is_some_and(PublishedContentSnapshot::is_revoked)
+                {
+                    return Err(self.poison(Error::State(
+                        "bound content snapshot was revoked during datapack validation",
+                    )));
                 }
             }
 
+            ordered_ids.push(entry.id.clone());
             resolved_entries.insert(
                 entry.id.clone(),
                 ResolvedDynamicRegistryEntry {
+                    wire_id,
                     id: entry.id,
                     data,
                     source,
@@ -2733,7 +2965,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
 
         let summary = ResolvedRegistryDataSummary {
             registry: pkt.registry.clone(),
-            total_entries: resolved_entries.len(),
+            total_entries: ordered_ids.len(),
             resolved_from_known_packs: from_known_packs,
             inline_entries,
         };
@@ -2741,6 +2973,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             pkt.registry.clone(),
             ResolvedDynamicRegistry {
                 registry: pkt.registry,
+                ordered_ids,
                 entries: resolved_entries,
             },
         );
@@ -2796,8 +3029,13 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         h.update(&(self.staged_registries.len() as u64).to_be_bytes());
         for (reg_id, reg) in &self.staged_registries {
             hash_bytes_len_prefixed(&mut h, reg_id.as_str().as_bytes());
-            h.update(&(reg.entries.len() as u64).to_be_bytes());
-            for (entry_id, entry) in &reg.entries {
+            h.update(&(reg.ordered_ids.len() as u64).to_be_bytes());
+            for (wire_idx, entry_id) in reg.ordered_ids.iter().enumerate() {
+                let Some(entry) = reg.entries.get(entry_id) else {
+                    continue;
+                };
+                debug_assert_eq!(usize::try_from(entry.wire_id).ok(), Some(wire_idx));
+                h.update(&(wire_idx as u32).to_be_bytes());
                 hash_bytes_len_prefixed(&mut h, entry_id.as_str().as_bytes());
                 hash_item_nbt(&mut h, &entry.data);
                 match &entry.source {
@@ -2865,8 +3103,18 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             match guard.consumer.stage_datapack_state(epoch, &state) {
                 Ok(()) => match guard.consumer.activate_datapack_state(epoch) {
                     Ok(()) => {
-                        guard.armed = false;
-                        Ok(())
+                        if state
+                            .content_snapshot
+                            .as_ref()
+                            .is_some_and(PublishedContentSnapshot::is_revoked)
+                        {
+                            Err(Error::State(
+                                "bound content snapshot was revoked during datapack commit",
+                            ))
+                        } else {
+                            guard.armed = false;
+                            Ok(())
+                        }
                     }
                     Err(err) => Err(err),
                 },
@@ -2975,9 +3223,20 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                 }
             };
 
+        let offer_seq = match self.next_offer_seq.checked_add(1) {
+            Some(seq) => seq,
+            None => return Err(self.poison(Error::Limit("resource pack offer sequence"))),
+        };
+        self.next_offer_seq = offer_seq;
+        let offer = ResourcePackOfferToken {
+            epoch: self.epoch,
+            id: pkt.id,
+            offer_seq,
+        };
         self.pending_packs.insert(
             pkt.id,
             PendingResourcePack {
+                offer,
                 id: pkt.id,
                 url: pkt.url,
                 expected_sha1,
@@ -2985,6 +3244,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             },
         );
         Ok(ResourcePackPushDecision::Accepted {
+            offer,
             id: pkt.id,
             required: pkt.required,
             expected_sha1,
@@ -2993,6 +3253,27 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                 action: ResourcePackAction::Accepted,
             },
         })
+    }
+
+    fn take_pending_offer(&mut self, offer: ResourcePackOfferToken) -> Result<PendingOfferLookup> {
+        if offer.epoch != self.epoch {
+            return Err(self.poison(Error::State("resource pack offer token epoch mismatch")));
+        }
+        if self
+            .pending_packs
+            .get(&offer.id)
+            .is_some_and(|p| p.offer == offer)
+        {
+            let pending = self
+                .pending_packs
+                .remove(&offer.id)
+                .ok_or_else(|| Error::Missing("unknown pending resource pack offer".into()))?;
+            return Ok(PendingOfferLookup::Active(pending));
+        }
+        if self.canceled_offers.contains(&offer) {
+            return Ok(PendingOfferLookup::StaleCanceled);
+        }
+        Err(self.poison(Error::Missing("unknown pending resource pack offer".into())))
     }
 
     fn reject_push(
@@ -3020,21 +3301,23 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
     /// active overlays, asset domains, Step 19 content references, and optional
     /// custom validator, then atomically stage and activate it.
     ///
+    /// Returns [`ResourcePackApplyOutcome::StaleOffer`] without disturbing any
+    /// live replacement offer or poisoning the epoch if `offer` was previously
+    /// canceled by `minecraft:resource_pack_pop`.
+    ///
     /// Emits `Downloaded` + `SuccessfullyLoaded` **only** when every check and
     /// atomic apply succeeds. Semantic/apply failures emit `Downloaded` +
     /// `FailedReload`; hash mismatches emit `FailedDownload`.
     pub fn verify_and_apply_resource_pack(
         &mut self,
-        pack_id: [u8; 16],
+        offer: ResourcePackOfferToken,
         archive: &ResourcePackArchive,
     ) -> Result<ResourcePackApplyOutcome> {
         self.ensure_active()?;
-        let pending = match self.pending_packs.remove(&pack_id) {
-            Some(p) => p,
-            None => {
-                return Err(
-                    self.poison(Error::Missing("unknown pending resource pack UUID".into()))
-                );
+        let pending = match self.take_pending_offer(offer)? {
+            PendingOfferLookup::Active(p) => p,
+            PendingOfferLookup::StaleCanceled => {
+                return Ok(ResourcePackApplyOutcome::StaleOffer { offer });
             }
         };
         let (limits, lifetime, implemented_domains, has_required_regs) = match &self.inventory_state
@@ -3194,17 +3477,35 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         }
 
         if let Some(ref validator) = self.resource_pack_validator {
-            if let Err(err) =
+            let validation_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 validator.validate_pack(pending.id, archive, self.content_snapshot.as_ref())
+            }));
+            match validation_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    return Ok(self.reject_apply(
+                        pending,
+                        ResourcePackRejectionReason::CustomSemanticValidationFailed(msg),
+                        true,
+                        limits.fail_epoch_on_optional_pack_semantic_rejection,
+                        err,
+                    ));
+                }
+                Err(_) => {
+                    return Err(
+                        self.poison(Error::State("resource pack semantic validator panicked"))
+                    );
+                }
+            }
+            if self
+                .content_snapshot
+                .as_ref()
+                .is_some_and(PublishedContentSnapshot::is_revoked)
             {
-                let msg = err.to_string();
-                return Ok(self.reject_apply(
-                    pending,
-                    ResourcePackRejectionReason::CustomSemanticValidationFailed(msg),
-                    true,
-                    limits.fail_epoch_on_optional_pack_semantic_rejection,
-                    err,
-                ));
+                return Err(self.poison(Error::State(
+                    "bound content snapshot was revoked during resource pack validation",
+                )));
             }
         }
 
@@ -3243,8 +3544,18 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             match guard.consumer.stage_resource_pack(epoch, &verified) {
                 Ok(()) => match guard.consumer.activate_resource_pack(epoch, verified.id) {
                     Ok(()) => {
-                        guard.armed = false;
-                        Ok(())
+                        if verified
+                            .content_snapshot
+                            .as_ref()
+                            .is_some_and(PublishedContentSnapshot::is_revoked)
+                        {
+                            Err(Error::State(
+                                "bound content snapshot was revoked during resource pack commit",
+                            ))
+                        } else {
+                            guard.armed = false;
+                            Ok(())
+                        }
                     }
                     Err(err) => Err(err),
                 },
@@ -3253,6 +3564,13 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         };
 
         if let Err(err) = apply_res {
+            if self
+                .content_snapshot
+                .as_ref()
+                .is_some_and(PublishedContentSnapshot::is_revoked)
+            {
+                return Err(self.poison(err));
+            }
             let msg = err.to_string();
             return Ok(self.reject_apply(
                 pending,
@@ -3318,48 +3636,60 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         }
     }
 
-    /// Record a download failure for a pending resource pack.
-    /// Emits `FailedDownload`; poisons the epoch if `required`.
+    /// Record a download failure for a pending resource pack offer.
+    ///
+    /// Returns `Ok(None)` without poisoning if the offer was already canceled
+    /// by an earlier `minecraft:resource_pack_pop` (for example, after a
+    /// same-UUID re-push). Otherwise emits `Some(FailedDownload)` and poisons
+    /// the epoch if `required`.
     pub fn report_resource_pack_download_failed(
         &mut self,
-        pack_id: [u8; 16],
-    ) -> Result<ResourcePackResponsePacket> {
+        offer: ResourcePackOfferToken,
+    ) -> Result<Option<ResourcePackResponsePacket>> {
         self.ensure_active()?;
-        let Some(pending) = self.pending_packs.remove(&pack_id) else {
-            return Err(self.poison(Error::Missing("unknown pending resource pack UUID".into())));
+        let pending = match self.take_pending_offer(offer)? {
+            PendingOfferLookup::Active(p) => p,
+            PendingOfferLookup::StaleCanceled => return Ok(None),
         };
         if pending.required {
             self.poison(Error::State("required resource pack download failed"));
         }
-        Ok(ResourcePackResponsePacket {
+        Ok(Some(ResourcePackResponsePacket {
             id: pending.id,
             action: ResourcePackAction::FailedDownload,
-        })
+        }))
     }
 
-    /// Decline an optional pending resource pack. Fails closed and poisons if `required`.
+    /// Decline an optional pending resource pack offer.
+    ///
+    /// Returns `Ok(None)` without poisoning if the offer was already canceled
+    /// by an earlier `minecraft:resource_pack_pop`. Fails closed and poisons if
+    /// the live offer is `required`.
     pub fn decline_optional_resource_pack(
         &mut self,
-        pack_id: [u8; 16],
-    ) -> Result<ResourcePackResponsePacket> {
+        offer: ResourcePackOfferToken,
+    ) -> Result<Option<ResourcePackResponsePacket>> {
         self.ensure_active()?;
-        let Some(pending) = self.pending_packs.remove(&pack_id) else {
-            return Err(self.poison(Error::Missing("unknown pending resource pack UUID".into())));
+        let pending = match self.take_pending_offer(offer)? {
+            PendingOfferLookup::Active(p) => p,
+            PendingOfferLookup::StaleCanceled => return Ok(None),
         };
         if pending.required {
             return Err(self.poison(Error::State("cannot decline required resource pack")));
         }
-        Ok(ResourcePackResponsePacket {
+        Ok(Some(ResourcePackResponsePacket {
             id: pending.id,
             action: ResourcePackAction::Declined,
-        })
+        }))
     }
 
     /// Handle `minecraft:resource_pack_pop` in `Configuration` or `Play`.
     ///
     /// `Some(id)` cancels a pending pack (emitting `Discarded`) or pops an
     /// active pack. `None` cancels all pending packs (emitting `Discarded` for
-    /// each) and clears all active packs.
+    /// each) and clears all active packs. Any canceled pending offer token is
+    /// recorded so late async completions cannot clobber a replacement offer
+    /// sharing the same protocol UUID.
     pub fn handle_resource_pack_pop(
         &mut self,
         phase: Phase,
@@ -3384,12 +3714,15 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         self.resource_pack_events = next_events;
         let mut popped_active = Vec::new();
         let mut discarded_pending = Vec::new();
+        let mut discarded_offers = Vec::new();
         let mut responses = Vec::new();
 
         match pkt.id {
             Some(id) => {
-                if self.pending_packs.remove(&id).is_some() {
+                if let Some(pending) = self.pending_packs.remove(&id) {
                     discarded_pending.push(id);
+                    discarded_offers.push(pending.offer);
+                    self.canceled_offers.insert(pending.offer);
                     responses.push(ResourcePackResponsePacket {
                         id,
                         action: ResourcePackAction::Discarded,
@@ -3398,15 +3731,16 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                 if self.active_pack_ids.remove(&id) {
                     popped_active.push(id);
                 }
-                if let Some(consumer) = self.consumer.as_mut() {
-                    consumer.pop_resource_pack(self.epoch, Some(id));
-                }
             }
             None => {
-                let pending_ids: Vec<[u8; 16]> = self.pending_packs.keys().copied().collect();
-                self.pending_packs.clear();
-                for id in pending_ids {
+                let pending_entries: Vec<([u8; 16], PendingResourcePack)> =
+                    std::mem::take(&mut self.pending_packs)
+                        .into_iter()
+                        .collect();
+                for (id, pending) in pending_entries {
                     discarded_pending.push(id);
+                    discarded_offers.push(pending.offer);
+                    self.canceled_offers.insert(pending.offer);
                     responses.push(ResourcePackResponsePacket {
                         id,
                         action: ResourcePackAction::Discarded,
@@ -3415,15 +3749,32 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                 let active_ids: Vec<[u8; 16]> = self.active_pack_ids.iter().copied().collect();
                 self.active_pack_ids.clear();
                 popped_active.extend(active_ids);
-                if let Some(consumer) = self.consumer.as_mut() {
-                    consumer.pop_resource_pack(self.epoch, None);
-                }
             }
+        }
+
+        if let Some(consumer) = self.consumer.as_mut() {
+            let epoch = self.epoch;
+            let mut guard = PopUnwindGuard {
+                consumer,
+                epoch,
+                armed: true,
+                session_state: &mut self.state,
+                failure: &mut self.failure,
+                revocation_failed: &mut self.revocation_failed,
+                pending_packs: &mut self.pending_packs,
+                active_pack_ids: &mut self.active_pack_ids,
+                canceled_offers: &mut self.canceled_offers,
+                staged_registries: &mut self.staged_registries,
+                datapack_committed: &mut self.datapack_committed,
+            };
+            guard.consumer.pop_resource_pack(epoch, pkt.id);
+            guard.armed = false;
         }
 
         Ok(ResourcePackPopOutcome {
             popped_active,
             discarded_pending,
+            discarded_offers,
             responses,
         })
     }
@@ -3494,6 +3845,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         self.revoke_consumer();
         self.pending_packs.clear();
         self.active_pack_ids.clear();
+        self.canceled_offers.clear();
         self.staged_registries.clear();
         self.datapack_committed = false;
         if self.state != ResourceSessionState::Failed {

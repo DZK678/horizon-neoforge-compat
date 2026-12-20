@@ -42,8 +42,11 @@ configuration/play resource packs on top of
 - **URL hygiene and pack metadata**:
   - `validate_resource_pack_url` enforces `https://` (`http://` only with
     explicit `allow_http_resource_pack_urls = true`), valid DNS/IPv4/bracketed
-    IPv6 hosts, valid ports `1..=65535`, no `@` credentials in authority, and no
-    backslash or `..` traversal in paths.
+    IPv6 hosts, valid ports `1..=65535`, no `@` credentials in authority, no
+    backslashes, and per-segment percent-decoding checks rejecting `.`, `..`,
+    mixed percent-encoded dot segments (such as `.%2e`, `%2e.`, `%2E%2e`),
+    encoded slashes/backslashes (`%2f`, `%5c`), null bytes (`%00`), and
+    malformed percent escapes.
   - `PackMetadata` enforces MC 1.21.1 `pack_format` `48` (datapacks) and `34`
     (resource packs), `supported_formats` containment, unique non-traversal
     overlay directories, and active vs. inactive overlay filtering.
@@ -56,35 +59,55 @@ configuration/play resource packs on top of
     server-offered packs (never invents packs).
   - `handle_registry_data` resolves omitted (`data: None`) entries strictly from
     claimed certified known packs in reverse claim order (later claimed packs
-    override earlier ones, matching datapack stack order), validates inline
-    entries as NBT compounds, runs optional `DatapackEntrySemanticValidator`,
-    and poisons the epoch on any missing, unclaimed, unsupported, out-of-order,
+    override earlier ones, matching datapack stack order), preserves exact MC
+    1.21.1 / NeoForge 21.1.248 wire order via `ResolvedDynamicRegistry::ordered_ids`
+    and 0-based `ResolvedDynamicRegistryEntry::wire_id` (matching
+    `RegistryDataLoader` / `MappedRegistry` numeric IDs), exposes
+    `resolve_by_wire_id`, `iter_wire_order`, and
+    `ResourceSemanticsEndpoint::resolve_datapack_entry_by_wire_id`, hashes
+    entries in wire order inside `semantic_digest`, validates inline entries as
+    NBT compounds, runs optional `DatapackEntrySemanticValidator` under
+    `catch_unwind` with a post-validation snapshot-revocation check, and poisons
+    the epoch on any missing, unclaimed, unsupported, out-of-order, panicking,
     or duplicate registry/entry.
 - **Anti-forgery resource-pack verification (`ResourcePackArchive`)**:
+  - Accepted `handle_resource_pack_push` decisions issue a monotonic per-epoch
+    `ResourcePackOfferToken` (`epoch`, `id`, `offer_seq`). `verify_and_apply_resource_pack`,
+    `report_resource_pack_download_failed`, and `decline_optional_resource_pack`
+    require that offer token so late async completions for offers previously
+    canceled by `minecraft:resource_pack_pop` return `StaleOffer` / `Ok(None)`
+    without poisoning the epoch or clobbering a replacement offer reusing the
+    same protocol UUID.
   - `verify_and_apply_resource_pack` validates archive emptiness and
     `max_resource_pack_archive_bytes` **before** computing SHA-1/SHA-256, then
     checks digests, format `34`, `PackOverlays` capability whenever format-34
     overlays exist, every root and active-overlay asset domain (including
     `NeoForgeCustomModelLoader` IDs and `BUILTIN_NEOFORGE_MODEL_LOADERS`), every
     `content_references` entry against the live unrevoked Step 19
-    `PublishedContentSnapshot`, and optional `ResourcePackSemanticValidator`.
+    `PublishedContentSnapshot`, and optional `ResourcePackSemanticValidator`
+    under `catch_unwind` (any validator panic poisons the epoch and revokes the
+    consumer so required packs are never skipped).
   - Matching SHA-1 + SHA-256 + `pack_format == 34` still emits `Downloaded` +
     `FailedReload` (never `SuccessfullyLoaded`) on any semantic or apply
     failure. Hash mismatches emit `FailedDownload`.
   - Required pack failures (or optional semantic rejections when
-    `fail_epoch_on_optional_pack_semantic_rejection = true`) poison and revoke
-    the entire epoch; optional rejections otherwise preserve previously active
-    packs.
+    `fail_epoch_on_optional_pack_semantic_rejection = true`, or snapshot
+    revocation during validation/commit) poison and revoke the entire epoch;
+    optional rejections otherwise preserve previously active packs.
 - **Monotonic phase, pop budgeting, and transactional consumer**:
   - `ResourceSemanticsSession` enforces monotonic `Configuration -> Play` phase
     progression (rejecting and poisoning any configuration operation or packet
-    after `Phase::Play` is observed), rejects double `bind_content_snapshot` per
-    epoch, and counts both `push` and `pop` packets against
-    `max_resource_pack_events_per_epoch`.
+    after `Phase::Play` is observed), requires `bind_content_snapshot` before
+    datapack or resource-pack processing begins (matching NeoForge 21.1.248
+    `neoforge:sync_registries` ordering), rejects double
+    `bind_content_snapshot` per epoch, and counts both `push` and `pop` packets
+    against `max_resource_pack_events_per_epoch`.
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
-    catch panics on rollback, mark the session `Failed`, and revoke the full
-    epoch if `stage` or `activate` unwinds.
+    validate registry wire-order integrity, reject already-revoked snapshots,
+    recheck Step 19 snapshot revocation after `activate_*` before disarming
+    rollback, catch panics on rollback, mark the session `Failed`, and revoke
+    the full epoch if `stage`, `activate`, or `pop_resource_pack` unwinds.
   - Live reads on `ResourceSemanticsEndpoint` automatically fail closed once a
     bound Step 19 `PublishedContentSnapshot::is_revoked()` becomes `true`.
   - `into_consumer()` closes, revokes, verifies clean consumer state, and
