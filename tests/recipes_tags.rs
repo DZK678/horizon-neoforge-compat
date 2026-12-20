@@ -10665,17 +10665,25 @@ fn issue38_audit_surface_completeness_and_outbound_rejection() {
             ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
             "unexpected disposition for {surface_id}"
         );
-        assert!(
-            !entry.rationale.contains("unless custom adapter attested"),
-            "misleading rationale implies certifiable exception for {surface_id}: {}",
-            entry.rationale
-        );
         let req = SurfaceRequirement::new(surface_id, phase, dir, cat).unwrap();
         assert!(matches!(
             gate.verify_before_finish(std::slice::from_ref(&req)),
             Err(Error::UnsupportedTask(_))
         ));
         assert!(matches!(gate.certify_custom(req), Err(Error::Invalid(_))));
+    }
+
+    for entry in horizon_neoforge_compat::recipes_tags::CONTENT_SURFACE_AUDIT {
+        if entry.disposition == ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish {
+            let lower = entry.rationale.to_ascii_lowercase();
+            assert!(
+                !lower.contains("unless custom adapter attested")
+                    && !lower.contains("require explicit host certification"),
+                "misleading rationale implies certifiable exception for {}: {}",
+                entry.id,
+                entry.rationale
+            );
+        }
     }
 }
 

@@ -440,7 +440,9 @@ impl ContentPacketPathConsumer for ItemEndpointHandle {
             .inner
             .lock()
             .map_err(|_| Error::State("item endpoint lock poisoned"))?;
-        guard.prune_settled_backups();
+        if guard.active_epoch().is_none() && !guard.has_staged() {
+            guard.prune_settled_backups();
+        }
         guard.verify_clean_state()
     }
 

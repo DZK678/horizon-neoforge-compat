@@ -1380,14 +1380,26 @@ impl ContentPacketPathConsumer for EntityConsumerHandle {
 
     fn verify_clean_state(&self) -> Result<()> {
         self.ensure_unpoisoned()?;
+        {
+            let state = self.shared.try_borrow().map_err(|_| {
+                Error::State("entity runtime borrow conflict during state inspection")
+            })?;
+            let ep = state.endpoint(self.slot);
+            if ep.active_epoch().is_some()
+                || ep.has_staged()
+                || !ep.endpoint.has_settled_rollback_backups()
+            {
+                return ep.verify_clean_state();
+            }
+        }
         let mut state = self
             .shared
             .try_borrow_mut()
             .map_err(|_| Error::State("entity runtime borrow conflict during state inspection"))?;
-        state
-            .endpoint_mut(self.slot)
-            .endpoint
-            .prune_settled_backups();
+        let ep = state.endpoint_mut(self.slot);
+        if ep.active_epoch().is_none() && !ep.has_staged() {
+            ep.endpoint.prune_settled_backups();
+        }
         state.endpoint(self.slot).verify_clean_state()
     }
 
@@ -3072,12 +3084,53 @@ mod tests {
             .unwrap()
             .clone();
 
-        let (_rt_c, mut consumers_c) = make_catalog().build_runtime().unwrap();
+        let (rt_c, mut consumers_c) = make_catalog().build_runtime().unwrap();
         let idx = consumers_c
             .iter()
             .position(|c| c.path() == &target_path)
             .unwrap();
         let handle = &mut consumers_c[idx];
+
+        // 1. Cleanly idle handle succeeds even while an EntityRuntime read borrow is active.
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            assert!(handle.verify_clean_state().is_ok());
+        }
+
+        // 2. Active handle with settled backups returns endpoint state error (not borrow
+        // conflict) while read borrow is held and does NOT prune backups.
+        handle.stage(1, &tbl1).unwrap();
+        handle.activate(1).unwrap();
+        handle.finalize_commit(1);
+        let tbl2_unsettled_flag = tbl2.finalization_flag();
+        tbl2_unsettled_flag.store(false, std::sync::atomic::Ordering::Release);
+        handle.stage(2, &tbl2).unwrap();
+        handle.activate(2).unwrap();
+        handle.finalize_commit(2);
+        tbl1.finalization_flag()
+            .store(true, std::sync::atomic::Ordering::Release);
+        tbl2_unsettled_flag.store(true, std::sync::atomic::Ordering::Release);
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            match handle.verify_clean_state() {
+                Err(Error::State(msg)) => assert!(
+                    msg.contains("already has active, staged, or residual rollback state"),
+                    "unexpected error while active under read borrow: {msg}"
+                ),
+                other => panic!("expected endpoint state error, got: {other:?}"),
+            }
+        }
+        assert_eq!(handle.finalized_rollback_backups_len_for_test(), 2);
+
+        // Reset handle cleanly for idle tests.
+        handle.revoke_epoch(1);
+        handle.revoke_epoch(2);
+        assert!(handle.verify_clean_state().is_ok());
+
+        // 3. Idle handle with 1 unsettled backup returns endpoint state error (not borrow
+        // conflict) while read borrow is held.
+        tbl1.finalization_flag()
+            .store(false, std::sync::atomic::Ordering::Release);
         handle.stage(1, &tbl1).unwrap();
         handle.activate(1).unwrap();
         handle.finalize_commit(1);
@@ -3087,11 +3140,51 @@ mod tests {
         assert_eq!(handle.active_epoch(), None);
         assert!(!handle.has_staged());
         assert_eq!(handle.finalized_rollback_backups_len_for_test(), 1);
-        assert!(matches!(handle.verify_clean_state(), Err(Error::State(_))));
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            match handle.verify_clean_state() {
+                Err(Error::State(msg)) => assert!(
+                    msg.contains("already has active, staged, or residual rollback state"),
+                    "unexpected error with unsettled backup under read borrow: {msg}"
+                ),
+                other => panic!("expected endpoint state error, got: {other:?}"),
+            }
+        }
 
-        // Once tbl1 settles, verify_clean_state() prunes it and succeeds.
+        // 4. Idle handle with 1 settled backup AND a staged table returns endpoint state
+        // error (with and without read borrow) and does NOT prune.
         tbl1.finalization_flag()
             .store(true, std::sync::atomic::Ordering::Release);
+        handle.stage(2, &tbl2).unwrap();
+        assert_eq!(handle.active_epoch(), None);
+        assert!(handle.has_staged());
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            match handle.verify_clean_state() {
+                Err(Error::State(msg)) => assert!(
+                    msg.contains("already has active, staged, or residual rollback state"),
+                    "unexpected error while staged under read borrow: {msg}"
+                ),
+                other => panic!("expected endpoint state error, got: {other:?}"),
+            }
+        }
+        assert!(matches!(handle.verify_clean_state(), Err(Error::State(_))));
+        assert_eq!(handle.finalized_rollback_backups_len_for_test(), 1);
+        handle.rollback(2);
+        assert!(!handle.has_staged());
+
+        // 5. Idle handle with 1 settled backup and NO staged table reports borrow conflict
+        // while read borrow is held (without poisoning), then prunes and succeeds once dropped.
+        {
+            let _read_guard = rt_c.borrow_state().unwrap();
+            match handle.verify_clean_state() {
+                Err(Error::State(msg)) => assert!(
+                    msg.contains("borrow conflict"),
+                    "expected borrow conflict when pruning needed, got: {msg}"
+                ),
+                other => panic!("expected borrow conflict error, got: {other:?}"),
+            }
+        }
         assert!(handle.verify_clean_state().is_ok());
         assert_eq!(handle.finalized_rollback_backups_len_for_test(), 0);
     }

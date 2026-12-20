@@ -150,7 +150,7 @@ and cross-registry isolation across the shared content-transaction substrate:
   - Prunes settled rollback backups after publication (including non-locked
     built-in endpoints via `ContentPacketPathConsumer::prune_settled_backups`
     after `held_guards` are released), when revocation leaves an endpoint idle,
-    and during shared-handle `verify_clean_state()`. Rejects residual
+    and during idle shared-handle `verify_clean_state()`. Rejects residual
     `rollback_backup` or `finalized_rollback_backups` entries in
     `verify_clean_state()`, and splices predecessor chains across both
     out-of-order rollbacks and middle-publication revocations (`revoke_epoch` /

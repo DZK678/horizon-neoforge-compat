@@ -1223,6 +1223,12 @@ impl PacketPathEndpoint {
             .retain(|(_, _, flag, _)| !flag.load(Ordering::Acquire));
     }
 
+    pub(crate) fn has_settled_rollback_backups(&self) -> bool {
+        self.finalized_rollback_backups
+            .iter()
+            .any(|(_, _, flag, _)| flag.load(Ordering::Acquire))
+    }
+
     #[cfg(test)]
     pub(crate) fn finalized_rollback_backups_len(&self) -> usize {
         self.finalized_rollback_backups.len()
@@ -2899,7 +2905,7 @@ mod tests {
         };
 
         let ((item1, item1_flag), (blk1, blk1_flag), (rec1, rec1_flag)) = mint_tables(1);
-        let ((item2, _), (blk2, _), (rec2, _)) = mint_tables(2);
+        let ((item2, item2_flag), (blk2, blk2_flag), (rec2, rec2_flag)) = mint_tables(2);
 
         let make_residual_idle = |c: &mut dyn ContentPacketPathConsumer,
                                   t1: &PublishedRegistryTable,
@@ -2969,33 +2975,84 @@ mod tests {
         plain_blk.prune_settled_backups();
         assert!(plain_blk.verify_clean_state().is_ok());
 
-        // 3. Shared handles prune settled backups inside verify_clean_state().
-        item1_flag.store(false, Ordering::Release);
-        let mut shared_item = ItemEndpointHandle::new(item_in_path_for_test());
-        make_residual_idle(&mut shared_item, &item1, &item2);
-        item1_flag.store(true, Ordering::Release);
-        assert!(shared_item.verify_clean_state().is_ok());
-        assert_eq!(shared_item.finalized_rollback_backups_len_for_test(), 0);
+        // 3. Shared handles prune settled backups inside verify_clean_state() ONLY when idle.
+        let check_shared_idle_gate =
+            |make_handle: &dyn Fn() -> Box<dyn ContentPacketPathConsumer>,
+             t1: &PublishedRegistryTable,
+             f1: &AtomicBool,
+             t2: &PublishedRegistryTable,
+             f2: &AtomicBool| {
+                // (a) Active handle with two settled finalized_rollback_backups must NOT prune.
+                f1.store(false, Ordering::Release);
+                f2.store(false, Ordering::Release);
+                let mut active_h = make_handle();
+                active_h.stage(1, t1).unwrap();
+                active_h.activate(1).unwrap();
+                active_h.finalize_commit(1);
+                active_h.stage(2, t2).unwrap();
+                active_h.activate(2).unwrap();
+                active_h.finalize_commit(2);
+                f1.store(true, Ordering::Release);
+                f2.store(true, Ordering::Release);
+                assert!(active_h.active_epoch().is_some());
+                assert_eq!(active_h.finalized_rollback_backups_len_for_test(), 2);
+                assert!(matches!(
+                    active_h.verify_clean_state(),
+                    Err(Error::State(_))
+                ));
+                assert_eq!(active_h.finalized_rollback_backups_len_for_test(), 2);
 
-        blk1_flag.store(false, Ordering::Release);
-        let mut shared_blk = SharedBlockPathConsumer::new(
-            BlockPathConsumer::new(
-                blk_in,
-                catalog,
-                ServerStateLayout::ContiguousByServerBlockId,
-            )
-            .unwrap(),
+                // (b) Idle handle with 1 settled backup and a staged table must NOT prune
+                // until rollback(2) clears the staged table.
+                f1.store(false, Ordering::Release);
+                f2.store(false, Ordering::Release);
+                let mut staged_h = make_handle();
+                make_residual_idle(staged_h.as_mut(), t1, t2);
+                f1.store(true, Ordering::Release);
+                staged_h.stage(2, t2).unwrap();
+                assert_eq!(staged_h.active_epoch(), None);
+                assert!(staged_h.has_staged());
+                assert!(matches!(
+                    staged_h.verify_clean_state(),
+                    Err(Error::State(_))
+                ));
+                assert_eq!(staged_h.finalized_rollback_backups_len_for_test(), 1);
+                staged_h.rollback(2);
+                assert!(!staged_h.has_staged());
+                assert!(staged_h.verify_clean_state().is_ok());
+                assert_eq!(staged_h.finalized_rollback_backups_len_for_test(), 0);
+            };
+
+        check_shared_idle_gate(
+            &|| Box::new(ItemEndpointHandle::new(item_in_path_for_test())),
+            &item1,
+            &item1_flag,
+            &item2,
+            &item2_flag,
         );
-        make_residual_idle(&mut shared_blk, &blk1, &blk2);
-        blk1_flag.store(true, Ordering::Release);
-        assert!(shared_blk.verify_clean_state().is_ok());
-        assert_eq!(shared_blk.finalized_rollback_backups_len_for_test(), 0);
-
-        let mut shared_rec = RecipesTagsEndpointHandle::new(rec_in);
-        make_residual_idle(&mut shared_rec, &rec1, &rec2);
-        rec1_flag.store(true, Ordering::Release);
-        assert!(shared_rec.verify_clean_state().is_ok());
-        assert_eq!(shared_rec.finalized_rollback_backups_len_for_test(), 0);
+        check_shared_idle_gate(
+            &|| {
+                Box::new(SharedBlockPathConsumer::new(
+                    BlockPathConsumer::new(
+                        blk_in.clone(),
+                        catalog.clone(),
+                        ServerStateLayout::ContiguousByServerBlockId,
+                    )
+                    .unwrap(),
+                ))
+            },
+            &blk1,
+            &blk1_flag,
+            &blk2,
+            &blk2_flag,
+        );
+        check_shared_idle_gate(
+            &|| Box::new(RecipesTagsEndpointHandle::new(rec_in.clone())),
+            &rec1,
+            &rec1_flag,
+            &rec2,
+            &rec2_flag,
+        );
     }
 
     fn item_in_path_for_test() -> PacketPath {

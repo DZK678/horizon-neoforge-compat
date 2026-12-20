@@ -1109,7 +1109,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "Modded Brigadier argument serializers require explicit host certification before finish",
+        rationale: "Modded Brigadier argument serializers are not yet wired; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:level_event",
@@ -1125,7 +1125,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "VillagerData entity metadata serializer is outside Step 22 built-ins; reject unless custom adapter attested",
+        rationale: "VillagerData entity metadata serializer is outside Step 22 built-ins; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:villager_type",
@@ -1133,7 +1133,7 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Registry,
         disposition: ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish,
-        rationale: "VillagerData entity metadata serializer is outside Step 22 built-ins; reject unless custom adapter attested",
+        rationale: "VillagerData entity metadata serializer is outside Step 22 built-ins; explicitly rejected before finish",
     },
     ContentSurfaceEntry {
         id: "minecraft:cat_variant",
@@ -1843,7 +1843,9 @@ impl ContentPacketPathConsumer for RecipesTagsEndpointHandle {
             .inner
             .lock()
             .map_err(|_| Error::State("recipes/tags endpoint mutex poisoned"))?;
-        guard.prune_settled_backups();
+        if guard.active_epoch().is_none() && !guard.has_staged() {
+            guard.prune_settled_backups();
+        }
         guard.verify_clean_state()
     }
 
