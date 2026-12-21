@@ -377,6 +377,30 @@ fn disconnect_classification_fails_closed_on_neoforge_and_policy_errors() {
         classify_disconnect("Transferring", Some("disconnect.transfer"), true),
         DisconnectClass::NonRetryablePolicyOrProtocol
     );
+    for key in [
+        "neoforge.network.negotiation.failure.mod",
+        "neoforge.network.adhoc_channels.too_many",
+        "neoforge.network.packet_splitter.invalid_packet",
+        "neoforge.network.registries.sync.missing",
+        "neoforge.network.data_maps.missing",
+        "neoforge.network.extensible_enums.mismatch",
+        "neoforge.network.feature_flags.mismatch",
+    ] {
+        for from_server in [false, true] {
+            assert_eq!(
+                classify_disconnect("Timed out", Some(key), from_server),
+                DisconnectClass::NonRetryablePolicyOrProtocol,
+                "key={key} from_server={from_server}"
+            );
+        }
+    }
+    for from_server in [false, true] {
+        assert_eq!(
+            classify_disconnect("Unsupported common network version: 2", None, from_server),
+            DisconnectClass::NonRetryablePolicyOrProtocol,
+            "unsupported common network version from_server={from_server}"
+        );
+    }
     assert_eq!(
         classify_disconnect("Connection reset by peer", None, false),
         DisconnectClass::RetryableTransport
@@ -684,6 +708,62 @@ fn runtime_enforces_cookie_bounds() {
     rt.store_cookie(id("proxy:k0"), vec![42]).unwrap();
     assert!(matches!(
         rt.store_cookie(id("proxy:overflow"), vec![0]).unwrap_err(),
+        Error::Limit(_)
+    ));
+}
+
+#[test]
+fn kv_round_trip_enforces_serialized_size_ceiling_near_limit() {
+    let header = format!(
+        "minecraft=1.21.1\nprotocol=767\nneoforge=21.1.248\npack_sha256={}\n",
+        "11".repeat(32)
+    );
+    let defaults_tail = "transfer_policy=refuse\nreconnect_max_attempts=5\nepoch_lifetime_ms=30000\ntask_timeout_ms=15000\nsplit_opt_in=false\n";
+    let budget = MAX_PROFILE_TEXT_BYTES - header.len() - defaults_tail.len();
+
+    // Build valid adapter lines whose canonical to_kv() hits MAX_PROFILE_TEXT_BYTES exactly.
+    let mut adapter_lines = String::new();
+    let mut ids = Vec::new();
+    let mut idx = 0usize;
+    while adapter_lines.len() + 210 < budget {
+        let ch = format!("demo:c{idx:03}_{}", "a".repeat(180));
+        adapter_lines.push_str(&format!("adapter={ch}\n"));
+        ids.push(id(&ch));
+        idx += 1;
+    }
+    let remaining = budget - adapter_lines.len();
+    // "adapter=demo:pad_" (17 bytes) + pad + "\n" (1 byte) = remaining
+    assert!(remaining > 18 && remaining <= 250, "remaining={remaining}");
+    let exact_pad = "p".repeat(remaining - 18);
+    let exact_id = format!("demo:pad_{exact_pad}");
+    adapter_lines.push_str(&format!("adapter={exact_id}\n"));
+    ids.push(id(&exact_id));
+
+    // Omitting optional keys keeps raw input below MAX_PROFILE_TEXT_BYTES, while
+    // canonical to_kv() lands on the exact 65,536-byte boundary.
+    let raw_exact = format!("{header}{adapter_lines}");
+    assert!(raw_exact.len() < MAX_PROFILE_TEXT_BYTES);
+    let parsed = LaunchProfile::parse_kv(&raw_exact).unwrap();
+    let canonical = parsed.to_kv();
+    assert_eq!(canonical.len(), MAX_PROFILE_TEXT_BYTES);
+    assert_eq!(LaunchProfile::parse_kv(&canonical).unwrap(), parsed);
+
+    // Growing by 1 byte still parses under raw limit when optional keys are omitted,
+    // but canonical to_kv() would be 65,537 bytes and must fail closed.
+    let mut ids_over = ids.clone();
+    ids_over.pop();
+    let over_id = format!("demo:pad_{exact_pad}x");
+    ids_over.push(id(&over_id));
+    let raw_over = raw_exact.replace(&exact_id, &over_id);
+    assert!(raw_over.len() < MAX_PROFILE_TEXT_BYTES);
+    assert!(matches!(
+        LaunchProfile::parse_kv(&raw_over).unwrap_err(),
+        Error::Limit(_)
+    ));
+
+    // Constructing the same oversized profile directly also fails closed.
+    assert!(matches!(
+        LaunchProfile::new("1.21.1", 767, "21.1.248", digest(0x11), ids_over).unwrap_err(),
         Error::Limit(_)
     ));
 }

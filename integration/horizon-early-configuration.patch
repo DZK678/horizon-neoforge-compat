@@ -1891,7 +1891,7 @@ diff --git a/crates/horizon-client/src/net/early_configuration.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/early_configuration.rs
-@@ -0,0 +1,1030 @@
+@@ -0,0 +1,1070 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine-owned, explicitly selected configuration endpoint. No global registration,
 +//! Horizon negotiation, play delivery, or implicit permission from channel lists.
@@ -1917,6 +1917,10 @@ new file mode 100644
 +pub(crate) const MAX_HOST_PENDING_BYTES: usize = 2 * MAX_SPLIT_REPLY_BYTES;
 +/// Maximum chained transfer hops allowed on one explicit NeoForge session.
 +pub const MAX_TRANSFER_HOPS: u8 = 8;
++/// Default maximum automatic reconnect attempts on an explicit NeoForge profile.
++pub const DEFAULT_RECONNECT_ATTEMPTS: u8 = 5;
++/// Hard ceiling on automatic reconnect attempts on an explicit NeoForge profile.
++pub const MAX_RECONNECT_ATTEMPTS: u8 = 16;
 +const MAX_TRANSFER_TARGETS: usize = 64;
 +const MAX_HOST_BYTES: usize = 255;
 +const DEFAULT_MINECRAFT_PORT: u16 = 25565;
@@ -2448,6 +2452,8 @@ new file mode 100644
 +    split: Option<Arc<dyn SplitHandler>>,
 +    /// Opt-in transfer policy; `TransferPolicy::Refuse` by default.
 +    transfer_policy: TransferPolicy,
++    /// Bounded automatic reconnect attempts for explicit sessions.
++    reconnect_max_attempts: u8,
 +    /// GOAL.md step 3, unit-test builds ONLY: lets a successful bridge finish
 +    /// reach the engine's play route. The field, its setter and the branch that
 +    /// reads it do not exist outside `cfg(test)`, so a shipped client always
@@ -2468,6 +2474,7 @@ new file mode 100644
 +    pub(crate) packets: usize,
 +    pub(crate) bytes: usize,
 +    pub(crate) lifetime: Duration,
++    pub(crate) task_timeout: Option<Duration>,
 +}
 +impl Default for ConfigurationLimits {
 +    fn default() -> Self {
@@ -2475,6 +2482,7 @@ new file mode 100644
 +            packets: 16_384,
 +            bytes: 64 * 1_048_576,
 +            lifetime: Duration::from_secs(120),
++            task_timeout: None,
 +        }
 +    }
 +}
@@ -2545,6 +2553,7 @@ new file mode 100644
 +            connection: ConnectionLimits::default(),
 +            split: None,
 +            transfer_policy: TransferPolicy::Refuse,
++            reconnect_max_attempts: DEFAULT_RECONNECT_ATTEMPTS,
 +            #[cfg(test)]
 +            test_play: false,
 +            #[cfg(test)]
@@ -2601,6 +2610,7 @@ new file mode 100644
 +            || bytes > defaults.bytes
 +            || lifetime.is_zero()
 +            || lifetime > defaults.lifetime
++            || defaults.task_timeout.is_some_and(|t| t > lifetime)
 +        {
 +            return Err(Failure("invalid_configuration_limits"));
 +        }
@@ -2608,8 +2618,36 @@ new file mode 100644
 +            packets,
 +            bytes,
 +            lifetime,
++            task_timeout: defaults.task_timeout,
 +        };
 +        Ok(self)
++    }
++    /// Tighten the per-step configuration task inactivity timeout. Must be
++    /// positive, at most the epoch lifetime, and no looser than any previously
++    /// configured task timeout.
++    pub fn with_task_timeout(mut self, timeout: Duration) -> Result<Self> {
++        if timeout.is_zero()
++            || timeout > self.limits.lifetime
++            || self.limits.task_timeout.is_some_and(|cur| timeout > cur)
++        {
++            return Err(Failure("invalid_configuration_limits"));
++        }
++        self.limits.task_timeout = Some(timeout);
++        Ok(self)
++    }
++    pub fn task_timeout(&self) -> Option<Duration> {
++        self.limits.task_timeout
++    }
++    /// Set the bounded automatic reconnect attempt cap (0 disables auto-reconnect).
++    pub fn with_reconnect_max_attempts(mut self, max_attempts: u8) -> Result<Self> {
++        if max_attempts > MAX_RECONNECT_ATTEMPTS {
++            return Err(Failure("invalid_reconnect_policy"));
++        }
++        self.reconnect_max_attempts = max_attempts;
++        Ok(self)
++    }
++    pub fn reconnect_max_attempts(&self) -> u8 {
++        self.reconnect_max_attempts
 +    }
 +    /// Install the host's inbound split handler. This alone authorizes nothing:
 +    /// a reassembler exists only while the epoch's bridge reports a negotiated
@@ -2675,7 +2713,8 @@ new file mode 100644
 +        &self.transfer_policy
 +    }
 +    /// Whether `other` carries the exact same pack fingerprint, adapter set,
-+    /// transfer policy, limits, factory instance, and split handler instance.
++    /// transfer policy, reconnect cap, limits, factory instance, and split
++    /// handler instance.
 +    pub fn matches_identity(&self, other: &Self) -> bool {
 +        let same_split = match (&self.split, &other.split) {
 +            (None, None) => true,
@@ -2685,6 +2724,7 @@ new file mode 100644
 +        self.pack_sha256 == other.pack_sha256
 +            && self.adapters == other.adapters
 +            && self.transfer_policy == other.transfer_policy
++            && self.reconnect_max_attempts == other.reconnect_max_attempts
 +            && self.limits == other.limits
 +            && self.connection == other.connection
 +            && Arc::ptr_eq(&self.factory, &other.factory)
@@ -2926,7 +2966,7 @@ diff --git a/crates/horizon-client/src/net/early_configuration_tests.rs b/crates
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/early_configuration_tests.rs
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,624 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +use super::*;
 +use std::sync::{
@@ -3491,6 +3531,66 @@ new file mode 100644
 +        .unwrap();
 +    assert!(!p1.matches_identity(&tightened));
 +}
++
++#[test]
++fn profile_task_timeout_and_reconnect_policy_validate_and_participate_in_identity() {
++    let observed = Arc::new(Observed::default());
++    let default_profile = profile(&observed);
++    assert_eq!(default_profile.task_timeout(), None);
++    assert_eq!(
++        default_profile.reconnect_max_attempts(),
++        DEFAULT_RECONNECT_ATTEMPTS
++    );
++
++    assert_eq!(
++        profile(&observed).with_task_timeout(Duration::ZERO).err(),
++        Some(Failure("invalid_configuration_limits"))
++    );
++    assert_eq!(
++        profile(&observed)
++            .with_task_timeout(Duration::from_secs(121))
++            .err(),
++        Some(Failure("invalid_configuration_limits"))
++    );
++    let with_timeout = profile(&observed)
++        .with_task_timeout(Duration::from_secs(10))
++        .unwrap();
++    assert_eq!(with_timeout.task_timeout(), Some(Duration::from_secs(10)));
++    assert!(!default_profile.matches_identity(&with_timeout));
++    assert_eq!(
++        with_timeout
++            .clone()
++            .with_task_timeout(Duration::from_secs(11))
++            .err(),
++        Some(Failure("invalid_configuration_limits"))
++    );
++    assert_eq!(
++        with_timeout
++            .clone()
++            .with_configuration_limits(100, 1024, Duration::from_secs(5))
++            .err(),
++        Some(Failure("invalid_configuration_limits"))
++    );
++    let tighter_both = with_timeout
++        .clone()
++        .with_configuration_limits(100, 1024, Duration::from_secs(10))
++        .unwrap();
++    assert_eq!(tighter_both.task_timeout(), Some(Duration::from_secs(10)));
++
++    assert_eq!(
++        profile(&observed)
++            .with_reconnect_max_attempts(MAX_RECONNECT_ATTEMPTS + 1)
++            .err(),
++        Some(Failure("invalid_reconnect_policy"))
++    );
++    let zero_retry = profile(&observed).with_reconnect_max_attempts(0).unwrap();
++    assert_eq!(zero_retry.reconnect_max_attempts(), 0);
++    assert!(!default_profile.matches_identity(&zero_retry));
++    let max_retry = profile(&observed)
++        .with_reconnect_max_attempts(MAX_RECONNECT_ATTEMPTS)
++        .unwrap();
++    assert_eq!(max_retry.reconnect_max_attempts(), MAX_RECONNECT_ATTEMPTS);
++}
 diff --git a/crates/horizon-client/src/net/early_configuration_net_tests.rs b/crates/horizon-client/src/net/early_configuration_net_tests.rs
 new file mode 100644
 --- /dev/null
@@ -3679,7 +3779,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner.rs b/crates/horizon-cli
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner.rs
-@@ -0,0 +1,1009 @@
+@@ -0,0 +1,1039 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Partial ordered early-configuration owner, not a connection-wide actor.
 +//!
@@ -3937,6 +4037,10 @@ new file mode 100644
 +    /// Owner creation instant, the base for the monotonic millisecond clock the
 +    /// reassembler's absolute idle deadline is measured against.
 +    base: Instant,
++    /// Optional per-step configuration task inactivity timeout from the profile.
++    task_timeout: Option<Duration>,
++    /// Last monotonic instant a non-control configuration step succeeded.
++    last_task_progress: Instant,
 +    terminated: bool,
 +}
 +
@@ -3949,6 +4053,7 @@ new file mode 100644
 +        profile: &'a Profile,
 +        reassembly: Option<Box<dyn Reassembly>>,
 +    ) -> horizon_protocol::Result<Self> {
++        let base = Instant::now();
 +        Ok(Self {
 +            epoch,
 +            endpoint: Some(
@@ -3971,7 +4076,9 @@ new file mode 100644
 +            play_outbound_revoked: false,
 +            committed_play_split: super::early_configuration::SplitGrant::None,
 +            fence: None,
-+            base: Instant::now(),
++            base,
++            task_timeout: profile.limits.task_timeout,
++            last_task_progress: base,
 +            terminated: false,
 +        })
 +    }
@@ -4083,6 +4190,9 @@ new file mode 100644
 +            .expect("live endpoint")
 +            .receive(channel, body);
 +        let replies = result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))?;
++        if !matches!(channel, "minecraft:register" | "minecraft:unregister") {
++            self.last_task_progress = Instant::now();
++        }
 +        self.sync_split_grant()?;
 +        Ok(Step::Replies(replies))
 +    }
@@ -4218,8 +4328,20 @@ new file mode 100644
 +            .expect("live endpoint")
 +            .receive(channel, body);
 +        let replies = result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))?;
++        if !matches!(channel, "minecraft:register" | "minecraft:unregister") {
++            self.last_task_progress = Instant::now();
++        }
 +        self.sync_split_grant()?;
 +        Ok(replies)
++    }
++
++    fn check_task_timeout(&mut self) -> horizon_protocol::Result<()> {
++        if let Some(timeout) = self.task_timeout {
++            if self.last_task_progress.elapsed() >= timeout {
++                return Err(self.fail(Error::new("configuration_task_timeout")));
++            }
++        }
++        Ok(())
 +    }
 +
 +    /// Drive the idle deadline for a partial split assembly. The caller invokes
@@ -4229,6 +4351,9 @@ new file mode 100644
 +    pub(crate) fn poll_idle(&mut self) -> horizon_protocol::Result<()> {
 +        if self.terminated {
 +            return Err(Error::new("terminated owner epoch"));
++        }
++        if self.fence.as_ref().is_none_or(|fence| fence.is_current()) {
++            self.check_task_timeout()?;
 +        }
 +        // Nothing to expire without a reassembler. The adapter leaves the
 +        // incarnation as soon as it TRANSLATES a wire finish, while generated
@@ -4269,7 +4394,11 @@ new file mode 100644
 +            .as_mut()
 +            .expect("live endpoint")
 +            .take_host_completions();
-+        result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))
++        let batches = result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))?;
++        if !batches.is_empty() {
++            self.last_task_progress = Instant::now();
++        }
++        Ok(batches)
 +    }
 +
 +    /// The finish barrier. Still a hard refusal at this milestone: the owner has
@@ -4286,6 +4415,7 @@ new file mode 100644
 +        {
 +            return Err(self.fail(Error::new("incomplete_split_at_finish")));
 +        }
++        self.check_task_timeout()?;
 +        self.sync_split_grant()?;
 +        let endpoint = self.endpoint.as_mut().expect("live endpoint");
 +        let pre_finish_play_split = endpoint.play_split_grant();
@@ -4693,7 +4823,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner_tests.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,9054 @@
+@@ -0,0 +1,9056 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -6444,6 +6574,7 @@ new file mode 100644
 +        packets: 3,
 +        bytes: 8,
 +        lifetime: Duration::from_secs(2),
++        task_timeout: None,
 +    };
 +    let budget = ConfigurationBudget::new(limits);
 +    budget.charge(1, 3).unwrap();
@@ -7250,6 +7381,7 @@ new file mode 100644
 +        packets: 3,
 +        bytes: 100,
 +        lifetime: Duration::from_secs(5),
++        task_timeout: None,
 +    };
 +    let connection = ConnectionLimits {
 +        configurations: 2,
@@ -14522,7 +14654,7 @@ diff --git a/crates/horizon-client/src/net/launcher_runtime.rs b/crates/horizon-
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/launcher_runtime.rs
-@@ -0,0 +1,465 @@
+@@ -0,0 +1,476 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Opt-in launcher/runtime session coordinator (`GOAL.md` Step 25, `launcher`).
 +//!
@@ -14553,7 +14685,8 @@ new file mode 100644
 +}
 +
 +impl LaunchConfig {
-+    /// Construct a launch configuration with `lan = false` and `auto_reconnect = true`.
++    /// Construct a launch configuration with `lan = false` and
++    /// `auto_reconnect = profile.reconnect_max_attempts() > 0`.
 +    pub fn new(
 +        address: impl Into<String>,
 +        name: impl Into<String>,
@@ -14570,6 +14703,7 @@ new file mode 100644
 +        }
 +        let target = early_configuration::TransferTarget::parse(&address)
 +            .map_err(|_| "connection/profile: invalid server address")?;
++        let auto_reconnect = profile.reconnect_max_attempts() > 0;
 +        Ok(Self {
 +            address: target.address(),
 +            name: name.into(),
@@ -14579,7 +14713,7 @@ new file mode 100644
 +            resources,
 +            lan: false,
 +            profile,
-+            auto_reconnect: true,
++            auto_reconnect,
 +        })
 +    }
 +
@@ -14688,6 +14822,14 @@ new file mode 100644
 +
 +    pub fn lan(&self) -> bool {
 +        self.config.lan
++    }
++
++    pub fn max_reconnect_attempts(&self) -> u8 {
++        if self.config.auto_reconnect {
++            self.config.profile.reconnect_max_attempts()
++        } else {
++            0
++        }
 +    }
 +
 +    pub fn transfer_hops(&self) -> u8 {
@@ -14838,6 +14980,7 @@ new file mode 100644
 +
 +        self.pending_retry = None;
 +        if self.config.auto_reconnect
++            && self.config.profile.reconnect_max_attempts() > 0
 +            && let Some(retry) = self.tracker.ended(&reason, key.as_deref(), from_server, now)
 +        {
 +            if retry
@@ -14992,7 +15135,7 @@ diff --git a/crates/horizon-client/src/net/launcher_runtime_tests.rs b/crates/ho
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/launcher_runtime_tests.rs
-@@ -0,0 +1,888 @@
+@@ -0,0 +1,1043 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Real loopback TCP tests for `launcher_runtime::ManagedSession`, verifying
 +//! exact profile preservation across reconfiguration, allowlisted transfer,
@@ -15056,6 +15199,9 @@ new file mode 100644
 +                channel: channel.into(),
 +                body: vec![1, 1],
 +            }]);
++        }
++        if matches!(channel, "minecraft:register" | "minecraft:unregister") {
++            return Ok(Vec::new());
 +        }
 +        Err(Failure("unsupported_test_task"))
 +    }
@@ -15881,10 +16027,162 @@ new file mode 100644
 +    drop(ephemeral);
 +    server.join().unwrap();
 +}
++
++#[test]
++fn launcher_enforces_task_timeout_and_reconnect_max_attempts_budget() {
++    let res = TempResources::new("timeout-retry-budget");
++
++    // 1. task_timeout fires even when control packets (minecraft:register) arrive.
++    let (listener_t, port_t) = bind_listener();
++    let observed_t = Observed::new(true);
++    let profile_t = base_profile(&observed_t, true)
++        .with_task_timeout(Duration::from_millis(200))
++        .unwrap();
++    let server_t = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_t);
++        server_login(&mut peer, handshake::LOGIN, None);
++        for _ in 0..5 {
++            std::thread::sleep(Duration::from_millis(75));
++            let _ = peer.send(&wire_cfg_v1_21_1(&cfg::Clientbound::CustomPayload(
++                cfg::CustomPayload {
++                    channel: "minecraft:register".into(),
++                    data: b"demo:sync".to_vec(),
++                },
++            )));
++        }
++    });
++    let mut managed_t = ManagedSession::launch(
++        LaunchConfig::new(
++            format!("127.0.0.1:{port_t}"),
++            "Tester",
++            cfg::ClientInformation::new(8),
++            Arc::new(Language::new()),
++            res.data.clone(),
++            profile_t,
++        )
++        .unwrap(),
++    )
++    .unwrap();
++    let events_t = poll_until(&mut managed_t, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(events_t.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::Ended { reason, .. } if reason.contains("configuration_task_timeout")
++    )));
++    assert!(managed_t.pending_retry().is_none());
++    managed_t.close();
++    server_t.join().unwrap();
++
++    // 2. reconnect_max_attempts == 0 disables auto-reconnect by default and even
++    // when LaunchConfig::with_auto_reconnect(true) is called.
++    let (listener_0, port_0) = bind_listener();
++    let observed_0 = Observed::new(true);
++    let profile_0 = base_profile(&observed_0, true)
++        .with_reconnect_max_attempts(0)
++        .unwrap();
++    let cfg_default_0 = LaunchConfig::new(
++        format!("127.0.0.1:{port_0}"),
++        "Tester",
++        cfg::ClientInformation::new(8),
++        Arc::new(Language::new()),
++        res.data.clone(),
++        profile_0,
++    )
++    .unwrap();
++    assert!(!cfg_default_0.auto_reconnect);
++    let server_0 = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_0);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Disconnect(
++            cfg::Disconnect {
++                reason: horizon_protocol::text::translatable(
++                    "multiplayer.disconnect.server_shutdown",
++                    &[],
++                ),
++            },
++        )))
++        .unwrap();
++    });
++    let mut managed_0 = ManagedSession::launch(cfg_default_0.with_auto_reconnect(true)).unwrap();
++    assert_eq!(managed_0.max_reconnect_attempts(), 0);
++    let events_0 = poll_until(&mut managed_0, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(!events_0
++        .iter()
++        .any(|ev| matches!(ev, ManagedEvent::Reconnecting { .. })));
++    assert!(managed_0.pending_retry().is_none());
++    managed_0.close();
++    server_0.join().unwrap();
++
++    // 3. reconnect_max_attempts == 2 permits retries 1 and 2, then stops on the 3rd drop.
++    let (listener_2, port_2) = bind_listener();
++    let observed_2 = Observed::new(true);
++    let profile_2 = base_profile(&observed_2, true)
++        .with_reconnect_max_attempts(2)
++        .unwrap();
++    let server_2 = std::thread::spawn(move || {
++        for _ in 0..3 {
++            let mut peer = accept_conn(&listener_2);
++            server_login(&mut peer, handshake::LOGIN, None);
++            server_run_config_c_version(&mut peer, true);
++            server_expect_finish_ack(&mut peer);
++            peer.send(&wire_play_v1_21_1(&play::Clientbound::Disconnect(
++                cfg::Disconnect {
++                    reason: horizon_protocol::text::translatable(
++                        "multiplayer.disconnect.server_shutdown",
++                        &[],
++                    ),
++                },
++            )))
++            .unwrap();
++            drop(peer);
++        }
++    });
++    let mut managed_2 = ManagedSession::launch(
++        LaunchConfig::new(
++            format!("127.0.0.1:{port_2}"),
++            "Tester",
++            cfg::ClientInformation::new(8),
++            Arc::new(Language::new()),
++            res.data.clone(),
++            profile_2,
++        )
++        .unwrap(),
++    )
++    .unwrap();
++    assert_eq!(managed_2.max_reconnect_attempts(), 2);
++    for expected_attempt in 1..=2 {
++        let evs = poll_until(&mut managed_2, |ev| {
++            matches!(ev, ManagedEvent::Reconnecting { .. })
++        });
++        let retry_at = evs
++            .iter()
++            .find_map(|ev| match ev {
++                ManagedEvent::Reconnecting { attempt, at, .. } => {
++                    assert_eq!(*attempt, expected_attempt);
++                    Some(*at)
++                }
++                _ => None,
++            })
++            .unwrap();
++        assert_eq!(managed_2.pending_retry().unwrap().max_attempts(), 2);
++        assert!(matches!(
++            managed_2.poll_reconnect(retry_at),
++            Some(ManagedEvent::Reconnected { attempt, .. }) if attempt == expected_attempt
++        ));
++    }
++    let end_evs = poll_until(&mut managed_2, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(end_evs
++        .iter()
++        .any(|ev| matches!(ev, ManagedEvent::Ended { .. })));
++    assert!(managed_2.pending_retry().is_none());
++    managed_2.close();
++    server_2.join().unwrap();
++}
 diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/reconnect.rs
 --- a/crates/horizon-client/src/reconnect.rs
 +++ b/crates/horizon-client/src/reconnect.rs
-@@ -22,11 +22,29 @@
+@@ -22,11 +22,30 @@
          return decision;
      }
      let r = reason.to_lowercase();
@@ -15897,7 +16195,7 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
 +    // and the account's session refusals (`disconnect.loginFailedInfo.*` but
 +    // the unreachable session servers, the server's failed username check,
 +    // joining an online-mode server without an account): never.
-+    const NEVER: [&str; 31] = [
++    const NEVER: [&str; 32] = [
 +        "configuration/",
 +        "play/split:",
 +        "play/transfer:",
@@ -15916,26 +16214,31 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
 +        "unsupported_baseline",
 +        "inventory_mismatch",
 +        "compatibility_tasks_or_content_incomplete",
++        "unsupported common network version",
          "ban",
          "kick",
          "white-list",
-@@ -65,11 +83,12 @@
+@@ -65,11 +84,14 @@
  /// decides. Prefix match, so a key's arguments' variants
  /// (`multiplayer.disconnect.banned.expiration`) share the base's verdict.
  fn classified_key(key: &str) -> Option<bool> {
 -    // The keyword lists above, as the keys those texts carry: bans, kicks,
 -    // whitelists, version refusals, the account's session refusals and
-+    // The keyword lists above, as the keys those texts carry: transfers, bans,
-+    // kicks, whitelists, version refusals, the account's session refusals and
-     // Horizon's own refusals: never. Shutdowns, timeouts, a full server, a
-     // slow login and the session servers being down: retry.
+-    // Horizon's own refusals: never. Shutdowns, timeouts, a full server, a
+-    // slow login and the session servers being down: retry.
 -    const NEVER: [&str; 16] = [
-+    const NEVER: [&str; 17] = [
++    // The keyword lists above, as the keys those texts carry: transfers,
++    // NeoForge network refusals, bans, kicks, whitelists, version refusals,
++    // the account's session refusals and Horizon's own refusals: never.
++    // Shutdowns, timeouts, a full server, a slow login and the session servers
++    // being down: retry.
++    const NEVER: [&str; 18] = [
 +        "disconnect.transfer",
++        "neoforge.network.",
          "multiplayer.disconnect.banned",
          "multiplayer.disconnect.ip_banned",
          "multiplayer.disconnect.kicked",
-@@ -100,6 +119,27 @@
+@@ -100,6 +122,27 @@
          .or_else(|| RETRY.iter().any(|k| key.starts_with(k)).then_some(true))
  }
 
@@ -15963,7 +16266,7 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
  /// Attempts at one address.
  #[derive(Debug, Default)]
  pub struct Tracker {
-@@ -107,6 +147,8 @@
+@@ -107,6 +150,8 @@
      /// The player name the connection used.
      name: String,
      lan: bool,
@@ -15972,13 +16275,14 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
      /// Attempts already made since the last stable connection.
      attempts: usize,
      joined: Option<Instant>,
-@@ -117,11 +159,16 @@
+@@ -117,11 +162,22 @@
      pub address: String,
      pub name: String,
      pub lan: bool,
 +    neoforge_profile: Option<TrackedNeoforgeProfile>,
      pub at: Instant,
-     /// 1-based, of `DELAYS.len()`.
+-    /// 1-based, of `DELAYS.len()`.
++    /// 1-based, of [`Self::max_attempts`].
      pub attempt: usize,
  }
  impl Retry {
@@ -15986,10 +16290,25 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
 +    pub fn neoforge_profile(&self) -> Option<&crate::net::early_configuration::Profile> {
 +        self.neoforge_profile.as_ref().map(|p| &p.0)
 +    }
++    /// Maximum automatic retry attempts permitted for this retry plan.
++    pub fn max_attempts(&self) -> usize {
++        self.neoforge_profile
++            .as_ref()
++            .map_or(DELAYS.len(), |p| usize::from(p.0.reconnect_max_attempts()))
++    }
      /// Whole seconds left, rounded up.
      pub fn seconds_left(&self, now: Instant) -> u64 {
          let left = self.at.saturating_duration_since(now);
-@@ -148,15 +195,45 @@
+@@ -135,7 +191,7 @@
+             "Reconnecting in {} s (attempt {} of {})",
+             self.seconds_left(now),
+             self.attempt,
+-            DELAYS.len()
++            self.max_attempts()
+         )
+     }
+ }
+@@ -148,15 +204,45 @@
      pub fn lan(&self) -> bool {
          self.lan
      }
@@ -16038,7 +16357,23 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
          self.joined = None;
      }
      /// The server let the player in.
-@@ -194,6 +271,7 @@
+@@ -184,16 +270,21 @@
+             self.attempts = 0;
+         }
+         let address = self.address.clone()?;
+-        if !allowed(reason, key, from_server) || self.attempts >= DELAYS.len() {
++        let max_attempts = self
++            .neoforge_profile
++            .as_ref()
++            .map_or(DELAYS.len(), |p| usize::from(p.0.reconnect_max_attempts()));
++        if !allowed(reason, key, from_server) || self.attempts >= max_attempts {
+             self.reset();
+             return None;
+         }
+-        let delay = Duration::from_secs(DELAYS[self.attempts]);
++        let delay = Duration::from_secs(DELAYS[self.attempts.min(DELAYS.len() - 1)]);
+         self.attempts += 1;
+         Some(Retry {
              address,
              name: self.name.clone(),
              lan: self.lan,
@@ -16046,7 +16381,7 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
              at: now + delay,
              attempt: self.attempts,
          })
-@@ -465,6 +543,7 @@
+@@ -465,6 +556,7 @@
              address: "a".into(),
              name: "P".into(),
              lan: false,
@@ -16054,7 +16389,7 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
              at: now + Duration::from_millis(4200),
              attempt: 2,
          };
-@@ -474,4 +553,93 @@
+@@ -474,4 +566,142 @@
          assert!(r.due(now + Duration::from_secs(5)));
          assert_eq!(r.seconds_left(now + Duration::from_secs(9)), 0);
      }
@@ -16134,6 +16469,15 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
 +        for (reason, key, from_server) in [
 +            ("Transferring", Some("disconnect.transfer"), true),
 +            ("Transferring", Some("disconnect.transfer"), false),
++            ("Timed out", Some("neoforge.network.negotiation.failure.mod"), true),
++            ("Timed out", Some("neoforge.network.adhoc_channels.too_many"), false),
++            ("Timed out", Some("neoforge.network.packet_splitter.invalid_packet"), true),
++            ("Timed out", Some("neoforge.network.registries.sync.missing"), false),
++            ("Timed out", Some("neoforge.network.data_maps.missing"), true),
++            ("Timed out", Some("neoforge.network.extensible_enums.mismatch"), false),
++            ("Timed out", Some("neoforge.network.feature_flags.mismatch"), true),
++            ("Unsupported common network version: 2", None, true),
++            ("Unsupported common network version: 2", None, false),
 +            ("configuration/finish: Failure(\"modded_play_boundary_not_implemented\")", None, false),
 +            ("play/transfer: explicit NeoForge profile must be reselected", None, false),
 +            ("play/split: incomplete_split_at_transfer", None, false),
@@ -16147,6 +16491,46 @@ diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/
 +        ] {
 +            assert!(!allowed(reason, key, from_server), "{reason} / {key:?}");
 +        }
++    }
++
++    #[test]
++    fn neoforge_reconnect_budget_honors_zero_custom_and_extended_caps() {
++        let now = Instant::now();
++        // Zero retries allowed.
++        let mut t = Tracker::default();
++        let p0 = test_profile(10).with_reconnect_max_attempts(0).unwrap();
++        t.connecting_neoforge("play.example:25565", "Tester", false, p0);
++        assert_eq!(t.ended("Server closed", None, true, now), None);
++
++        // Custom cap below DELAYS.len().
++        let mut t = Tracker::default();
++        let p2 = test_profile(11).with_reconnect_max_attempts(2).unwrap();
++        t.connecting_neoforge("play.example:25565", "Tester", false, p2.clone());
++        let r1 = t.ended("Server closed", None, true, now).unwrap();
++        assert_eq!(r1.attempt, 1);
++        assert_eq!(r1.max_attempts(), 2);
++        assert!(r1.text(now).contains("attempt 1 of 2"));
++        t.connecting_neoforge("play.example:25565", "Tester", false, p2.clone());
++        let r2 = t.ended("Server closed", None, true, now).unwrap();
++        assert_eq!(r2.attempt, 2);
++        assert!(r2.text(now).contains("attempt 2 of 2"));
++        t.connecting_neoforge("play.example:25565", "Tester", false, p2);
++        assert_eq!(t.ended("Server closed", None, true, now), None);
++
++        // Extended cap above DELAYS.len() clamps delay to last entry (60s).
++        let mut t = Tracker::default();
++        let p7 = test_profile(12).with_reconnect_max_attempts(7).unwrap();
++        let mut delays = Vec::new();
++        for i in 1..=7 {
++            t.connecting_neoforge("play.example:25565", "Tester", false, p7.clone());
++            let r = t.ended("Server closed", None, true, now).unwrap();
++            assert_eq!(r.attempt, i);
++            assert_eq!(r.max_attempts(), 7);
++            delays.push(r.at.duration_since(now).as_secs());
++        }
++        assert_eq!(delays, vec![5, 10, 20, 40, 60, 60, 60]);
++        t.connecting_neoforge("play.example:25565", "Tester", false, p7);
++        assert_eq!(t.ended("Server closed", None, true, now), None);
 +    }
 +}
 diff --git a/crates/horizon-protocol/src/adapter/session.rs b/crates/horizon-protocol/src/adapter/session.rs

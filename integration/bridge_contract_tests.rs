@@ -1160,7 +1160,8 @@ mod actual_engine_outbound_transport {
 fn launcher_profile_bridge_builds_production_profile_preserving_finish_refusal_and_transfer_policy() {
     use horizon_neoforge_compat::{
         codec::Id,
-        launcher::{LaunchProfile, ServerTarget, TransferPolicy},
+        launcher::{LaunchProfile, ReconnectPolicy, ServerTarget, TransferPolicy},
+        task_order::TaskOrderDeadlines,
     };
     let launch = LaunchProfile::new(
         "1.21.1",
@@ -1180,6 +1181,11 @@ fn launcher_profile_bridge_builds_production_profile_preserving_finish_refusal_a
     assert_eq!(engine.pack_sha256(), [0x33; 32]);
     assert!(engine.adapters().contains("demo:sync"));
     assert_eq!(
+        engine.task_timeout(),
+        Some(std::time::Duration::from_millis(15_000))
+    );
+    assert_eq!(engine.reconnect_max_attempts(), 5);
+    assert_eq!(
         engine.allows_transfer("hub.example", 25566, 0),
         Err(Failure("transfer_profile_reselection_required"))
     );
@@ -1190,6 +1196,23 @@ fn launcher_profile_bridge_builds_production_profile_preserving_finish_refusal_a
         endpoint.finish(),
         Err(Failure("compatibility_tasks_or_content_incomplete"))
     );
+
+    // Custom task timeout and zero-retry reconnect policy propagate cleanly.
+    let custom = launch
+        .clone()
+        .with_deadlines(TaskOrderDeadlines {
+            epoch_lifetime_ms: 10_000,
+            task_timeout_ms: 2_000,
+        })
+        .unwrap()
+        .with_reconnect_policy(ReconnectPolicy::new(0).unwrap())
+        .unwrap();
+    let engine_custom = super::build_engine_profile(&custom, Vec::new, None).unwrap();
+    assert_eq!(
+        engine_custom.task_timeout(),
+        Some(std::time::Duration::from_millis(2_000))
+    );
+    assert_eq!(engine_custom.reconnect_max_attempts(), 0);
 
     // Explicit allowlist and hop cap propagate cleanly.
     let hub = ServerTarget::new("hub.example", 25566).unwrap();
@@ -1213,7 +1236,10 @@ fn launcher_profile_bridge_builds_production_profile_preserving_finish_refusal_a
 
 #[test]
 fn launcher_profile_bridge_test_play_profile_finishes_stock_epoch_and_enforces_transfer_policy() {
-    use horizon_neoforge_compat::launcher::{LaunchProfile, ServerTarget, TransferPolicy};
+    use horizon_neoforge_compat::{
+        launcher::{LaunchProfile, ReconnectPolicy, ServerTarget, TransferPolicy},
+        task_order::TaskOrderDeadlines,
+    };
     let hub = ServerTarget::new("hub.example", 25566).unwrap();
     let launch = LaunchProfile::new("1.21.1", 767, "21.1.248", [0x55; 32], vec![])
         .unwrap()
@@ -1230,6 +1256,11 @@ fn launcher_profile_bridge_test_play_profile_finishes_stock_epoch_and_enforces_t
     let profile =
         super::build_test_play_engine_profile(&launch, Some(Arc::new(super::CompatSplitHandler)))
             .unwrap();
+    assert_eq!(
+        profile.task_timeout(),
+        Some(std::time::Duration::from_millis(15_000))
+    );
+    assert_eq!(profile.reconnect_max_attempts(), 5);
     assert!(profile.allows_transfer("hub.example", 25566, 0).is_ok());
     assert_eq!(
         profile.allows_transfer("hub.example", 25566, 2),
@@ -1242,6 +1273,23 @@ fn launcher_profile_bridge_test_play_profile_finishes_stock_epoch_and_enforces_t
     let mut endpoint = profile.begin().unwrap();
     stock_epoch(&mut endpoint, 4);
     assert_eq!(endpoint.finish(), Ok(()));
+
+    let custom = launch
+        .with_deadlines(TaskOrderDeadlines {
+            epoch_lifetime_ms: 10_000,
+            task_timeout_ms: 2_500,
+        })
+        .unwrap()
+        .with_reconnect_policy(ReconnectPolicy::new(0).unwrap())
+        .unwrap();
+    let custom_profile =
+        super::build_test_play_engine_profile(&custom, Some(Arc::new(super::CompatSplitHandler)))
+            .unwrap();
+    assert_eq!(
+        custom_profile.task_timeout(),
+        Some(std::time::Duration::from_millis(2_500))
+    );
+    assert_eq!(custom_profile.reconnect_max_attempts(), 0);
 }
 
 #[allow(unexpected_cfgs)]
@@ -1653,6 +1701,110 @@ mod actual_engine_launcher {
             server_a.join().unwrap();
             server_b.join().unwrap();
         }
+
+        #[test]
+        fn launcher_bridge_kv_enforces_task_timeout_and_zero_reconnect_budget() {
+            // Sub-case A: task_timeout_ms fires well before epoch_lifetime_ms on a
+            // stalled configuration epoch parsed from KV text.
+            let res_a = TempRes::new("task-timeout");
+            let kv_a = concat!(
+                "minecraft=1.21.1\n",
+                "protocol=767\n",
+                "neoforge=21.1.248\n",
+                "pack_sha256=3333333333333333333333333333333333333333333333333333333333333333\n",
+                "transfer_policy=refuse\n",
+                "reconnect_max_attempts=5\n",
+                "epoch_lifetime_ms=5000\n",
+                "task_timeout_ms=200\n",
+                "split_opt_in=false\n",
+            );
+            let launch_a = LaunchProfile::parse_kv(kv_a).unwrap();
+            let profile_a =
+                super::super::super::build_engine_profile(&launch_a, Vec::new, None).unwrap();
+            let listener_a = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port_a = listener_a.local_addr().unwrap().port();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let server_a = std::thread::spawn(move || {
+                let mut peer = accept(&listener_a);
+                do_login(&mut peer, handshake::LOGIN, None);
+                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            });
+            let mut managed_a = ManagedSession::launch(
+                LaunchConfig::new(
+                    format!("127.0.0.1:{port_a}"),
+                    "BridgeTest",
+                    cfg::ClientInformation::new(8),
+                    Arc::new(Language::new()),
+                    res_a.data.clone(),
+                    profile_a,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let events_a = poll_until(&mut managed_a, |ev| matches!(ev, ManagedEvent::Ended { .. }));
+            assert!(events_a.iter().any(|ev| matches!(
+                ev,
+                ManagedEvent::Ended { reason, .. }
+                    if reason.contains("configuration_task_timeout")
+            )));
+            assert!(managed_a.pending_retry().is_none());
+            managed_a.close();
+            let _ = done_tx.send(());
+            server_a.join().unwrap();
+
+            // Sub-case B: reconnect_max_attempts=0 suppresses automatic retries
+            // even if a caller sets with_auto_reconnect(true).
+            let res_b = TempRes::new("zero-reconnect");
+            let kv_b = concat!(
+                "minecraft=1.21.1\n",
+                "protocol=767\n",
+                "neoforge=21.1.248\n",
+                "pack_sha256=5555555555555555555555555555555555555555555555555555555555555555\n",
+                "transfer_policy=refuse\n",
+                "reconnect_max_attempts=0\n",
+                "split_opt_in=true\n",
+            );
+            let launch_b = LaunchProfile::parse_kv(kv_b).unwrap();
+            let profile_b = super::super::super::build_test_play_engine_profile(
+                &launch_b,
+                Some(Arc::new(super::super::super::CompatSplitHandler)),
+            )
+            .unwrap();
+            let listener_b = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port_b = listener_b.local_addr().unwrap().port();
+            let server_b = std::thread::spawn(move || {
+                let mut peer = accept(&listener_b);
+                do_login(&mut peer, handshake::LOGIN, None);
+                run_stock_configuration(&mut peer);
+                peer.send(&wire_play(&play::Clientbound::Disconnect(
+                    cfg::Disconnect {
+                        reason: horizon_protocol::text::translatable(
+                            "multiplayer.disconnect.server_shutdown",
+                            &[],
+                        ),
+                    },
+                )))
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            let cfg_b = LaunchConfig::new(
+                format!("127.0.0.1:{port_b}"),
+                "BridgeTest",
+                cfg::ClientInformation::new(8),
+                Arc::new(Language::new()),
+                res_b.data.clone(),
+                profile_b,
+            )
+            .unwrap();
+            assert!(!cfg_b.auto_reconnect);
+            let mut managed_b = ManagedSession::launch(cfg_b.with_auto_reconnect(true)).unwrap();
+            let events_b = poll_until(&mut managed_b, |ev| matches!(ev, ManagedEvent::Ended { .. }));
+            assert!(!events_b
+                .iter()
+                .any(|ev| matches!(ev, ManagedEvent::Reconnecting { .. })));
+            assert!(managed_b.pending_retry().is_none());
+            managed_b.close();
+            server_b.join().unwrap();
+        }
     }
 }
-

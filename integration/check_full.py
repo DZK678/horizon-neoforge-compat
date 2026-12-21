@@ -238,11 +238,11 @@ def main():
 
     check_feature_isolation(tree('normal'), tree('normal,dev'))
     for package, test_filter, minimum_passed in [
-        ('horizon-client-lib', 'neoforge_compat_bridge::tests::', 36),
-        ('horizon-client-lib', 'early_configuration', 16),
+        ('horizon-client-lib', 'neoforge_compat_bridge::tests::', 37),
+        ('horizon-client-lib', 'early_configuration', 17),
         ('horizon-client-lib', 'ordered_owner_tests', 73),
-        ('horizon-client-lib', 'launcher_runtime_tests', 6),
-        ('horizon-client-lib', 'reconnect::tests::', 10),
+        ('horizon-client-lib', 'launcher_runtime_tests', 7),
+        ('horizon-client-lib', 'reconnect::tests::', 11),
         ('horizon-protocol', 'neoforge_configuration_framing_tests', 25),
         ('horizon-protocol', 'neoforge_command_tree_tests', 8),
         ('horizon-protocol', 'neoforge_attribute_tests', 4),

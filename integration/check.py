@@ -486,8 +486,13 @@ def main():
                     'pub fn with_transfer_targets(',
                     'pub fn allows_transfer(',
                     'pub fn matches_identity(',
+                    'with_task_timeout(',
+                    'with_reconnect_max_attempts(',
+                    'task_timeout(',
+                    'reconnect_max_attempts(',
                 ]:
                     self.assertIn(needle, early)
+                self.assertIn('configuration_task_timeout', owner_src)
                 for needle in [
                     'pub mod launcher_runtime;',
                     'pub fn connect_neoforge_lan(',
@@ -500,6 +505,9 @@ def main():
                     self.assertIn(needle, net)
                 for needle in [
                     '"disconnect.transfer"',
+                    '"neoforge.network."',
+                    '"unsupported common network version"',
+                    'pub fn max_attempts(',
                     'pub fn connecting_neoforge(',
                     'pub fn neoforge_profile(',
                 ]:
@@ -523,6 +531,7 @@ def main():
                     'launcher_default_refuse_transfer_and_partial_split_transfer_refuse',
                     'launcher_production_finish_refusal_never_enters_play_or_auto_reconnects',
                     'launcher_lan_reconnect_manual_reconnect_and_drop_cleanup',
+                    'launcher_enforces_task_timeout_and_reconnect_max_attempts_budget',
                 ]:
                     self.assertIn(f'fn {test_name}()', launcher_tests)
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Structure)

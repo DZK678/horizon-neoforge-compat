@@ -711,6 +711,10 @@ pub fn build_engine_profile(
         64 * 1_048_576,
         std::time::Duration::from_millis(epoch_ms),
     )?;
+    profile = profile.with_task_timeout(std::time::Duration::from_millis(
+        launch.deadlines().task_timeout_ms,
+    ))?;
+    profile = profile.with_reconnect_max_attempts(launch.reconnect_policy().max_attempts)?;
     if let LaunchTransferPolicy::RetainExactProfile {
         allowed_targets,
         max_hops,
@@ -786,6 +790,10 @@ pub fn build_test_play_engine_profile(
         64 * 1_048_576,
         std::time::Duration::from_millis(epoch_ms),
     )?;
+    profile = profile.with_task_timeout(std::time::Duration::from_millis(
+        launch.deadlines().task_timeout_ms,
+    ))?;
+    profile = profile.with_reconnect_max_attempts(launch.reconnect_policy().max_attempts)?;
     if let LaunchTransferPolicy::RetainExactProfile {
         allowed_targets,
         max_hops,

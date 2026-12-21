@@ -404,7 +404,7 @@ impl LaunchProfile {
                 return Err(Error::Duplicate("adapter channel".into()));
             }
         }
-        Ok(Self {
+        let profile = Self {
             minecraft: minecraft.to_owned(),
             protocol,
             loader: loader.to_owned(),
@@ -414,24 +414,29 @@ impl LaunchProfile {
             reconnect_policy: ReconnectPolicy::default(),
             deadlines: TaskOrderDeadlines::default(),
             split_opt_in: false,
-        })
+        };
+        profile.check_serialized_bounds()?;
+        Ok(profile)
     }
 
     pub fn with_transfer_policy(mut self, policy: TransferPolicy) -> Result<Self> {
         policy.validate()?;
         self.transfer_policy = policy;
+        self.check_serialized_bounds()?;
         Ok(self)
     }
 
     pub fn with_reconnect_policy(mut self, policy: ReconnectPolicy) -> Result<Self> {
         policy.validate()?;
         self.reconnect_policy = policy;
+        self.check_serialized_bounds()?;
         Ok(self)
     }
 
     pub fn with_deadlines(mut self, deadlines: TaskOrderDeadlines) -> Result<Self> {
         deadlines.validate()?;
         self.deadlines = deadlines;
+        self.check_serialized_bounds()?;
         Ok(self)
     }
 
@@ -499,6 +504,18 @@ impl LaunchProfile {
         self.transfer_policy.validate()?;
         self.reconnect_policy.validate()?;
         self.deadlines.validate()?;
+        self.check_serialized_bounds()?;
+        Ok(())
+    }
+
+    fn check_serialized_bounds(&self) -> Result<()> {
+        let kv = self.to_kv();
+        if kv.len() > MAX_PROFILE_TEXT_BYTES {
+            return Err(Error::Limit("launch profile text bytes"));
+        }
+        if kv.split('\n').count() > MAX_PROFILE_LINES {
+            return Err(Error::Limit("launch profile line count"));
+        }
         Ok(())
     }
 
@@ -723,11 +740,33 @@ impl LaunchProfile {
             None => ReconnectPolicy::default(),
         };
 
-        Self::new(&minecraft, protocol, &loader, pack_sha256, adapters)?
-            .with_transfer_policy(transfer_policy)?
-            .with_reconnect_policy(reconnect_policy)?
-            .with_deadlines(deadlines)
-            .map(|p| p.with_split_opt_in(split_opt_in.unwrap_or(false)))
+        if adapters.len() > MAX_ADAPTERS {
+            return Err(Error::Limit("adapter declarations"));
+        }
+        let mut unique = BTreeSet::new();
+        for adapter in adapters {
+            if is_reserved_namespace(namespace_of(adapter.as_str())) {
+                return Err(Error::Invalid(
+                    "adapter channel cannot use a reserved namespace",
+                ));
+            }
+            if !unique.insert(adapter) {
+                return Err(Error::Duplicate("adapter channel".into()));
+            }
+        }
+        let profile = Self {
+            minecraft,
+            protocol,
+            loader,
+            pack_sha256,
+            adapters: unique,
+            transfer_policy,
+            reconnect_policy,
+            deadlines,
+            split_opt_in: split_opt_in.unwrap_or(false),
+        };
+        profile.validate()?;
+        Ok(profile)
     }
 }
 
@@ -831,8 +870,9 @@ pub enum DisconnectClass {
 /// the exact [`LaunchProfile`]). Fails closed on unknown server reasons and on
 /// every NeoForge/loader/finish/transfer refusal.
 pub fn classify_disconnect(reason: &str, key: Option<&str>, from_server: bool) -> DisconnectClass {
-    const NEVER_KEYS: [&str; 17] = [
+    const NEVER_KEYS: [&str; 18] = [
         "disconnect.transfer",
+        "neoforge.network.",
         "multiplayer.disconnect.banned",
         "multiplayer.disconnect.ip_banned",
         "multiplayer.disconnect.kicked",
@@ -868,7 +908,7 @@ pub fn classify_disconnect(reason: &str, key: Option<&str>, from_server: bool) -
     }
 
     let lower = reason.to_ascii_lowercase();
-    const NEVER_TEXT: [&str; 31] = [
+    const NEVER_TEXT: [&str; 32] = [
         "configuration/",
         "play/split:",
         "play/transfer:",
@@ -887,6 +927,7 @@ pub fn classify_disconnect(reason: &str, key: Option<&str>, from_server: bool) -
         "unsupported_baseline",
         "inventory_mismatch",
         "compatibility_tasks_or_content_incomplete",
+        "unsupported common network version",
         "ban",
         "kick",
         "white-list",
