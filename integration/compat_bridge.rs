@@ -6,22 +6,22 @@
 //! actual patched endpoint and compatibility library without Horizon dependencies.
 //! check_full.py additionally compiles it inside the real patched client library.
 use crate::net::early_configuration::{
-    Bridge, Factory, Failure, MAX_BODY, Reassembly, Reply, Result, SplitGrant, SplitHandler,
-    Splitting,
+    Bridge, Factory, Failure, MAX_BODY, Profile, Reassembly, Reply, Result, SplitGrant,
+    SplitHandler, Splitting, TransferTarget,
 };
 use horizon_neoforge_compat::{
     codec::Phase,
+    launcher::{LaunchProfile, TransferPolicy as LaunchTransferPolicy},
     loader::Loader,
     modded::{ConnectionProtocol, Flow},
     negotiation::{Direction, Registration},
     split::{self, OutboundPacket, OutboundSplitter, Reassembler, SplitGrant as CompatSplitGrant},
 };
+use std::sync::Arc;
 #[cfg(test)]
 use crate::net::early_configuration::PlugRoute;
 #[cfg(test)]
 use horizon_neoforge_compat::plug::{ActivePlug, Plug, Routed};
-#[cfg(test)]
-use std::sync::Arc;
 
 fn to_engine_grant(grant: CompatSplitGrant) -> SplitGrant {
     match grant {
@@ -672,6 +672,138 @@ impl Splitting for CompatPlaySplitter {
             OutboundPacket::Unsplit(_) => Err("original_fits_unsplit".into()),
         }
     }
+}
+
+/// Convert a validated [`LaunchProfile`] into a production engine [`Profile`].
+///
+/// Always uses [`CompatFactory`] so both production finish refusals remain
+/// intact. Fails closed if `launch` is invalid, if `split_opt_in` disagrees
+/// with `split_handler.is_some()`, or if any limit exceeds engine ceilings.
+pub fn build_engine_profile(
+    launch: &LaunchProfile,
+    registrations: fn() -> Vec<Registration>,
+    split_handler: Option<Arc<dyn SplitHandler>>,
+) -> Result<Profile> {
+    launch
+        .validate()
+        .map_err(|_| Failure("invalid_launch_profile"))?;
+    if launch.split_opt_in() != split_handler.is_some() {
+        return Err(Failure("split_opt_in_mismatch"));
+    }
+    let epoch_ms = launch.deadlines().epoch_lifetime_ms;
+    if epoch_ms > 120_000 {
+        return Err(Failure("invalid_configuration_limits"));
+    }
+    let adapters = launch.adapters().iter().map(|id| id.to_string()).collect();
+    let mut profile = Profile::neoforge(
+        launch.minecraft(),
+        launch.protocol(),
+        launch.loader(),
+        launch.pack_sha256(),
+        adapters,
+        Arc::new(CompatFactory {
+            pack_sha256: launch.pack_sha256(),
+            registrations,
+        }),
+    )?;
+    profile = profile.with_configuration_limits(
+        16_384,
+        64 * 1_048_576,
+        std::time::Duration::from_millis(epoch_ms),
+    )?;
+    if let LaunchTransferPolicy::RetainExactProfile {
+        allowed_targets,
+        max_hops,
+    } = launch.transfer_policy()
+    {
+        let mut targets = Vec::with_capacity(allowed_targets.len());
+        for target in allowed_targets {
+            targets.push(TransferTarget::new(
+                target.host(),
+                i32::from(target.port()),
+            )?);
+        }
+        profile = profile.with_transfer_targets(targets, *max_hops)?;
+    }
+    if let Some(handler) = split_handler {
+        profile = profile.with_split_handler(handler);
+    }
+    Ok(profile)
+}
+
+#[cfg(test)]
+fn direction_for_handler(inbound: bool, outbound: bool) -> Option<Direction> {
+    match (inbound, outbound) {
+        (false, false) => None,
+        (true, false) => Some(Direction::Clientbound),
+        (false, true) => Some(Direction::Serverbound),
+        (true, true) => Some(Direction::Bidirectional),
+    }
+}
+
+/// Unit-test builds ONLY: convert a validated [`LaunchProfile`] into a
+/// test-only-play engine [`Profile`] backed by [`TestPlayFactory`].
+#[cfg(test)]
+pub fn build_test_play_engine_profile(
+    launch: &LaunchProfile,
+    split_handler: Option<Arc<dyn SplitHandler>>,
+) -> Result<Profile> {
+    launch
+        .validate()
+        .map_err(|_| Failure("invalid_launch_profile"))?;
+    if launch.split_opt_in() != split_handler.is_some() {
+        return Err(Failure("split_opt_in_mismatch"));
+    }
+    let epoch_ms = launch.deadlines().epoch_lifetime_ms;
+    if epoch_ms > 120_000 {
+        return Err(Failure("invalid_configuration_limits"));
+    }
+    let (split_direction, play_split_direction) = match split_handler.as_ref() {
+        Some(handler) => (
+            direction_for_handler(handler.reassembler().is_some(), handler.splitter().is_some()),
+            direction_for_handler(
+                handler.play_reassembler().is_some(),
+                handler.play_splitter().is_some(),
+            ),
+        ),
+        None => (None, None),
+    };
+    let adapters = launch.adapters().iter().map(|id| id.to_string()).collect();
+    let mut profile = Profile::neoforge(
+        launch.minecraft(),
+        launch.protocol(),
+        launch.loader(),
+        launch.pack_sha256(),
+        adapters,
+        Arc::new(TestPlayFactory {
+            pack_sha256: launch.pack_sha256(),
+            split_direction,
+            play_split_direction,
+        }),
+    )?;
+    profile = profile.with_configuration_limits(
+        16_384,
+        64 * 1_048_576,
+        std::time::Duration::from_millis(epoch_ms),
+    )?;
+    if let LaunchTransferPolicy::RetainExactProfile {
+        allowed_targets,
+        max_hops,
+    } = launch.transfer_policy()
+    {
+        let mut targets = Vec::with_capacity(allowed_targets.len());
+        for target in allowed_targets {
+            targets.push(TransferTarget::new(
+                target.host(),
+                i32::from(target.port()),
+            )?);
+        }
+        profile = profile.with_transfer_targets(targets, *max_hops)?;
+    }
+    if let Some(handler) = split_handler {
+        profile = profile.with_split_handler(handler);
+    }
+    Ok(profile.with_test_only_play())
 }
 
 #[cfg(test)]

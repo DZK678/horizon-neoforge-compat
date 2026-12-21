@@ -72,6 +72,9 @@ def main():
         writer_src = (root / 'crates/horizon-client/src/net/queued_writer.rs').read_text()
         owner_src = (root / 'crates/horizon-client/src/net/ordered_owner.rs').read_text()
         owner_tests = (root / 'crates/horizon-client/src/net/ordered_owner_tests.rs').read_text()
+        launcher_rt = (root / 'crates/horizon-client/src/net/launcher_runtime.rs').read_text()
+        launcher_tests = (root / 'crates/horizon-client/src/net/launcher_runtime_tests.rs').read_text()
+        reconnect_src = (root / 'crates/horizon-client/src/reconnect.rs').read_text()
         class Structure(unittest.TestCase):
             # These are deliberately external patch/ordering contract checks, not
             # substitutes for the included (full-dependency) engine runtime tests.
@@ -471,6 +474,57 @@ def main():
                     'owner_direct_batch_admission_refuses_unfenced_stale_and_wrong_writer_batches',
                 ]:
                     self.assertIn(f'fn {test_name}()', owner_tests)
+            def test_launcher_runtime_preserves_profile_across_reconnect_transfer_and_reconfiguration(self):
+                # GOAL.md step 25 (launcher): explicit profiles survive
+                # reconnect, allowlisted transfer, and reconfiguration without
+                # falling back to profile-less Session helpers.
+                for needle in [
+                    'pub const MAX_TRANSFER_HOPS: u8 = 8;',
+                    'pub struct TransferTarget',
+                    'pub enum TransferPolicy',
+                    'pub struct PendingTransfer',
+                    'pub fn with_transfer_targets(',
+                    'pub fn allows_transfer(',
+                    'pub fn matches_identity(',
+                ]:
+                    self.assertIn(needle, early)
+                for needle in [
+                    'pub mod launcher_runtime;',
+                    'pub fn connect_neoforge_lan(',
+                    'pub fn connect_neoforge_transferred(',
+                    'pub fn take_neoforge_transfer(',
+                    'fn run_with_transfer(',
+                    'fn store_explicit_cookie(',
+                    'incomplete_split_at_transfer',
+                ]:
+                    self.assertIn(needle, net)
+                for needle in [
+                    '"disconnect.transfer"',
+                    'pub fn connecting_neoforge(',
+                    'pub fn neoforge_profile(',
+                ]:
+                    self.assertIn(needle, reconnect_src)
+                for needle in [
+                    'Session::connect_neoforge(',
+                    'Session::connect_neoforge_lan(',
+                    'Session::connect_neoforge_transferred(',
+                ]:
+                    self.assertIn(needle, launcher_rt)
+                for forbidden in [
+                    'Session::connect(',
+                    'Session::connect_lan(',
+                    'Session::connect_transferred(',
+                ]:
+                    self.assertNotIn(forbidden, launcher_rt)
+                for test_name in [
+                    'launcher_full_lifecycle_reconfig_transfer_cookies_and_reconnect_preserve_profile',
+                    'launcher_configuration_transfer_preserves_profile_and_cookies',
+                    'launcher_transfer_hop_limit_and_unattested_target_refuse_without_vanilla_fallback',
+                    'launcher_default_refuse_transfer_and_partial_split_transfer_refuse',
+                    'launcher_production_finish_refusal_never_enters_play_or_auto_reconnects',
+                    'launcher_lan_reconnect_manual_reconnect_and_drop_cleanup',
+                ]:
+                    self.assertIn(f'fn {test_name}()', launcher_tests)
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(Structure)
         assert unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
         flags = []
