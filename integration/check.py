@@ -361,18 +361,21 @@ def main():
                 self.assertLess(body.index('owner.finish()'), body.index('negotiation.finish_allowing_silent_peer()'))
                 self.assertLess(body.index('owner.finish()'), body.index('w.transition_protocol('))
                 # The owner's refusal returns before any vanilla finish. Past it,
-                # every non-test build hits the latch; only a unit-test build with
-                # a test-only-play profile (GOAL.md step 3) continues to play.
+                # GOAL.md step 29 allows play only for an explicit verified-baseline
+                # profile whose bridge finished all 4 stock tasks cleanly (or unit-test
+                # test_play). Unverified profiles still hit the fallback latch.
                 self.assertIn('if let Err(error) = owner.finish() {\n'
                               '                        return Err(Reason::plain(format!("configuration/finish: {error}")));\n'
                               '                    }', body)
-                self.assertIn('#[cfg(not(test))]\n'
-                              '                    unreachable!("owner retains the modded-play safety latch");', body)
-                self.assertIn('#[cfg(test)]\n                if early_transport.enabled {', body)
+                self.assertIn('if early_transport.enabled {', body)
                 self.assertEqual(net.count('early_transport.enabled = false'), 1)
                 self.assertIn('modded_play_boundary_not_implemented', early)
                 self.assertEqual(early.count('Err(Failure("modded_play_boundary_not_implemented"))'), 1)
-                for needle in ['#[cfg(test)]\n    test_play: bool,',
+                for needle in ['verified_play_gate: bool,',
+                               'verified_play_gate: false,',
+                               'pub fn with_verified_play_gate(mut self) -> Result<Self> {',
+                               'if self.profile.verified_play_gate {\n            self.bridge.play_committed();\n            return Ok(());\n        }',
+                               '#[cfg(test)]\n    test_play: bool,',
                                '#[cfg(test)]\n            test_play: false,',
                                '#[cfg(test)]\n    pub(crate) fn with_test_only_play(mut self) -> Self {',
                                '#[cfg(test)]\n        if self.profile.test_play {\n            self.bridge.play_committed();\n            return Ok(());\n        }']:
@@ -380,25 +383,24 @@ def main():
                 self.assertEqual(early.count('test_play'), 4)
                 self.assertIn('self.bridge.reset()', early)
             def test_plug_route_is_test_only_and_precedes_generic_play_routing(self):
-                # GOAL.md steps 4-5: the plug's play route exists only in unit-test
-                # builds, is consulted before Horizon's generic application routing
-                # and passthrough event, and is committed only by the test-play
-                # branch after the bridge's own finish succeeded.
+                # GOAL.md steps 4-5 & 29: PlugRoute is consulted before Horizon's
+                # generic application routing and passthrough event, and commits
+                # only after the bridge's own verified finish succeeded.
                 play = net[net.index('fn receive_play_with_profile('):net.index('/// Hands the game an event it must not lose')]
-                arm = '#[cfg(test)]\n            play::Clientbound::CustomPayload(p)\n                if explicit\n                    .and_then(|e| e.profile.plug_route())'
+                arm = 'play::Clientbound::CustomPayload(p)\n                if explicit\n                    .and_then(|e| e.profile.plug_route())'
                 self.assertEqual(net.count(arm), 1)
                 self.assertLess(play.index(arm), play.index('play::Clientbound::CustomPayload(payload) => {'))
                 self.assertLess(play.index('p.channel == crate::lod_net::CHANNEL'), play.index(arm))
                 self.assertEqual(net.count('plug_route()'), 2)
-                for needle in ['#[cfg(test)]\npub trait PlugRoute: Send + Sync {',
-                               '#[cfg(test)]\n    plug_route: Option<Arc<dyn PlugRoute>>,',
-                               '#[cfg(test)]\n            plug_route: None,',
-                               '#[cfg(test)]\n    pub(crate) fn with_plug_route(',
-                               '#[cfg(test)]\n    pub(crate) fn plug_route(&self)',
-                               '#[cfg(test)]\n    fn play_committed(&mut self) {}']:
+                for needle in ['pub trait PlugRoute: Send + Sync {',
+                               'plug_route: Option<Arc<dyn PlugRoute>>,',
+                               'plug_route: None,',
+                               'pub fn with_plug_route(',
+                               'pub fn plug_route(&self)',
+                               'fn play_committed(&mut self) {}']:
                     self.assertIn(needle, early)
                 self.assertEqual(early.count('plug_route'), 6)
-                self.assertEqual(early.count('play_committed'), 2)
+                self.assertEqual(early.count('play_committed'), 3)
                 finish = early[early.index('pub(crate) fn finish(&mut self) -> Result<()> {'):]
                 self.assertLess(finish.index('self.bridge.finish()?;'), finish.index('self.bridge.play_committed();'))
                 self.assertLess(finish.index('self.bridge.play_committed();'), finish.index('Err(Failure("modded_play_boundary_not_implemented"))'))

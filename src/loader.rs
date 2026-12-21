@@ -604,6 +604,27 @@ impl Loader {
     /// finishes configuration into [`State::Play`] after
     /// `ConfigurationTaskRunner` has already evaluated the full task graph.
     /// Production [`Loader::finish_configuration`] is unchanged and always refuses.
+    /// Production transition into [`State::Play`] after
+    /// `ConfigurationTaskRunner` has verified all 4 baseline stock host modules
+    /// and evaluated the full task graph (`GOAL.md` Step 29). Crate-private so
+    /// external callers cannot bypass `ConfigurationTaskRunner`. Bare
+    /// [`Loader::finish_configuration`] remains an unconditional refusal.
+    pub(crate) fn commit_play_after_verified_task_graph(&mut self) -> Result<()> {
+        if self.failed {
+            return Err(Error::State("loader epoch failed"));
+        }
+        if self.negotiation.state() != State::Configuring {
+            return Err(Error::State("finish before modded setup"));
+        }
+        self.failed = true;
+        let result = self.negotiation.commit_play();
+        if result.is_ok() {
+            self.failed = false;
+        } else {
+            self.fail_epoch();
+        }
+        result
+    }
     #[cfg(feature = "test-profile")]
     pub(crate) fn finish_test_profile_after_task_graph(&mut self) -> Result<()> {
         if self.failed {

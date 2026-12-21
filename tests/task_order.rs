@@ -624,10 +624,16 @@ fn full_baseline_task_graph_executes_in_pinned_order_and_production_finish_still
         assert_eq!(l.flag_commits.len(), 1);
     }
 
-    // Production finish MUST still always refuse and poison/revoke the epoch!
-    let err = runner.finish_configuration(1_160).unwrap_err();
-    assert!(matches!(err, Error::UnsupportedTask(_)));
-    assert_eq!(runner.state(), TaskRunnerState::Failed);
+    // Step 29 proven finish gate: succeeds ONLY after all 4 baseline stock
+    // host modules are installed and the full task graph has completed cleanly.
+    runner.finish_configuration(1_160).unwrap();
+    assert_eq!(
+        runner.loader().state(),
+        horizon_neoforge_compat::negotiation::State::Play
+    );
+    // Closing the runner after Play revokes all host modules cleanly.
+    runner.close();
+    assert_eq!(runner.state(), TaskRunnerState::Closed);
     assert_eq!(runner.split_grant(Phase::Configuration), SplitGrant::None);
     {
         let l = log.borrow();
@@ -2361,20 +2367,23 @@ fn failure_and_close_revoke_completed_tasks_and_finish_configuration_error_is_co
         &[ConfigurationTaskId::SyncRegistries]
     );
 
-    // Production finish_configuration refuses, poisons, and revokes completed_tasks.
+    // Step 29 proven finish gate: incomplete task graph refuses, poisons, and revokes completed_tasks.
     let active_err = runner.finish_configuration(160).unwrap_err();
-    assert_eq!(
-        active_err,
-        Error::UnsupportedTask("configuration completion/play".into())
+    assert!(
+        matches!(active_err, Error::Missing(_) | Error::State(_)),
+        "expected missing/state error for incomplete task graph, got {active_err:?}"
     );
     assert_eq!(runner.state(), TaskRunnerState::Failed);
     assert!(runner.completed_tasks().is_empty());
     assert!(runner.negotiated_tasks().is_empty());
 
-    // Calling finish_configuration while Failed returns the exact same error.
-    assert_eq!(runner.finish_configuration(170), Err(active_err.clone()));
+    // Calling finish_configuration while Failed returns UnsupportedTask.
+    assert_eq!(
+        runner.finish_configuration(170),
+        Err(Error::UnsupportedTask("configuration completion/play".into()))
+    );
 
-    // Closing also revokes completed_tasks on a healthy runner and returns the same finish error.
+    // Closing also revokes completed_tasks on a healthy runner and returns UnsupportedTask.
     let mut runner2 = ConfigurationTaskRunner::new(
         2,
         MINECRAFT,
@@ -2407,7 +2416,10 @@ fn failure_and_close_revoke_completed_tasks_and_finish_configuration_error_is_co
     assert_eq!(runner2.state(), TaskRunnerState::Closed);
     assert!(runner2.completed_tasks().is_empty());
     assert!(runner2.negotiated_tasks().is_empty());
-    assert_eq!(runner2.finish_configuration(260), Err(active_err));
+    assert_eq!(
+        runner2.finish_configuration(260),
+        Err(Error::UnsupportedTask("configuration completion/play".into()))
+    );
 }
 
 #[test]
@@ -2825,9 +2837,10 @@ mod test_profile_plug_activation {
     }
 
     #[test]
-    fn production_finish_still_refuses_with_completed_tasks_and_plug_registrations() {
+    fn production_finish_activates_plug_with_full_task_graph_and_refuses_empty_bundle() {
+        // 1. Complete 4-task bundle with plug succeeds in production.
         let log = Rc::new(RefCell::new(SharedHostLog::default()));
-        let (plug, _handle) = make_echo_plug(true);
+        let (plug, handle) = make_echo_plug(true);
         let bundle = build_full_bundle(1, &log, false)
             .unwrap()
             .with_extra_registrations(plug.registrations());
@@ -2843,10 +2856,38 @@ mod test_profile_plug_activation {
         .unwrap();
         run_query_and_setup(&mut runner, &[], 110, 120).unwrap();
         run_all_seven_tasks(&mut runner, 130);
+        let (summary, active) = runner
+            .finish_configuration_and_activate_plug(plug, 300)
+            .unwrap();
+        assert_eq!(
+            summary.completed_tasks(),
+            &ConfigurationTaskId::BASELINE_ORDER
+        );
+        assert!(active.negotiated(&handle));
+
+        // 2. Empty bundle (missing baseline stock host modules) MUST refuse.
+        let mut empty_runner = ConfigurationTaskRunner::new(
+            2,
+            MINECRAFT,
+            PROTOCOL,
+            NEOFORGE,
+            ConfigurationTaskBundle::new(),
+            TaskGraphPolicy::default(),
+            100,
+        )
+        .unwrap();
+        run_query_and_setup(&mut empty_runner, &[], 110, 120).unwrap();
         assert!(matches!(
-            runner.finish_configuration(300),
+            empty_runner.finish_configuration(300),
             Err(Error::UnsupportedTask(_))
         ));
-        assert_eq!(runner.state(), TaskRunnerState::Failed);
+        assert_eq!(empty_runner.state(), TaskRunnerState::Failed);
+
+        // 3. Bare Loader::finish_configuration() ALWAYS refuses.
+        let mut bare_loader = horizon_neoforge_compat::loader::Loader::new(MINECRAFT, PROTOCOL, NEOFORGE, Vec::new()).unwrap();
+        assert!(matches!(
+            bare_loader.finish_configuration(),
+            Err(Error::UnsupportedTask(_))
+        ));
     }
 }

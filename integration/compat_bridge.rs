@@ -41,9 +41,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::time::Instant;
-#[cfg(test)]
 use crate::net::early_configuration::PlugRoute;
-#[cfg(test)]
 use horizon_neoforge_compat::plug::{ActivePlug, Plug, Routed};
 
 fn to_engine_grant(grant: CompatSplitGrant) -> SplitGrant {
@@ -279,25 +277,24 @@ impl Factory for TestPlugFactory {
     }
 }
 
-/// The engine's [`PlugRoute`] over one activated [`ActivePlug`]. Owns nothing
-/// until a finished epoch installs a plug; any delivery error is terminal.
-#[cfg(test)]
+/// Production [`PlugRoute`] over one activated [`ActivePlug`] (`GOAL.md`
+/// Step 29). Owns nothing until a verified finished epoch installs a plug; any
+/// delivery error is terminal for that epoch.
 #[derive(Default)]
-pub struct TestPlugRoute(std::sync::Mutex<Option<ActivePlug>>);
-#[cfg(test)]
-impl TestPlugRoute {
+pub struct ProductionPlugRoute(std::sync::Mutex<Option<ActivePlug>>);
+impl ProductionPlugRoute {
     fn install(&self, active: ActivePlug) {
         *self.0.lock().unwrap() = Some(active);
     }
     fn clear(&self) {
         *self.0.lock().unwrap() = None;
     }
-    /// Whether a finished epoch's plug is installed.
+    /// Whether a verified finished epoch's plug is installed.
     pub fn active(&self) -> bool {
         self.0.lock().unwrap().is_some()
     }
     /// Validate and encode a mod-initiated serverbound payload on an active
-    /// negotiated plug channel (`GOAL.md` Step 27 live tests).
+    /// negotiated plug channel.
     pub fn send(
         &self,
         channel: &horizon_neoforge_compat::plug::ChannelHandle,
@@ -314,8 +311,7 @@ impl TestPlugRoute {
         })
     }
 }
-#[cfg(test)]
-impl PlugRoute for TestPlugRoute {
+impl PlugRoute for ProductionPlugRoute {
     fn owns(&self, channel: &str) -> bool {
         self.0
             .lock()
@@ -339,6 +335,10 @@ impl PlugRoute for TestPlugRoute {
         }
     }
 }
+
+/// Test-module alias for [`ProductionPlugRoute`].
+#[cfg(test)]
+pub type TestPlugRoute = ProductionPlugRoute;
 
 /// GOAL.md step 5, unit-test builds ONLY: the Horizon-side half of the
 /// throwaway proof pair, a made-up later Horizon mod whose whole networking
@@ -1245,6 +1245,7 @@ pub struct BaselineStockFactory {
     pub required_tasks: BTreeSet<ConfigurationTaskId>,
     pub extra_split: (Option<Direction>, Option<Direction>),
     pub extra_registrations: Vec<Registration>,
+    pub plug: Option<(Box<dyn Fn() -> Plug + Send + Sync>, Arc<ProductionPlugRoute>)>,
     pub observer: BaselineObserver,
     next_epoch: AtomicU64,
 }
@@ -1271,6 +1272,7 @@ impl BaselineStockFactory {
             required_tasks,
             extra_split,
             extra_registrations: Vec::new(),
+            plug: None,
             observer,
             next_epoch: AtomicU64::new(1),
         }
@@ -1279,12 +1281,34 @@ impl BaselineStockFactory {
         self.extra_registrations = extra_registrations;
         self
     }
+    pub fn with_plug(
+        mut self,
+        plug: Box<dyn Fn() -> Plug + Send + Sync>,
+        route: Arc<ProductionPlugRoute>,
+    ) -> Self {
+        self.plug = Some((plug, route));
+        self
+    }
 }
 impl Factory for BaselineStockFactory {
     fn create(&self, inventory: [u8; 32]) -> Result<Box<dyn Bridge>> {
         if self.pack_sha256 == [0; 32] || inventory != self.pack_sha256 {
             return Err(Failure("inventory_mismatch"));
         }
+        let mut extra_registrations: Vec<Registration> = self
+            .extra_registrations
+            .iter()
+            .map(clone_registration)
+            .collect();
+        let attached_plug = if let Some((build_plug, route)) = self.plug.as_ref() {
+            // A new configuration epoch revokes the previous epoch's play grants.
+            route.clear();
+            let plug = build_plug();
+            extra_registrations.extend(plug.registrations());
+            Some((plug, route.clone()))
+        } else {
+            None
+        };
         let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
         BaselineStockBridge::spawn(
             epoch,
@@ -1295,11 +1319,10 @@ impl Factory for BaselineStockFactory {
             self.deadlines,
             self.required_tasks.clone(),
             self.extra_split,
-            self.extra_registrations.iter().map(clone_registration).collect(),
+            extra_registrations,
             self.observer.clone(),
             false,
-            #[cfg(test)]
-            None,
+            attached_plug,
         )
         .map(|b| Box::new(b) as Box<dyn Bridge>)
     }
@@ -1307,8 +1330,7 @@ impl Factory for BaselineStockFactory {
 
 enum FinishReply {
     Refused(Failure),
-    #[cfg(test)]
-    TestPlayOk(Option<ActivePlug>),
+    VerifiedPlayOk(Option<ActivePlug>),
 }
 
 enum RunnerCmd {
@@ -1329,10 +1351,8 @@ enum RunnerCmd {
 struct BaselineStockBridge {
     tx: Option<std::sync::mpsc::Sender<RunnerCmd>>,
     handle: Option<std::thread::JoinHandle<()>>,
-    #[cfg(test)]
-    route: Option<Arc<TestPlugRoute>>,
-    #[cfg(test)]
-    activated: Option<(ActivePlug, Arc<TestPlugRoute>)>,
+    route: Option<Arc<ProductionPlugRoute>>,
+    activated: Option<(ActivePlug, Arc<ProductionPlugRoute>)>,
 }
 impl BaselineStockBridge {
     #[allow(clippy::too_many_arguments)]
@@ -1347,10 +1367,9 @@ impl BaselineStockBridge {
         extra_split: (Option<Direction>, Option<Direction>),
         extra_registrations: Vec<Registration>,
         observer: BaselineObserver,
-        allow_test_play_finish: bool,
-        #[cfg(test)] plug: Option<(Plug, Arc<TestPlugRoute>)>,
+        _allow_test_play_finish: bool,
+        plug: Option<(Plug, Arc<ProductionPlugRoute>)>,
     ) -> Result<Self> {
-        #[cfg(test)]
         let (mut pending_plug, route) = match plug {
             Some((p, r)) => (Some(p), Some(r)),
             None => (None, None),
@@ -1429,78 +1448,67 @@ impl BaselineStockBridge {
                         }
                         RunnerCmd::Finish { reply } => {
                             let t = now_ms();
-                            #[cfg(test)]
-                            if allow_test_play_finish {
-                                if let Some(plug) = pending_plug.take() {
-                                    match runner.finish_test_profile_and_activate_plug(plug, t) {
-                                        Ok((summary, active)) => {
-                                            *observer.lock().unwrap() = Some(BaselineObservation {
-                                                epoch: summary.epoch(),
-                                                negotiated_tasks: summary
-                                                    .negotiated_tasks()
-                                                    .iter()
-                                                    .map(|task| task.task_name().to_owned())
-                                                    .collect(),
-                                                completed_tasks: summary
-                                                    .completed_tasks()
-                                                    .iter()
-                                                    .map(|task| task.task_name().to_owned())
-                                                    .collect(),
-                                                skipped_optional_tasks: summary
-                                                    .skipped_optional_tasks()
-                                                    .iter()
-                                                    .map(|task| task.task_name().to_owned())
-                                                    .collect(),
-                                                config_applied_files: summary
-                                                    .config_applied_files()
-                                                    .iter()
-                                                    .cloned()
-                                                    .collect(),
-                                                negotiated_data_maps: summary
-                                                    .negotiated_data_maps()
-                                                    .iter()
-                                                    .map(|k| format!("{}/{}", k.registry, k.id))
-                                                    .collect(),
-                                                task_graph_ok: true,
-                                                error: None,
-                                            });
-                                            let _ = reply.send(FinishReply::TestPlayOk(Some(active)));
-                                        }
-                                        Err(err) => {
-                                            *observer.lock().unwrap() = Some(BaselineObservation {
-                                                epoch,
-                                                negotiated_tasks: runner
-                                                    .negotiated_tasks()
-                                                    .iter()
-                                                    .map(|task| task.task_name().to_owned())
-                                                    .collect(),
-                                                completed_tasks: runner
-                                                    .completed_tasks()
-                                                    .iter()
-                                                    .map(|task| task.task_name().to_owned())
-                                                    .collect(),
-                                                skipped_optional_tasks: Vec::new(),
-                                                config_applied_files: Vec::new(),
-                                                negotiated_data_maps: Vec::new(),
-                                                task_graph_ok: false,
-                                                error: Some(err.to_string()),
-                                            });
-                                            let _ = reply.send(FinishReply::Refused(Failure(
-                                                "compatibility_tasks_or_content_incomplete",
-                                            )));
-                                        }
+                            if let Some(plug) = pending_plug.take() {
+                                match runner.finish_configuration_and_activate_plug(plug, t) {
+                                    Ok((summary, active)) => {
+                                        *observer.lock().unwrap() = Some(BaselineObservation {
+                                            epoch: summary.epoch(),
+                                            negotiated_tasks: summary
+                                                .negotiated_tasks()
+                                                .iter()
+                                                .map(|task| task.task_name().to_owned())
+                                                .collect(),
+                                            completed_tasks: summary
+                                                .completed_tasks()
+                                                .iter()
+                                                .map(|task| task.task_name().to_owned())
+                                                .collect(),
+                                            skipped_optional_tasks: summary
+                                                .skipped_optional_tasks()
+                                                .iter()
+                                                .map(|task| task.task_name().to_owned())
+                                                .collect(),
+                                            config_applied_files: summary
+                                                .config_applied_files()
+                                                .iter()
+                                                .cloned()
+                                                .collect(),
+                                            negotiated_data_maps: summary
+                                                .negotiated_data_maps()
+                                                .iter()
+                                                .map(|k| format!("{}/{}", k.registry, k.id))
+                                                .collect(),
+                                            task_graph_ok: true,
+                                            error: None,
+                                        });
+                                        let _ = reply.send(FinishReply::VerifiedPlayOk(Some(active)));
                                     }
-                                    continue;
+                                    Err(err) => {
+                                        *observer.lock().unwrap() = Some(BaselineObservation {
+                                            epoch,
+                                            negotiated_tasks: runner
+                                                .negotiated_tasks()
+                                                .iter()
+                                                .map(|task| task.task_name().to_owned())
+                                                .collect(),
+                                            completed_tasks: runner
+                                                .completed_tasks()
+                                                .iter()
+                                                .map(|task| task.task_name().to_owned())
+                                                .collect(),
+                                            skipped_optional_tasks: Vec::new(),
+                                            config_applied_files: Vec::new(),
+                                            negotiated_data_maps: Vec::new(),
+                                            task_graph_ok: false,
+                                            error: Some(err.to_string()),
+                                        });
+                                        let _ = reply.send(FinishReply::Refused(Failure(
+                                            "compatibility_tasks_or_content_incomplete",
+                                        )));
+                                    }
                                 }
-                                let out = match record_observation(&observer, epoch, &mut runner, t)
-                                {
-                                    Ok(()) => FinishReply::TestPlayOk(None),
-                                    Err(err) => FinishReply::Refused(err),
-                                };
-                                let _ = reply.send(out);
                                 continue;
                             }
-                            let _ = allow_test_play_finish;
                             let res = record_observation(&observer, epoch, &mut runner, t).and_then(
                                 |()| {
                                     runner
@@ -1508,9 +1516,11 @@ impl BaselineStockBridge {
                                         .map_err(|_| Failure("compatibility_tasks_or_content_incomplete"))
                                 },
                             );
-                            let err = res
-                                .expect_err("production finish_configuration must always refuse");
-                            let _ = reply.send(FinishReply::Refused(err));
+                            let out = match res {
+                                Ok(()) => FinishReply::VerifiedPlayOk(None),
+                                Err(err) => FinishReply::Refused(err),
+                            };
+                            let _ = reply.send(out);
                         }
                         RunnerCmd::Close => break,
                     }
@@ -1522,9 +1532,7 @@ impl BaselineStockBridge {
             Ok(Ok(())) => Ok(Self {
                 tx: Some(tx),
                 handle: Some(handle),
-                #[cfg(test)]
                 route,
-                #[cfg(test)]
                 activated: None,
             }),
             Ok(Err(err)) => {
@@ -1588,8 +1596,7 @@ impl Bridge for BaselineStockBridge {
             .map_err(|_| Failure("closed_compatibility_epoch"))?
         {
             FinishReply::Refused(err) => Err(err),
-            #[cfg(test)]
-            FinishReply::TestPlayOk(active) => {
+            FinishReply::VerifiedPlayOk(active) => {
                 if let (Some(active), Some(route)) = (active, self.route.clone()) {
                     self.activated = Some((active, route));
                 }
@@ -1597,17 +1604,13 @@ impl Bridge for BaselineStockBridge {
             }
         }
     }
-    #[cfg(test)]
     fn play_committed(&mut self) {
         if let Some((active, route)) = self.activated.take() {
             route.install(active);
         }
     }
     fn reset(&mut self) {
-        #[cfg(test)]
-        {
-            self.activated = None;
-        }
+        self.activated = None;
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(RunnerCmd::Close);
         }
@@ -1723,7 +1726,61 @@ pub fn build_baseline_engine_profile_with_registrations(
             .with_extra_registrations(extra_registrations),
         ),
     )?;
-    apply_launch_settings(profile, launch, split_handler)
+    apply_launch_settings(profile, launch, split_handler)?.with_verified_play_gate()
+}
+
+/// Production profile (`GOAL.md` Step 29): exact baseline 21.1.248
+/// `ConfigurationTaskRunner` + real stock host modules + a per-epoch [`Plug`]
+/// activated on [`ProductionPlugRoute`] ONLY after the proven finish gate and
+/// `Bridge::play_committed` succeed.
+#[allow(clippy::too_many_arguments)]
+pub fn build_baseline_plug_engine_profile(
+    launch: &LaunchProfile,
+    enum_inventory: BTreeMap<String, EnumEntry>,
+    config_capabilities: NeoForgeServerConfigCapabilities,
+    data_map_capabilities: BuiltinDataMapCapabilities,
+    flag_profile_id: &str,
+    required_tasks: BTreeSet<ConfigurationTaskId>,
+    split_handler: Option<Arc<dyn SplitHandler>>,
+    plug: Box<dyn Fn() -> Plug + Send + Sync>,
+    route: Arc<ProductionPlugRoute>,
+    observer: BaselineObserver,
+) -> Result<Profile> {
+    launch
+        .validate()
+        .map_err(|_| Failure("invalid_launch_profile"))?;
+    if launch.split_opt_in() != split_handler.is_some() {
+        return Err(Failure("split_opt_in_mismatch"));
+    }
+    if launch.deadlines().epoch_lifetime_ms > 120_000 {
+        return Err(Failure("invalid_configuration_limits"));
+    }
+    let extra_split = split_directions_for(split_handler.as_deref());
+    let adapters = launch.adapters().iter().map(|id| id.to_string()).collect();
+    let profile = Profile::neoforge(
+        launch.minecraft(),
+        launch.protocol(),
+        launch.loader(),
+        launch.pack_sha256(),
+        adapters,
+        Arc::new(
+            BaselineStockFactory::new(
+                launch.pack_sha256(),
+                enum_inventory,
+                config_capabilities,
+                data_map_capabilities,
+                flag_profile_id,
+                launch.deadlines(),
+                required_tasks,
+                extra_split,
+                observer,
+            )
+            .with_plug(plug, route.clone()),
+        ),
+    )?;
+    apply_launch_settings(profile, launch, split_handler)?
+        .with_verified_play_gate()
+        .map(|p| p.with_plug_route(route))
 }
 
 /// Unit-test builds ONLY (`GOAL.md` Step 26): factory backed by the exact same

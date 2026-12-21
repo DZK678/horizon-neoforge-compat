@@ -1041,9 +1041,18 @@
           "id": "finish-proof",
           "title": "Reviewed completion gate and end-to-end repeatability",
           "weight": 2,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Review both finish refusals only after actual complete prerequisites; replace with proven gating, rerun regressions and live matrix on exact final source SHA. No unconditional unlock.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-finish-proof-live.md",
+              "checkpoint_sha": "e232a57669050cde6656ee22470c973ed64408d2"
+            },
+            {
+              "path": "integration/live-finish-proof-21.1.248.txt",
+              "checkpoint_sha": "e232a57669050cde6656ee22470c973ed64408d2"
+            }
+          ],
           "depends_on": [
             "fixture-join",
             "live-lifecycle"
@@ -1059,7 +1068,7 @@
           "id": "adapter-api",
           "title": "Stable reusable adapter contract",
           "weight": 1,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Document and exercise a stable extension API with per-connection state, negotiated sends/replies, configuration AND play routing, lifecycle/reset hooks, async completion barriers, budgets, diagnostics and exact supported/rejected content/version constraints.",
           "evidence": [],
           "depends_on": [
@@ -1082,7 +1091,7 @@
           "id": "release-repro",
           "title": "Reproducible installation and diagnostics",
           "weight": 1,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Document installation/build/profile selection, isolated test procedure, failure triage and tested release SHA; no user credentials/game assets.",
           "evidence": [],
           "depends_on": [

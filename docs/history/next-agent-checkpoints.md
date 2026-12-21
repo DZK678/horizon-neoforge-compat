@@ -8,6 +8,14 @@ Earlier chronological checkpoints remain in
 
 --- Prior checkpoint follows ---
 
+# Last validated milestone — Step 28 (`live-lifecycle`, 92/100 → 94/100)
+- **Live isolated server run**: PASSED against stock NeoForge `21.1.248` / MC `1.21.1` / protocol `767` / FML `4.0.43` / Temurin JDK `21.0.13.1+2-LTS` / Rust `1.97.0` / Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc` with `network-compression-threshold=256` (base commit `4a85c7df709cd6962ec63f4d5a9300ae617a49f1`).
+- **Retained evidence**: `integration/live-lifecycle-21.1.248.txt` and `docs/validation-live-lifecycle.md`.
+- **Summary**: Added 5 ignored live lifecycle tests (`live_lifecycle_task_timeout_against_real_server` `1.43s`, `live_lifecycle_malformed_payload_against_real_server` `0.18s`, `live_lifecycle_unsupported_and_mismatch_against_real_server` `0.23s`, `live_lifecycle_mid_write_failure_against_real_server` `0.33s`, `live_lifecycle_clean_reconnect_with_compression_against_real_server` `0.28s`) plus loopback TCP proxy helpers in `integration/horizon-early-configuration.patch`. All 5 live proofs and all 4 TCP compression×encryption matrix tests passed; `check.py` `19/19`; clean teardown (`java_after=0`).
+- **Tracker impact**: `live-lifecycle` (2) moved to `complete` (`Isolated live interoperability and completion proof` 8/10 = 80.0%), unblocking `finish-proof` (`GOAL.md` Step 29) to `not_started`.
+
+--- Prior checkpoint follows ---
+
 # Last validated milestone — Step 27 (`fixture-join`, 89/100 → 92/100)
 - **Live isolated server run**: PASSED against NeoForge `21.1.248` / MC `1.21.1` / protocol `767` / FML `4.0.43` / Temurin JDK `21.0.13.1+2-LTS` / Rust `1.97.0` / Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc` with unmodified `tests/loopback/echo_mod` (`horizon-loopback-echo-0.0.0.jar`, SHA-256 `d7f4bb8a558c1a8ee1ea2c47ac66702e530eb95851689e60b93ddebab00aa2dc`, base commit `009683d47a37418c33b5292b72ca512796fc1f2a`).
 - **Retained evidence**: `integration/live-fixture-join-21.1.248.txt` and `docs/validation-fixture-join-live.md`.
