@@ -2017,6 +2017,12 @@ pub trait ResourceSemanticsConsumer {
     fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()>;
     fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()>;
 
+    /// Revoke all state for `epoch`.
+    ///
+    /// MUST NOT panic (runs in `Drop` guards during unwind). Custom consumers
+    /// requiring confirmed teardown must record non-panicking failures
+    /// internally and surface them from [`Self::verify_clean_state`] (as
+    /// [`ResourceSemanticsEndpoint`] does).
     fn revoke_epoch(&mut self, epoch: u64);
     fn verify_clean_state(&self) -> Result<()>;
 }
@@ -2260,8 +2266,21 @@ impl ResourceSemanticsEndpoint {
         self.mounter.take()
     }
 
+    /// Borrow the set of epochs that have recorded unconfirmed unmount or
+    /// clean-state teardown failures and must be cleaned via
+    /// [`Self::retry_unmount_epoch`].
+    pub fn pending_unmount_epochs(&self) -> &BTreeSet<u64> {
+        &self.pending_unmount_epochs
+    }
+
     /// Retry epoch teardown/unmount and verify the endpoint and mounter are
     /// clean afterward.
+    ///
+    /// When multiple epochs have pending unmounts (or other epochs remain
+    /// active/staged), a successful unmount removes `epoch` from
+    /// [`Self::pending_unmount_epochs`] without reinserting it and returns
+    /// `Err(Error::State(_))` until all remaining pending epochs and local
+    /// state are also cleaned and mounter clean-state verification succeeds.
     pub fn retry_unmount_epoch(&mut self, epoch: u64) -> Result<()> {
         if self
             .staged_datapack
@@ -2279,14 +2298,28 @@ impl ResourceSemanticsEndpoint {
         }
         self.pop_resource_pack(epoch, None)?;
         self.pending_unmount_epochs.remove(&epoch);
-        if self.pending_unmount_epochs.is_empty() {
-            self.last_unmount_error = None;
+        if !self.pending_unmount_epochs.is_empty() {
+            return Err(Error::State(
+                "resource semantics endpoint has unconfirmed epoch unmounts",
+            ));
         }
-        if let Err(err) = self.verify_clean_state() {
-            self.pending_unmount_epochs.insert(epoch);
-            self.last_unmount_error.get_or_insert(err.clone());
-            return Err(err);
+        if self.staged_datapack.is_some()
+            || self.active_datapack.is_some()
+            || !self.staged_packs.is_empty()
+            || !self.active_packs.is_empty()
+        {
+            return Err(Error::State(
+                "resource semantics endpoint retains active or staged state",
+            ));
         }
+        if let Some(mounter) = self.mounter.as_ref() {
+            if let Err(err) = mounter.verify_clean_state() {
+                self.pending_unmount_epochs.insert(epoch);
+                self.last_unmount_error.get_or_insert(err.clone());
+                return Err(err);
+            }
+        }
+        self.last_unmount_error = None;
         Ok(())
     }
 
@@ -2369,7 +2402,13 @@ impl ResourceSemanticsEndpoint {
         }
         if self.staged_packs.is_empty() && self.active_packs.is_empty() {
             if let Some(mounter) = self.mounter.as_ref() {
-                mounter.verify_clean_state()?;
+                if let Err(err) = mounter.verify_clean_state() {
+                    for &(epoch, _) in &to_unmount {
+                        self.pending_unmount_epochs.insert(epoch);
+                    }
+                    self.last_unmount_error.get_or_insert(err.clone());
+                    return Err(err);
+                }
             }
         }
         Ok(to_unmount.len())
@@ -2466,6 +2505,14 @@ impl ResourceSemanticsEndpoint {
 
 impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
     fn stage_datapack_state(&mut self, epoch: u64, state: &PublishedDatapackState) -> Result<()> {
+        if let Some(err) = self.last_unmount_error.as_ref() {
+            return Err(err.clone());
+        }
+        if !self.pending_unmount_epochs.is_empty() {
+            return Err(Error::State(
+                "resource semantics endpoint has unconfirmed epoch unmounts",
+            ));
+        }
         if epoch == 0 || state.epoch != epoch {
             return Err(Error::State("staged datapack epoch mismatch"));
         }
@@ -2494,6 +2541,14 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
     }
 
     fn activate_datapack_state(&mut self, epoch: u64) -> Result<()> {
+        if let Some(err) = self.last_unmount_error.as_ref() {
+            return Err(err.clone());
+        }
+        if !self.pending_unmount_epochs.is_empty() {
+            return Err(Error::State(
+                "resource semantics endpoint has unconfirmed epoch unmounts",
+            ));
+        }
         match self.staged_datapack.as_ref() {
             Some(s) if s.epoch == epoch => {
                 if !s.is_valid_for(epoch, &s.lifetime) {
@@ -2643,7 +2698,13 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                 };
                 mounter.mount_verified_pack(epoch, p, archive, lease)?;
                 if !p.is_valid_for(epoch, &p.lifetime) {
-                    let _ = mounter.unmount_pack(epoch, Some(pack_id));
+                    let unmount_res = mounter
+                        .unmount_pack(epoch, Some(pack_id))
+                        .and_then(|()| mounter.verify_pack_unmounted(epoch, pack_id));
+                    if let Err(err) = unmount_res {
+                        self.pending_unmount_epochs.insert(epoch);
+                        self.last_unmount_error.get_or_insert(err);
+                    }
                     return Err(Error::State(
                         "staged resource pack content snapshot was revoked during mount",
                     ));
@@ -2679,12 +2740,16 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                 revoked.store(LEASE_STATE_REVOKED, Ordering::Release);
             }
         }
+        let other_pending = self.pending_unmount_epochs.iter().any(|&e| e != epoch);
         if let Some(mounter) = self.mounter.as_mut() {
             let res = mounter
                 .unmount_pack(epoch, Some(pack_id))
                 .and_then(|()| mounter.verify_pack_unmounted(epoch, pack_id))
                 .and_then(|()| {
-                    if self.staged_packs.is_empty() && self.active_packs.is_empty() {
+                    if self.staged_packs.is_empty()
+                        && self.active_packs.is_empty()
+                        && !other_pending
+                    {
                         mounter.verify_clean_state()
                     } else {
                         Ok(())
@@ -2731,6 +2796,7 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                 });
             }
         }
+        let other_pending = self.pending_unmount_epochs.iter().any(|&e| e != epoch);
         if let Some(mounter) = self.mounter.as_mut() {
             let res = mounter
                 .unmount_pack(epoch, pack_id)
@@ -2739,7 +2805,10 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                     None => Ok(()),
                 })
                 .and_then(|()| {
-                    if self.staged_packs.is_empty() && self.active_packs.is_empty() {
+                    if self.staged_packs.is_empty()
+                        && self.active_packs.is_empty()
+                        && !other_pending
+                    {
                         mounter.verify_clean_state()
                     } else {
                         Ok(())

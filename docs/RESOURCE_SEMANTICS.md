@@ -146,15 +146,25 @@ configuration/play resource packs on top of
     rollback/pop/revoke it revokes the lease, calls
     `unmount_pack(...) -> Result<()>`, checks
     `verify_pack_unmounted(epoch, pack_id)` for selective unmounts, and calls
-    `verify_clean_state()` when no staged or active packs remain. Any failure is
+    `verify_clean_state()` when no staged or active packs remain (and no other
+    epochs have pending unmounts). Any failure is
     recorded on the endpoint (`pending_unmount_epochs` / `last_unmount_error`)
-    and blocks further staging, activation, and clean handoff (even if the
+    and blocks further staging, activation (both datapack and resource pack),
+    and clean handoff (even if the
     mounter's own `verify_clean_state()` passes) until an explicit
-    `retry_unmount_epoch(...)` succeeds. `ResourceSemanticsConsumer::pop_resource_pack`
+    `retry_unmount_epoch(...)` succeeds. `pending_unmount_epochs()` exposes
+    epochs with unconfirmed teardowns; when multiple epochs failed teardown or
+    other state remains active, `retry_unmount_epoch(epoch)` removes each
+    cleaned epoch without reinserting it and clears `last_unmount_error` only
+    once all pending epochs and local staged/active state are empty and
+    `mounter.verify_clean_state()` passes. `ResourceSemanticsConsumer::pop_resource_pack`
     and `rollback_resource_pack` return `Result<()>`, so any unmount or
     clean-state failure during live pop or rollback immediately poisons the
     session, blocks further pack admission, and preserves the endpoint inside
-    `ConsumerHandoffError`. `ResourceSemanticsEndpoint::drop` revokes leases and
+    `ConsumerHandoffError`. Custom `ResourceSemanticsConsumer` implementations
+    needing confirmed teardown must record non-panicking `revoke_epoch`
+    failures internally and surface them from `verify_clean_state()`.
+    `ResourceSemanticsEndpoint::drop` revokes leases and
     attempts best-effort unmounts (including epochs with recorded failed
     unmounts), but does **not** call `verify_clean_state()` and discards unmount
     errors; hosts requiring confirmed cleanup must use explicit handoff
@@ -166,7 +176,10 @@ configuration/play resource packs on top of
     returns `Result<usize>` after attempting unmount and `verify_pack_unmounted`
     for every revoked pack, propagating any recorded or new unmount failure, and
     checking `verify_clean_state()` whenever both pack maps are empty (even
-    when no new revoked records were found).
+    when no new revoked records were found), retaining any global
+    `verify_clean_state()` failure in `last_unmount_error` (and any pruned
+    epochs in `pending_unmount_epochs`) until explicit `retry_unmount_epoch(...)`
+    succeeds.
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
     validate registry wire-order integrity, reject already-revoked snapshots,
