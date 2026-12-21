@@ -3,7 +3,7 @@
 Read [GOAL.md](GOAL.md) first. This repository is a Horizon client connection
 to Minecraft 1.21.1 / NeoForge 21.1.248, plus a stable plug so later Horizon
 mods can talk to their NeoForge counterparts already on the server. It is not
-a rewrite of those mods, and the client **still cannot join** (78/100). Tests
+a rewrite of those mods, and the client **still cannot join** (84/100). Tests
 may enter play. The production client may not until the exit checklist in
 GOAL.md is proven.
 

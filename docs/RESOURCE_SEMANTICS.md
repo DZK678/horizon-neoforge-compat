@@ -230,4 +230,7 @@ configuration/play resource packs on top of
   `Negotiation::finish_configuration`,
   `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
   latch) and all default opt-outs remain intact. Offline deterministic tests
-  only; no Minecraft server was started. **CANNOT JOIN.**
+  only; no Minecraft server was started. **CANNOT JOIN.** Closed on verified
+  hosted run `50767358683` (commit `50c6e7e91acd04410094e90898b140c5201a8e75`;
+  see `docs/validation-resource-semantics-hosted.md`). Tracker moves to
+  **84/100; CANNOT JOIN.**

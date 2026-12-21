@@ -185,4 +185,7 @@ and cross-registry isolation across the shared content-transaction substrate:
 - Both production finish refusals (`Loader::finish_configuration`,
   `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
   latch) and all default opt-outs remain completely unchanged. Offline
-  synthetic tests only; no Minecraft server was started. **CANNOT JOIN.**
+  synthetic tests only; no Minecraft server was started. **CANNOT JOIN.** Closed
+  on verified hosted run `50767358683` (commit
+  `50c6e7e91acd04410094e90898b140c5201a8e75`; see
+  `docs/validation-recipes-tags-hosted.md`). Tracker moves to **84/100; CANNOT JOIN.**

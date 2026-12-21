@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "rubric_version": 1,
-  "updated": "2026-12-13",
+  "updated": "2026-12-21",
   "baseline": {
     "minecraft": "1.21.1",
     "protocol": 767,
@@ -9,9 +9,9 @@
     "horizon": "ae632edf48f6cae3ba52a5c81523ec712488c9cc"
   },
   "last_engine_validation": {
-    "tested_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287",
-    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49053906774",
-    "retained_evidence": "integration/hosted-49053906774-full-check.txt"
+    "tested_sha": "50c6e7e91acd04410094e90898b140c5201a8e75",
+    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50767358683",
+    "retained_evidence": "integration/hosted-50767358683-full-check.txt"
   },
   "sections": [
     {
@@ -816,9 +816,30 @@
           "id": "recipes-tags",
           "title": "Recipes, tags and remaining content-bearing paths",
           "weight": 4,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Audit complete packet/content surface; recipes, tags, menus and remaining relevant IDs/semantics are implemented or explicitly rejected before finish.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-recipes-tags-hosted.md",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "integration/hosted-50767358683-core.txt",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "src/recipes_tags.rs",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "tests/recipes_tags.rs",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "docs/RECIPES_TAGS.md",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            }
+          ],
           "depends_on": [
             "content-transaction",
             "items",
@@ -830,9 +851,30 @@
           "id": "resource-semantics",
           "title": "Resource and datapack semantic parity",
           "weight": 2,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Known-pack/resource/datapack claims correspond to actual implemented host semantics, not hash/name equality or forged pack support.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-resource-semantics-hosted.md",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "integration/hosted-50767358683-core.txt",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "src/resource_semantics.rs",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "tests/resource_semantics.rs",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "docs/RESOURCE_SEMANTICS.md",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            }
+          ],
           "depends_on": [
             "content-transaction"
           ]

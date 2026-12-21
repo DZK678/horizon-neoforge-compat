@@ -1,6 +1,6 @@
 # Next agent handoff
 
-> **Status: 78/100; CANNOT JOIN.** Steps 12–22 are closed on hosted CI. Next: close hosted validation for merged Steps 23 (`recipes-tags`) and 24 (`resource-semantics`), and implement **Step 25 (`launcher`)** (**No server. Strong. Alone.**).
+> **Status: 84/100; CANNOT JOIN.** Steps 12–24 are closed on hosted CI (`Atomic bidirectional semantic content compatibility` 24/24 = 100.0%). Next: implement **Step 25 (`launcher`)** (**No server. Strong. Alone.**).
 > [GOAL.md](GOAL.md) is authoritative where anything conflicts. See [AGENTS.md](AGENTS.md) for policy and rules.
 
 ## Scope priority
@@ -14,17 +14,13 @@ Work only on the protocols and compatibility features required by the target 128
 - **Parallel (separate branches, new files only)**: independent task/content steps as specified in `GOAL.md`.
 - **Weaker models**: fixtures or Step 30 drafts only. May not close a row, edit the finish path, change points, or claim a join.
 
-## Last validated milestone — Steps 20–22 (`items`, `blocks`, `entities`, 66/100 → 78/100)
-- **Hosted run**: `49053906774` PASSED (`https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/49053906774`: `companion-preflight` 19s, `full-integration` 18m33s).
-- **Exact tested SHA**: `7e676cd23fc2bc294aa306ae3a3ddce0b209d287` (PR #30 `feat/step21-blocks`, tree `302995f6bf2377ae2ec557e22eca40b49c10dbef`, containing PR #29 `feat/step20-items` `6077386ba7d6950c0185c9ac3d2b72b1e301139e` and PR #28 `feat/step22-entities` `67762de0bf95ab0e998bc57fba07afd69d1d090a`; Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc`, clean `source-status.txt`).
-- **Artifact ZIP SHA-256**: `sha256:42a6e335feebf3eb30d9d10b5626b76beaa5afe1b54dab0a53ab0ef1f5180be4`.
-- **Retained evidence**: `integration/hosted-49053906774-{companion-isolated,core,full-check,full-driver,patch,scope}.txt` and `docs/validation-{items,blocks,entities}-hosted.md`.
-- **Summary**: `37` isolated companion / `32` bridge / `13` early configuration / `73` ordered-owner (2 live ignored) / `81` network-filter (3 ignored) / `25` protocol-framing / `8` command-tree / `4` attribute tests passed; 18 patch structure tests; core debug/release, strict Clippy, warning-denied rustdoc, fmt, and 41 Python integration tests passed.
-- **Tracker impact**: `items` (4), `blocks` (5), and `entities` (3) moved to `complete` (`Atomic bidirectional semantic content compatibility` 18/24 = 75.0%), unblocking `recipes-tags` to `not_started`.
-
-## Recent merged code awaiting hosted closure
-- **Step 23 (`recipes-tags`)**: PR #39 (`fix/step23-followup-issues-37-38`, merged `621a1bf`) is merged on this branch; tracker row awaits hosted validation/closure.
-- **Step 24 (`resource-semantics`)**: PR #40 (`feat/step24-resource-semantics`, merged `50c6e7e`) is merged on this branch; tracker row awaits hosted validation/closure.
+## Last validated milestone — Steps 23–24 (`recipes-tags`, `resource-semantics`, 78/100 → 84/100)
+- **Hosted run**: `50767358683` PASSED (`https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50767358683`: `companion-preflight` 19s, `full-integration` 13m36s).
+- **Exact tested SHA**: `50c6e7e91acd04410094e90898b140c5201a8e75` (PR #40 `feat/step24-resource-semantics`, tree `a1d888fed00c30ed23992a332415f00ecde2b98f`, containing Step 23 PR #34 `feat/step23-recipes-tags` merge `4bad208e5146c476fda92e786ddf5f28b23a99ec`, PR #35 `fix/audit-review-issues` merge `c6916407507b44cdf62046fd9312f98ba81cfd72`, and PR #39 `fix/step23-followup-issues-37-38` merge `621a1bf7efd8463afe93d8fe2d1012ae612e04bd`; Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc`, clean `source-status.txt`).
+- **Artifact ZIP SHA-256**: `sha256:901e57ec2c1c384eb58201e2ebfad21145aba6acc83ee31ffb1ef44cf8468edd`.
+- **Retained evidence**: `integration/hosted-50767358683-{companion-isolated,core,full-check,full-driver,patch,scope}.txt` and `docs/validation-{recipes-tags,resource-semantics}-hosted.md`.
+- **Summary**: `37` isolated companion / `32` bridge / `13` early configuration / `73` ordered-owner (2 live ignored) / `81` network-filter (3 ignored) / `25` protocol-framing / `8` command-tree / `4` attribute tests passed; 18 patch structure tests; core debug/release (`src/lib.rs` 8/8, `tests/recipes_tags.rs` 63/63, `tests/resource_semantics.rs` 40/40, `tests/items.rs` 18/18, `tests/blocks.rs` 22/22, `tests/entities.rs` 15/15, `tests/content_transaction.rs` 20/20, `tests/task_order.rs` 30/30, etc.), strict Clippy, warning-denied rustdoc, fmt, and 41 Python integration tests passed.
+- **Tracker impact**: `recipes-tags` (4) and `resource-semantics` (2) moved to `complete` (`Atomic bidirectional semantic content compatibility` 24/24 = 100.0%); `baseline-join` remains `blocked` pending `launcher`.
 
 ## Active safeguards
 - Both production finish refusals (`finish_configuration` and `modded_play_boundary_not_implemented`) remain intact.
