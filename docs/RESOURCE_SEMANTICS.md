@@ -132,11 +132,15 @@ configuration/play resource packs on top of
     aggregate staged+active archive byte cap via
     `set_max_total_archive_bytes(...)` / `with_max_total_archive_bytes(...)`
     (default `64 MiB`; lowering below currently retained staged+active bytes is
-    refused, and activation rechecks the cap). On stage it verifies archive
-    SHA-1/SHA-256/`semantic_digest` (including full `PackMetadata`) and
-    enforces the aggregate byte budget; on activate it hands a `Send + Sync`
-    `MountedPackLease` to `mount_verified_pack` before exposing the pack as
-    active so independent asset backends gate reads on `lease.is_live()` /
+    refused, `with_max_total_archive_bytes` returns
+    `Result<Self, (Error, Box<Self>)>` so rejected updates preserve the endpoint
+    and live mounts untouched, and activation rechecks the cap). On stage it
+    verifies archive SHA-1/SHA-256/`semantic_digest` (including full
+    `PackMetadata`) and enforces the aggregate byte budget; on activate it hands
+    a `Send + Sync` `MountedPackLease` to `mount_verified_pack` before exposing
+    the pack as active (`lease.is_live()` stays `false` throughout
+    `mount_verified_pack` and transitions to `true` only once activation
+    commits) so independent asset backends gate reads on `lease.is_live()` /
     `lease.is_live_for(...)` (immediately invalidating on Step 19 snapshot
     revocation as well as Step 24 unmount, rollback, or `Drop`); on
     rollback/pop/revoke/`Drop` it revokes the lease and calls `unmount_pack`;
@@ -154,11 +158,12 @@ configuration/play resource packs on top of
     the full epoch if `stage`, `activate`, or `pop_resource_pack` unwinds.
   - Live reads on `ResourceSemanticsEndpoint` automatically fail closed once a
     bound Step 19 `PublishedContentSnapshot::is_revoked()` becomes `true`.
-  - `into_consumer()` closes, revokes, verifies clean consumer state, and
-    supports clean reconnect handoff across fresh epochs/lifetimes. On teardown
-    failure or dirty clean-state verification it returns
-    `ConsumerHandoffError<C>` carrying the consumer back so sole-owner hosts
-    can call `ResourceSemanticsEndpoint::retry_unmount_epoch(...)`, borrow via
+  - `ResourceSemanticsSession::new`, `ResourceSemanticsSession::unavailable`,
+    and `into_consumer()` all return `Result<..., ConsumerHandoffError<C>>`
+    (with no lossy `From<ConsumerHandoffError<C>> for Error` conversion) so
+    sole-owner hosts retain their consumer handle on admission failure,
+    teardown failure, or dirty clean-state verification and can call
+    `ResourceSemanticsEndpoint::retry_unmount_epoch(...)`, borrow via
     `asset_mounter()` / `asset_mounter_mut()`, or extract the mounter via
     `into_asset_mounter()` for quarantine.
 - **Content surface audit alignment (`src/recipes_tags.rs`)**:

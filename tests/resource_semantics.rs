@@ -3851,7 +3851,12 @@ fn aggregate_active_resource_pack_byte_budget_enforced_and_freed_on_pop() {
     ));
 
     // Endpoint directly enforces its configured aggregate byte budget across staged + active packs.
-    let mut ep = mounted_endpoint().with_max_total_archive_bytes(32).unwrap();
+    let m_ep = Rc::new(RefCell::new(MounterState::default()));
+    let mut ep = ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+        state: m_ep.clone(),
+    }))
+    .with_max_total_archive_bytes(32)
+    .unwrap();
     let mut pack_a = applied1.clone();
     pack_a.id = pack_uuid(10);
     let mut pack_b = applied1;
@@ -3869,16 +3874,22 @@ fn aggregate_active_resource_pack_byte_budget_enforced_and_freed_on_pop() {
     ));
     ep.set_max_total_archive_bytes(20).unwrap();
     ep.activate_resource_pack(1, pack_a.id).unwrap();
+    let lease_a = m_ep.borrow().mounted.get(&pack_a.id).unwrap().2.clone();
+    assert!(lease_a.is_live());
 
-    // Lowering the byte cap below currently active bytes also refuses (both mutating and consuming).
+    // Lowering the byte cap below currently active bytes refuses without dropping, revoking, or
+    // unmounting the endpoint in both mutating and consuming builder variants.
     assert!(matches!(
         ep.set_max_total_archive_bytes(16),
         Err(Error::Limit(_))
     ));
-    assert!(matches!(
-        ep.with_max_total_archive_bytes(16),
-        Err(Error::Limit(_))
-    ));
+    let (cap_err, ep_back) = ep
+        .with_max_total_archive_bytes(16)
+        .expect_err("consuming builder must preserve endpoint on cap rejection");
+    assert!(matches!(cap_err, Error::Limit(_)));
+    assert_eq!(ep_back.active_resource_packs(1, &lt).len(), 1);
+    assert!(lease_a.is_live());
+    assert_eq!(m_ep.borrow().unmount_calls, 0);
 }
 
 #[test]
@@ -4066,16 +4077,57 @@ fn failed_into_consumer_handoff_preserves_sole_owner_endpoint_for_retry_and_quar
         .expect_err("dirty mounter must fail handoff");
     assert!(matches!(handoff_err.error(), Error::State(_)));
     assert!(!lease_a.is_live());
-    let mut dirty_ep = handoff_err
+    let dirty_ep = handoff_err
         .into_consumer()
         .expect("sole-owner endpoint preserved on failed handoff");
     assert!(dirty_ep.verify_clean_state().is_err());
+
+    // Refused session construction (epoch == 0, dirty new, dirty unavailable) preserves the
+    // sole-owner endpoint inside ConsumerHandoffError without dropping it.
+    let lt2 = lifetime(2);
+    let err_zero = match ResourceSemanticsSession::new(
+        0,
+        default_resource_inventory(lt2.clone(), limits),
+        dirty_ep,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("epoch 0 must fail admission"),
+    };
+    assert!(matches!(err_zero.error(), Error::Invalid(_)));
+    let dirty_ep = err_zero
+        .into_consumer()
+        .expect("epoch 0 refusal preserves consumer");
+
+    let err_new = match ResourceSemanticsSession::new(
+        2,
+        default_resource_inventory(lt2.clone(), limits),
+        dirty_ep,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("dirty consumer must fail Session::new"),
+    };
+    assert!(matches!(err_new.error(), Error::State(_)));
+    let dirty_ep = err_new
+        .into_consumer()
+        .expect("Session::new refusal preserves consumer");
+
+    let err_unavail = match ResourceSemanticsSession::unavailable(
+        2,
+        ResourceSemanticsUnavailableReason::HostNotInitialized,
+        dirty_ep,
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("dirty consumer must fail Session::unavailable"),
+    };
+    assert!(matches!(err_unavail.error(), Error::State(_)));
+    let mut dirty_ep = err_unavail
+        .into_consumer()
+        .expect("Session::unavailable refusal preserves consumer");
 
     // Retry cleanup on the recovered endpoint, then reuse in epoch 2.
     dirty_ep.retry_unmount_epoch(1).unwrap();
     assert!(dirty_ep.verify_clean_state().is_ok());
 
-    let lt2 = lifetime(2);
     let (_host2, snap2) = commit_step19_snapshot(2, lt2.clone());
     let mut sess2 =
         ResourceSemanticsSession::new(2, default_resource_inventory(lt2, limits), dirty_ep)
@@ -4139,4 +4191,195 @@ fn failed_into_consumer_handoff_preserves_sole_owner_endpoint_for_retry_and_quar
         .expect("sole-owner mounter extracted");
     assert!(!lease_b.is_live());
     assert!(mounter.verify_clean_state().is_err());
+}
+
+#[test]
+fn mounted_pack_lease_stays_non_live_until_mount_commits() {
+    struct CallbackObservingMounter {
+        fail_mount: bool,
+        revoke_during_mount: Option<(Rc<RefCell<ContentTransactionHost>>, ContentLifetime)>,
+        live_during_callback: Vec<bool>,
+        captured_leases: Vec<MountedPackLease>,
+        mounted: BTreeMap<[u8; 16], (u64, MountedPackLease)>,
+    }
+
+    impl ResourcePackAssetMounter for CallbackObservingMounter {
+        fn mount_verified_pack(
+            &mut self,
+            epoch: u64,
+            pack: &VerifiedResourcePack,
+            _archive: &ResourcePackArchive,
+            lease: MountedPackLease,
+        ) -> Result<()> {
+            self.live_during_callback.push(lease.is_live());
+            self.captured_leases.push(lease.clone());
+            if let Some((host, next_lt)) = self.revoke_during_mount.take() {
+                host.borrow_mut().rotate_lifetime(next_lt);
+            }
+            if self.fail_mount {
+                return Err(Error::State("mount failed in callback"));
+            }
+            self.mounted.insert(pack.id, (epoch, lease));
+            Ok(())
+        }
+
+        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+            match pack_id {
+                Some(id) => {
+                    if self.mounted.get(&id).map(|(e, _)| *e) == Some(epoch) {
+                        self.mounted.remove(&id);
+                    }
+                }
+                None => self.mounted.retain(|_, (e, _)| *e != epoch),
+            }
+        }
+
+        fn verify_clean_state(&self) -> Result<()> {
+            if self.mounted.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::State("observing mounter dirty"))
+            }
+        }
+    }
+
+    struct SharedObservingMounter(Rc<RefCell<CallbackObservingMounter>>);
+    impl ResourcePackAssetMounter for SharedObservingMounter {
+        fn mount_verified_pack(
+            &mut self,
+            epoch: u64,
+            pack: &VerifiedResourcePack,
+            archive: &ResourcePackArchive,
+            lease: MountedPackLease,
+        ) -> Result<()> {
+            self.0
+                .borrow_mut()
+                .mount_verified_pack(epoch, pack, archive, lease)
+        }
+        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+            self.0.borrow_mut().unmount_pack(epoch, pack_id);
+        }
+        fn verify_clean_state(&self) -> Result<()> {
+            self.0.borrow().verify_clean_state()
+        }
+    }
+
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let raw = b"two-phase-lease-pack";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    // 1. Failing mount_verified_pack: lease is non-live during callback and stays non-live.
+    let (_h1, s1) = commit_step19_snapshot(1, lt.clone());
+    let obs1 = Rc::new(RefCell::new(CallbackObservingMounter {
+        fail_mount: true,
+        revoke_during_mount: None,
+        live_during_callback: vec![],
+        captured_leases: vec![],
+        mounted: BTreeMap::new(),
+    }));
+    let mut sess1 = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(SharedObservingMounter(
+            obs1.clone(),
+        ))),
+    )
+    .unwrap();
+    sess1.bind_content_snapshot(s1).unwrap();
+    let t1 = accept_push(
+        &mut sess1,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(61),
+            "https://cdn.example.org/l1.zip",
+            &sha1,
+            true,
+            None,
+        ),
+    );
+    assert!(matches!(
+        sess1.verify_and_apply_resource_pack(t1, &arch).unwrap(),
+        ResourcePackApplyOutcome::Rejected {
+            epoch_poisoned: true,
+            ..
+        }
+    ));
+    assert_eq!(obs1.borrow().live_during_callback, vec![false]);
+    assert!(!obs1.borrow().captured_leases[0].is_live());
+
+    // 2. Snapshot revoked inside mount_verified_pack returning Ok: lease never becomes live.
+    let (h2, s2) = commit_step19_snapshot(1, lt.clone());
+    let h2_rc = Rc::new(RefCell::new(h2));
+    let obs2 = Rc::new(RefCell::new(CallbackObservingMounter {
+        fail_mount: false,
+        revoke_during_mount: Some((h2_rc, lifetime(2))),
+        live_during_callback: vec![],
+        captured_leases: vec![],
+        mounted: BTreeMap::new(),
+    }));
+    let mut sess2 = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(SharedObservingMounter(
+            obs2.clone(),
+        ))),
+    )
+    .unwrap();
+    sess2.bind_content_snapshot(s2).unwrap();
+    let t2 = accept_push(
+        &mut sess2,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(62),
+            "https://cdn.example.org/l2.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        sess2.verify_and_apply_resource_pack(t2, &arch),
+        Err(Error::State(_))
+    ));
+    assert_eq!(obs2.borrow().live_during_callback, vec![false]);
+    assert!(!obs2.borrow().captured_leases[0].is_live());
+    assert!(obs2.borrow().mounted.is_empty());
+
+    // 3. Succeeding mount: lease is non-live during callback and live only after commit.
+    let (_h3, s3) = commit_step19_snapshot(1, lt.clone());
+    let obs3 = Rc::new(RefCell::new(CallbackObservingMounter {
+        fail_mount: false,
+        revoke_during_mount: None,
+        live_during_callback: vec![],
+        captured_leases: vec![],
+        mounted: BTreeMap::new(),
+    }));
+    let mut sess3 = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt, limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(SharedObservingMounter(
+            obs3.clone(),
+        ))),
+    )
+    .unwrap();
+    sess3.bind_content_snapshot(s3).unwrap();
+    let t3 = accept_push(
+        &mut sess3,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(63),
+            "https://cdn.example.org/l3.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        sess3.verify_and_apply_resource_pack(t3, &arch).unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    assert_eq!(obs3.borrow().live_during_callback, vec![false]);
+    assert!(obs3.borrow().captured_leases[0].is_live());
 }
