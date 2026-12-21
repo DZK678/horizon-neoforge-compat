@@ -1045,6 +1045,32 @@ impl ConfigurationTaskRunner {
         Err(err)
     }
 
+    /// Test profile ONLY (`test-profile` Cargo feature, off by default;
+    /// `GOAL.md` Step 27): evaluate the full configuration task graph,
+    /// transition the loader into [`State::Play`] via the test-profile gate,
+    /// and activate `plug` against the negotiated play channels. Production
+    /// [`Self::finish_configuration`] is unchanged and always refuses.
+    #[cfg(feature = "test-profile")]
+    pub fn finish_test_profile_and_activate_plug(
+        &mut self,
+        plug: crate::plug::Plug,
+        now_ms: u64,
+    ) -> Result<(TaskGraphSummary, crate::plug::ActivePlug)> {
+        let summary = self.evaluate_task_graph(now_ms)?;
+        if let Err(err) = self.loader.finish_test_profile_after_task_graph() {
+            self.poison_internal(Some(err.clone()));
+            return Err(err);
+        }
+        let active = match plug.activate(&self.loader) {
+            Ok(active) => active,
+            Err(err) => {
+                self.poison_internal(Some(err.clone()));
+                return Err(err);
+            }
+        };
+        Ok((summary, active))
+    }
+
     /// Close this epoch on disconnect or reconfiguration, revoking every
     /// installed host-backed task and discarding `Loader` state at most once.
     /// `Closed` is terminal; reconnects must construct a new epoch.

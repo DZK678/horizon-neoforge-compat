@@ -8,6 +8,14 @@ Earlier chronological checkpoints remain in
 
 --- Prior checkpoint follows ---
 
+# Last validated milestone — Step 26 (`baseline-join`, 86/100 → 89/100)
+- **Live isolated server run**: PASSED against stock NeoForge `21.1.248` / MC `1.21.1` / protocol `767` / FML `4.0.43` / Temurin JDK `21.0.13.1+2-LTS` / Rust `1.97.0` / Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc` (base commit `b992e433af89a135047b4519c910f3b059d90c19`).
+- **Retained evidence**: `integration/live-baseline-join-21.1.248.txt` and `docs/validation-baseline-join-live.md`.
+- **Summary**: Added `BaselineStockFactory` / `BaselineStockBridge` (`ConfigurationTaskRunner` + real stock host modules) and bounded play-phase Dinnerbone `minecraft:register` / `minecraft:unregister` control handling (`ExplicitConnection::handle_play_channel_control` + `net.rs` arm, found live). Both Proof A (production finish refusal after all 4 stock tasks including `neoforge-server.toml`) and Proof B (`35.00s` stay, `9` chunks, pruned command tree, `/list`, full `HORIZON_WORLD_EXPECT=content`, `0` decode errors, clean teardown) passed. `neoforge_compat_bridge::tests::` `39/39`, `ordered_owner_tests` `73/73` (4 ignored), `check.py` `19/19`, Python integration `41/41`.
+- **Tracker impact**: `baseline-join` (3) moved to `complete` (`Isolated live interoperability and completion proof` 3/10 = 30.0%), unblocking `fixture-join` and `live-lifecycle` to `not_started`.
+
+--- Prior checkpoint follows ---
+
 # Last validated milestone — Step 25 (`launcher`, 84/100 → 86/100)
 - **Hosted run**: `50815126506` PASSED (`https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50815126506`: `companion-preflight` 24s, `full-integration` 17m24s).
 - **Exact tested SHA**: `24a8c444eeb23c92cd5c6e78b07d34b74177a1b0` (PR #41 `feat/step25-launcher`, tree `c6c6aee9304d61e9f593eec7d49c9e1f6cc80334`; Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc`, clean `source-status.txt`).
