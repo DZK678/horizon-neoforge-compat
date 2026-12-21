@@ -948,7 +948,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  // The transfer is the last event the game sees on this
                  // connection. A closed bundle's events are still staged on
                  // `batch` until its final packet is handled, so publish them
-@@ -1570,9 +2225,161 @@
+@@ -1570,9 +2225,179 @@
                      receive_brand(&p, send);
                  }
              }
@@ -1090,6 +1090,24 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +                    }
 +                }
 +            }
++            // Bounded play-phase Dinnerbone channel control (`docs/PAYLOAD_ROUTING.md`):
++            // validate strictly without granting authority or forwarding to vanilla
++            // passthrough; `minecraft:unregister` of `neoforge:split` revokes play split.
++            play::Clientbound::CustomPayload(p)
++                if explicit.is_some()
++                    && matches!(p.channel.as_str(), "minecraft:register" | "minecraft:unregister") =>
++            {
++                let explicit = explicit.expect("checked is_some");
++                if let Err(failure) = explicit.handle_play_channel_control(&p.channel, &p.data) {
++                    explicit.ledger.fail();
++                    if let Some(events) = batch.take()
++                        && !events.is_empty()
++                    {
++                        publish_bundle(send, events)?;
++                    }
++                    return Err(Reason::plain(failure.at_phase_payload("play", &p.channel)));
++                }
++            }
 +            // A loader-owned payload is never a generic game event. Until its
 +            // play handler is implemented under the ordered owner, fail closed.
 +            // Dinnerbone/common announcements and a configuration registration
@@ -1110,7 +1128,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              }
              play::Clientbound::CustomPayload(payload) => {
                  let endpoint = crate::raw_payloads::Endpoint::client(
-@@ -1639,6 +2446,263 @@
+@@ -1639,6 +2464,263 @@
  /// while a world's first view streams in no longer ends the connection (#18380).
  /// Events main already dropped under pressure keep `send`, so keepalives are still
  /// answered behind them.
@@ -3779,7 +3797,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner.rs b/crates/horizon-cli
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner.rs
-@@ -0,0 +1,1039 @@
+@@ -0,0 +1,1088 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Partial ordered early-configuration owner, not a connection-wide actor.
 +//!
@@ -4519,6 +4537,55 @@ new file mode 100644
 +        self.play_split_grant.set(grant);
 +    }
 +
++    /// Bounded play-phase Dinnerbone (`minecraft:register` / `minecraft:unregister`)
++    /// control payload handler (`docs/PAYLOAD_ROUTING.md`). Never grants modded
++    /// channel or split authority, never leaks to vanilla passthrough, and revokes
++    /// the play split grant if `minecraft:unregister` names `neoforge:split`.
++    pub(crate) fn handle_play_channel_control(
++        &self,
++        channel: &str,
++        body: &[u8],
++    ) -> std::result::Result<(), super::early_configuration::Failure> {
++        use super::early_configuration::{Failure, MAX_BODY, SPLIT_CHANNEL_ID};
++        if body.len() > MAX_BODY {
++            return Err(Failure("invalid_play_channel_control"));
++        }
++        let mut count = 0usize;
++        let mut unregister_split = false;
++        for part in body.split(|b| *b == 0) {
++            if part.is_empty() {
++                continue;
++            }
++            count += 1;
++            if count > 1_024 || part.len() > 256 {
++                return Err(Failure("invalid_play_channel_control"));
++            }
++            let s = std::str::from_utf8(part)
++                .map_err(|_| Failure("invalid_play_channel_control"))?;
++            let (ns, p) = s
++                .split_once(':')
++                .ok_or(Failure("invalid_play_channel_control"))?;
++            let valid_ns = !ns.is_empty()
++                && ns
++                    .bytes()
++                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'));
++            let valid_path = !p.is_empty()
++                && p.bytes().all(|b| {
++                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-' | b'/')
++                });
++            if !valid_ns || !valid_path {
++                return Err(Failure("invalid_play_channel_control"));
++            }
++            if channel == "minecraft:unregister" && s == SPLIT_CHANNEL_ID {
++                unregister_split = true;
++            }
++        }
++        if unregister_split {
++            self.set_play_split_grant(SplitGrant::None);
++        }
++        Ok(())
++    }
++
 +    /// Prepare play replies under the grant captured from the configuration
 +    /// setup. Every oversized original is encoded once, split once, verified,
 +    /// and returned as one complete batch before the writer admits any packet.
@@ -4823,7 +4890,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner_tests.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,9056 @@
+@@ -0,0 +1,9775 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -10789,8 +10856,6 @@ new file mode 100644
 +                "neoforge:unknown",
 +                "c:version",
 +                "c:register",
-+                "minecraft:register",
-+                "minecraft:unregister",
 +            ];
 +            // The existing test peer takes fn pointers, so queue all channels
 +            // in a deterministic order: each connection tests one first frame.
@@ -10839,6 +10904,25 @@ new file mode 100644
 +                    "{channel}: no game effect"
 +                );
 +            }
++        }
++
++        #[test]
++        fn play_channel_control_validates_dinnerbone_and_revokes_split_without_passthrough() {
++            let profile = test_play_profile(true);
++            let explicit = ordered_owner::ExplicitConnection::new(&profile);
++            explicit.set_play_split_grant(early_configuration::SplitGrant::Bidirectional);
++            assert!(explicit.handle_play_channel_control("minecraft:register", b"neoforge:split\0minecraft:brand").is_ok());
++            assert_eq!(explicit.play_split_grant(), early_configuration::SplitGrant::Bidirectional);
++            assert!(explicit.handle_play_channel_control("minecraft:unregister", b"example_mod:other\0").is_ok());
++            assert_eq!(explicit.play_split_grant(), early_configuration::SplitGrant::Bidirectional);
++            assert!(explicit.handle_play_channel_control("minecraft:unregister", b"neoforge:split").is_ok());
++            assert_eq!(explicit.play_split_grant(), early_configuration::SplitGrant::None);
++            // Register after unregister must never revive split authority.
++            assert!(explicit.handle_play_channel_control("minecraft:register", b"neoforge:split").is_ok());
++            assert_eq!(explicit.play_split_grant(), early_configuration::SplitGrant::None);
++            // Malformed identifiers fail closed.
++            assert!(explicit.handle_play_channel_control("minecraft:register", b"INVALID!ID").is_err());
++            assert!(explicit.handle_play_channel_control("minecraft:unregister", b"missing_namespace").is_err());
 +        }
 +
 +        // ---- GOAL.md step 5: the isolated loopback test server (tests/loopback) ----
@@ -11417,6 +11501,708 @@ new file mode 100644
 +                    "the server answered /list"
 +                );
 +            }
++        }
++
++        /// GOAL.md step 26 (Proof A), operator-run only: connect with the
++        /// production `build_baseline_engine_profile` (NO `with_test_only_play`)
++        /// through `ManagedSession` + `LaunchProfile`, complete real stock
++        /// NeoForge 21.1.248 configuration tasks via `ConfigurationTaskRunner`,
++        /// and verify that production `FinishConfiguration` refuses cleanly
++        /// without entering play, auto-reconnecting, or falling back to vanilla.
++        #[test]
++        #[ignore = "needs the operator's isolated stock NeoForge 21.1.248 server (GOAL.md step 26)"]
++        fn live_baseline_production_configuration_and_finish_refusal() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, build_baseline_engine_profile,
++            };
++            use horizon_neoforge_compat::{
++                config_files::NeoForgeServerConfigCapabilities,
++                data_maps::BuiltinDataMapCapabilities,
++                extensible_enums::test_profile::stock_inventory,
++                launcher::LaunchProfile,
++            };
++            use horizon_world::native_load_context::DataLoadOrigin;
++            use std::collections::BTreeSet;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2626262626262626262626262626262626262626262626262626262626262626\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_engine_profile(
++                &launch,
++                stock_inventory(),
++                NeoForgeServerConfigCapabilities::default(),
++                BuiltinDataMapCapabilities::new(),
++                "horizon-neoforge-21.1.248-baseline",
++                BTreeSet::new(),
++                Some(Arc::new(CompatSplitHandler)),
++                observer.clone(),
++            )
++            .unwrap();
++
++            let root = std::env::temp_dir().join(format!("horizon-baseline-prod-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let resources =
++                crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let cfg = LaunchConfig::new(
++                addr.to_string(),
++                "Tester",
++                cfg::ClientInformation::new(2),
++                Arc::new(Language::new()),
++                resources,
++                profile,
++            )
++            .unwrap();
++            let mut managed = ManagedSession::launch(cfg).unwrap();
++            let deadline = std::time::Instant::now() + Duration::from_secs(30);
++            let mut saw_joined = false;
++            let mut saw_reconnecting = false;
++            let mut ended_reason = None;
++            while std::time::Instant::now() < deadline {
++                let events = managed.poll(std::time::Instant::now());
++                for ev in events {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => saw_joined = true,
++                        ManagedEvent::Reconnecting { .. } => saw_reconnecting = true,
++                        ManagedEvent::Ended { reason, .. } => ended_reason = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended_reason.is_some() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            managed.close();
++            let _ = std::fs::remove_dir_all(&root);
++
++            let obs = observer.lock().unwrap().clone();
++            println!("HORIZON_BASELINE_PROD ended={ended_reason:?} joined={saw_joined} reconnecting={saw_reconnecting}");
++            println!("HORIZON_BASELINE_PROD obs={obs:?}");
++            let obs = obs.expect("baseline configuration observation recorded");
++            assert!(obs.task_graph_ok, "real stock configuration task graph passed: {obs:?}");
++            assert!(!obs.completed_tasks.is_empty(), "real stock tasks completed: {obs:?}");
++            assert!(!saw_joined, "production client must NOT enter play");
++            assert!(!saw_reconnecting, "production finish refusal must NOT auto-reconnect");
++            let reason = ended_reason.expect("production finish refusal ended session");
++            assert!(
++                reason.contains("compatibility_tasks_or_content_incomplete"),
++                "expected production finish refusal, got: {reason:?}"
++            );
++        }
++
++        /// GOAL.md step 26 (Proof B), operator-run only: connect with the
++        /// `ConfigurationTaskRunner`-backed `build_baseline_live_test_profile`
++        /// (same real stock host bundle + `CompatSplitHandler`, differing only
++        /// in the `#[cfg(test)]` play gate required until Step 29) through
++        /// `ManagedSession` + `LaunchProfile`, stay `HORIZON_WORLD_STAY_SECS`
++        /// (default 35), verify chunks, pruned command tree, `/list`, and
++        /// optional `HORIZON_WORLD_EXPECT=content`.
++        #[test]
++        #[ignore = "needs the operator's isolated stock NeoForge 21.1.248 server (GOAL.md step 26)"]
++        fn live_baseline_join_full_config_and_representative_play() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, build_baseline_live_test_profile,
++            };
++            use horizon_neoforge_compat::launcher::LaunchProfile;
++            use horizon_world::native_load_context::DataLoadOrigin;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let stay = std::env::var("HORIZON_WORLD_STAY_SECS")
++                .ok()
++                .and_then(|s| s.parse().ok())
++                .unwrap_or(35);
++            let command = match std::env::var("HORIZON_WORLD_COMMAND") {
++                Ok(c) if c.is_empty() => None,
++                Ok(c) => Some(c),
++                Err(_) => Some("list".to_owned()),
++            };
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2626262626262626262626262626262626262626262626262626262626262626\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_live_test_profile(
++                &launch,
++                Some(Arc::new(CompatSplitHandler)),
++                observer.clone(),
++            )
++            .unwrap();
++
++            let root = std::env::temp_dir().join(format!("horizon-baseline-play-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let resources =
++                crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let cfg = LaunchConfig::new(
++                addr.to_string(),
++                "Tester",
++                cfg::ClientInformation::new(2),
++                Arc::new(Language::new()),
++                resources,
++                profile,
++            )
++            .unwrap();
++            let mut managed = ManagedSession::launch(cfg).unwrap();
++            let start = std::time::Instant::now();
++            let stay_dur = Duration::from_secs(stay);
++            let mut tally = WorldTally::default();
++            let mut command_sent: Option<String> = None;
++            let mut ended_reason: Option<String> = None;
++            let mut closed_by_client = false;
++
++            while start.elapsed() < stay_dur {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(session_ev) => tally.take(session_ev),
++                        ManagedEvent::Ended { reason, .. } => ended_reason = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended_reason.is_some() {
++                    break;
++                }
++                if let Some(cmd) = command.as_deref()
++                    && command_sent.is_none()
++                    && tally.first_chunk.is_some()
++                    && !tally.commands.is_empty()
++                    && start.elapsed() >= Duration::from_secs(10)
++                {
++                    let packet = play::Serverbound::ChatCommand(play::ChatCommand {
++                        command: cmd.into(),
++                    });
++                    let result = match managed.session_mut() {
++                        Some(s) => {
++                            s.send(packet);
++                            Ok::<(), String>(())
++                        }
++                        None => Err("no active session".into()),
++                    };
++                    command_sent = Some(format!("/{cmd}: {result:?}"));
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            if ended_reason.is_none() {
++                closed_by_client = true;
++            }
++            let elapsed = start.elapsed();
++            managed.close();
++            let _ = std::fs::remove_dir_all(&root);
++
++            let obs = observer.lock().unwrap().clone();
++            let shown = if closed_by_client {
++                "connected at deadline, closed by client".to_owned()
++            } else {
++                format!("ended={ended_reason:?}")
++            };
++            println!("HORIZON_BASELINE_CONFIG obs={obs:?}");
++            println!("HORIZON_WORLD result={shown} elapsed_ms={}", elapsed.as_millis());
++            println!(
++                "HORIZON_WORLD joined={} login_player={:?} first_chunk={:?}",
++                tally.joined, tally.login_player, tally.first_chunk
++            );
++            println!("HORIZON_WORLD counts={:?}", tally.counts);
++            println!("HORIZON_WORLD entities={:?} bundles={}", tally.entities, tally.bundles);
++            println!("HORIZON_WORLD chunk_0_0_section_0_column={:?}", tally.chunk_column);
++            println!("HORIZON_WORLD block_updates={:?}", tally.block_updates);
++            println!("HORIZON_WORLD slots={:?}", tally.slots);
++            println!("HORIZON_WORLD attributes={:?}", tally.attributes);
++            println!("HORIZON_WORLD containers={:?}", tally.containers);
++            println!("HORIZON_WORLD unknown_ids={:?}", tally.unknown_ids);
++            for (nodes, root, showfile) in &tally.commands {
++                println!(
++                    "HORIZON_WORLD commands nodes={nodes} root_children={} showfile_children={showfile:?}",
++                    root.len()
++                );
++                println!("HORIZON_WORLD commands root={root:?}");
++            }
++            println!("HORIZON_WORLD command_sent={command_sent:?}");
++            for chat in &tally.system_chat {
++                println!("HORIZON_WORLD system_chat={chat}");
++            }
++            for error in &tally.decode_errors {
++                println!("HORIZON_WORLD decode_error={error}");
++            }
++
++            let obs = obs.expect("baseline configuration observation recorded");
++            assert!(obs.task_graph_ok, "real stock configuration task graph passed: {obs:?}");
++            assert!(!obs.completed_tasks.is_empty(), "real stock tasks completed: {obs:?}");
++            assert!(tally.joined, "Joined published");
++            assert!(closed_by_client, "still connected at the deadline: {shown}");
++            assert!(tally.first_chunk.is_some(), "first chunk decoded");
++            assert!(!tally.commands.is_empty(), "command tree decoded");
++            assert!(tally.decode_errors.is_empty(), "no decode errors");
++            if std::env::var("HORIZON_WORLD_EXPECT").as_deref() == Ok("content") {
++                expect_stock_content(&tally);
++            }
++            if command.as_deref() == Some("list") {
++                assert!(
++                    command_sent.as_deref().is_some_and(|s| s.ends_with("Ok(())")),
++                    "command sent: {command_sent:?}"
++                );
++                assert!(
++                    tally
++                        .system_chat
++                        .iter()
++                        .any(|c| c.contains("commands.list.players") && c.contains("Tester")),
++                    "the server answered /list"
++                );
++            }
++        }
++
++        /// GOAL.md step 27 (Proof A), operator-run only: connect to the
++        /// isolated NeoForge 21.1.248 server with `example_mod` loaded using
++        /// the production `build_baseline_engine_profile_with_registrations`
++        /// (NO `with_test_only_play`), offering `example_mod:echo` in the query.
++        /// All 4 stock configuration tasks must complete and apply
++        /// `neoforge-server.toml`, and production finish MUST refuse cleanly
++        /// without entering play, activating the mod handler, or reconnecting.
++        #[test]
++        #[ignore = "needs the operator's isolated fixture NeoForge 21.1.248 server (GOAL.md step 27)"]
++        fn live_fixture_production_configuration_and_finish_refusal() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler,
++                build_baseline_engine_profile_with_registrations, example_mod,
++            };
++            use horizon_neoforge_compat::{
++                config_files::NeoForgeServerConfigCapabilities,
++                data_maps::BuiltinDataMapCapabilities,
++                extensible_enums::test_profile::stock_inventory,
++                launcher::LaunchProfile,
++            };
++            use horizon_world::native_load_context::DataLoadOrigin;
++            use std::collections::BTreeSet;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2727272727272727272727272727272727272727272727272727272727272727\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let seen: example_mod::Seen = Arc::new(Mutex::new(Vec::new()));
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_engine_profile_with_registrations(
++                &launch,
++                stock_inventory(),
++                NeoForgeServerConfigCapabilities::default(),
++                BuiltinDataMapCapabilities::new(),
++                "horizon-neoforge-21.1.248-baseline",
++                BTreeSet::new(),
++                example_mod::plug(&seen).registrations(),
++                Some(Arc::new(CompatSplitHandler)),
++                observer.clone(),
++            )
++            .unwrap();
++
++            let root = std::env::temp_dir().join(format!("horizon-fixture-prod-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let resources =
++                crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let cfg = LaunchConfig::new(
++                addr.to_string(),
++                "Tester",
++                cfg::ClientInformation::new(2),
++                Arc::new(Language::new()),
++                resources,
++                profile,
++            )
++            .unwrap();
++            let mut managed = ManagedSession::launch(cfg).unwrap();
++            let deadline = std::time::Instant::now() + Duration::from_secs(30);
++            let mut saw_joined = false;
++            let mut saw_reconnecting = false;
++            let mut ended_reason = None;
++            while std::time::Instant::now() < deadline {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => saw_joined = true,
++                        ManagedEvent::Reconnecting { .. } => saw_reconnecting = true,
++                        ManagedEvent::Ended { reason, .. } => ended_reason = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended_reason.is_some() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            managed.close();
++            let _ = std::fs::remove_dir_all(&root);
++
++            let obs = observer.lock().unwrap().clone();
++            let seen_len = seen.lock().unwrap().len();
++            println!("HORIZON_FIXTURE_PROD ended={ended_reason:?} joined={saw_joined} reconnecting={saw_reconnecting} mod_seen={seen_len}");
++            println!("HORIZON_FIXTURE_PROD obs={obs:?}");
++            let obs = obs.expect("fixture production observation recorded");
++            assert!(obs.task_graph_ok, "real stock configuration task graph passed: {obs:?}");
++            assert!(
++                obs.config_applied_files.iter().any(|f| f == "neoforge-server.toml"),
++                "neoforge-server.toml applied: {obs:?}"
++            );
++            assert_eq!(seen_len, 0, "production refusal must never deliver mod payloads");
++            assert!(!saw_joined, "production client must NOT enter play");
++            assert!(!saw_reconnecting, "production finish refusal must NOT auto-reconnect");
++            let reason = ended_reason.expect("production finish refusal ended session");
++            assert!(
++                reason.contains("compatibility_tasks_or_content_incomplete"),
++                "expected production finish refusal, got: {reason:?}"
++            );
++        }
++
++        /// GOAL.md step 27 (Proof B), operator-run only: connect to the
++        /// isolated NeoForge 21.1.248 server with `example_mod` loaded using
++        /// `build_baseline_fixture_live_test_profile` (`ConfigurationTaskRunner`
++        /// + real stock host bundle + `CompatSplitHandler` + `example_mod::plug`
++        /// + `TestPlugRoute`), complete all 4 stock tasks, enter play, receive
++        /// `Echo(1, "ping")` via the plug (never passthrough), send back
++        /// `Echo(2, "pong:ping")`, and verify the server disconnects with
++        /// `"horizon loopback echo ok"`.
++        #[test]
++        #[ignore = "needs the operator's isolated fixture NeoForge 21.1.248 server (GOAL.md step 27)"]
++        fn live_fixture_join_full_config_and_echo_round_trip() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, TestPlugRoute,
++                build_baseline_fixture_live_test_profile, example_mod,
++            };
++            use horizon_neoforge_compat::launcher::LaunchProfile;
++            use horizon_world::native_load_context::DataLoadOrigin;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2727272727272727272727272727272727272727272727272727272727272727\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let seen: example_mod::Seen = Arc::new(Mutex::new(Vec::new()));
++            let seen_cb = seen.clone();
++            let route = Arc::new(TestPlugRoute::default());
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_fixture_live_test_profile(
++                &launch,
++                Some(Arc::new(CompatSplitHandler)),
++                Box::new(move || example_mod::plug(&seen_cb)),
++                route.clone(),
++                observer.clone(),
++            )
++            .unwrap();
++
++            let root = std::env::temp_dir().join(format!("horizon-fixture-echo-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let resources =
++                crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let cfg = LaunchConfig::new(
++                addr.to_string(),
++                "Tester",
++                cfg::ClientInformation::new(2),
++                Arc::new(Language::new()),
++                resources,
++                profile,
++            )
++            .unwrap();
++            let mut managed = ManagedSession::launch(cfg).unwrap();
++            let deadline = std::time::Instant::now() + Duration::from_secs(30);
++            let mut joined = false;
++            let mut passthrough_echo_packets = 0usize;
++            let mut decode_errors = Vec::new();
++            let mut ended_reason = None;
++            while std::time::Instant::now() < deadline {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => joined = true,
++                        ManagedEvent::SessionEvent(Event::DecodeError(e)) => decode_errors.push(e),
++                        ManagedEvent::SessionEvent(Event::Packet(packet)) => {
++                            if let play::Clientbound::CustomPayload(p) = *packet
++                                && p.channel == example_mod::ECHO
++                            {
++                                passthrough_echo_packets += 1;
++                            }
++                        }
++                        ManagedEvent::Ended { reason, .. } => ended_reason = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended_reason.is_some() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            managed.close();
++            let _ = std::fs::remove_dir_all(&root);
++
++            let obs = observer.lock().unwrap().clone();
++            let seen_bodies = seen.lock().unwrap().clone();
++            println!(
++                "HORIZON_FIXTURE_ECHO joined={joined} route_active={} passthrough_echo={passthrough_echo_packets} decode_errors={} seen={seen_bodies:?} ended={ended_reason:?}",
++                route.active(),
++                decode_errors.len()
++            );
++            println!("HORIZON_FIXTURE_ECHO obs={obs:?}");
++            let obs = obs.expect("fixture echo observation recorded");
++            assert!(obs.task_graph_ok, "real stock configuration task graph passed: {obs:?}");
++            assert!(
++                obs.config_applied_files.iter().any(|f| f == "neoforge-server.toml"),
++                "neoforge-server.toml applied: {obs:?}"
++            );
++            assert!(joined, "Joined published");
++            assert!(route.active(), "plug route activated on play commit");
++            assert_eq!(seen_bodies, vec![example_mod::encode(1, "ping")]);
++            assert_eq!(passthrough_echo_packets, 0, "mod payload must never pass through");
++            assert!(decode_errors.is_empty(), "decode errors: {decode_errors:?}");
++            let reason = ended_reason.expect("server disconnected client after echo");
++            assert!(
++                reason.contains("horizon loopback echo ok"),
++                "expected echo ok disconnect, got: {reason:?}"
++            );
++        }
++
++        /// GOAL.md step 27 (Proof C), operator-run only: stay in play on the
++        /// isolated NeoForge 21.1.248 server with `example_mod` loaded using
++        /// `example_mod::deferred_plug` so the test can verify bidirectional
++        /// semantic content (chunks, block update, entity, item slot,
++        /// attributes, pruned command tree, `/list`, outbound `SetCarriedItem`)
++        /// before sending the validated plug reply `Echo(2, "pong:ping")` via
++        /// `TestPlugRoute::send`.
++        #[test]
++        #[ignore = "needs the operator's isolated fixture NeoForge 21.1.248 server (GOAL.md step 27)"]
++        fn live_fixture_bidirectional_content_round_trip_with_mod_loaded() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, TestPlugRoute,
++                build_baseline_fixture_live_test_profile, example_mod,
++            };
++            use horizon_neoforge_compat::launcher::LaunchProfile;
++            use horizon_world::native_load_context::DataLoadOrigin;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let stay = std::env::var("HORIZON_WORLD_STAY_SECS")
++                .ok()
++                .and_then(|s| s.parse().ok())
++                .unwrap_or(25);
++            let expect_content = std::env::var("HORIZON_WORLD_EXPECT").as_deref() == Ok("content");
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2727272727272727272727272727272727272727272727272727272727272727\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let seen: example_mod::Seen = Arc::new(Mutex::new(Vec::new()));
++            let seen_cb = seen.clone();
++            let handle_slot: Arc<Mutex<Option<horizon_neoforge_compat::plug::ChannelHandle>>> =
++                Arc::new(Mutex::new(None));
++            let handle_cb = handle_slot.clone();
++            let route = Arc::new(TestPlugRoute::default());
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_fixture_live_test_profile(
++                &launch,
++                Some(Arc::new(CompatSplitHandler)),
++                Box::new(move || {
++                    let (plug, handle) = example_mod::deferred_plug(&seen_cb);
++                    *handle_cb.lock().unwrap() = Some(handle);
++                    plug
++                }),
++                route.clone(),
++                observer.clone(),
++            )
++            .unwrap();
++
++            let root =
++                std::env::temp_dir().join(format!("horizon-fixture-content-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let resources =
++                crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let cfg = LaunchConfig::new(
++                addr.to_string(),
++                "Tester",
++                cfg::ClientInformation::new(2),
++                Arc::new(Language::new()),
++                resources,
++                profile,
++            )
++            .unwrap();
++            let mut managed = ManagedSession::launch(cfg).unwrap();
++            let start = std::time::Instant::now();
++            let deadline = start + Duration::from_secs(stay);
++            let mut tally = WorldTally::default();
++            let mut passthrough_echo_packets = 0usize;
++            let mut command_sent: Option<String> = None;
++            let mut carried_item_sent = false;
++            let mut echo_reply_sent = false;
++            let mut ended_reason: Option<String> = None;
++
++            while std::time::Instant::now() < deadline {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(session_ev) => {
++                            if let Event::Packet(ref packet) = session_ev
++                                && let play::Clientbound::CustomPayload(p) = packet.as_ref()
++                                && p.channel == example_mod::ECHO
++                            {
++                                passthrough_echo_packets += 1;
++                            }
++                            tally.take(session_ev);
++                        }
++                        ManagedEvent::Ended { reason, .. } => ended_reason = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended_reason.is_some() {
++                    break;
++                }
++                let has_content = !expect_content
++                    || (tally.block_updates.iter().any(|(pos, st)| *pos == [3, -60, 3] && *st == 3830)
++                        && tally.entities.iter().any(|(_, kind, _)| *kind == 101)
++                        && tally.slots.iter().any(|(c, s, item, n)| *c == 0 && *s == 36 && *item == 405 && *n == 3)
++                        && tally.attributes.iter().any(|(_, vals)| vals.iter().any(|(a, b)| *a == 31 && (*b - 0.45).abs() < 1e-6)));
++                if command_sent.is_none()
++                    && tally.first_chunk.is_some()
++                    && !tally.commands.is_empty()
++                    && has_content
++                    && start.elapsed() >= Duration::from_secs(4)
++                {
++                    if let Some(s) = managed.session_mut() {
++                        s.send(play::Serverbound::ChatCommand(play::ChatCommand {
++                            command: "list".into(),
++                        }));
++                        command_sent = Some("/list: Ok(())".into());
++                        s.send(play::Serverbound::SetCarriedItem(play::SetCarriedItem {
++                            slot: 1,
++                        }));
++                        carried_item_sent = true;
++                    }
++                }
++                let saw_list_reply = tally
++                    .system_chat
++                    .iter()
++                    .any(|c| c.contains("commands.list.players") && c.contains("Tester"));
++                let saw_echo_ping = seen.lock().unwrap().len() == 1;
++                if carried_item_sent && saw_list_reply && saw_echo_ping && !echo_reply_sent {
++                    let handle = handle_slot
++                        .lock()
++                        .unwrap()
++                        .clone()
++                        .expect("deferred echo handle");
++                    let reply = route
++                        .send(&handle, example_mod::encode(2, "pong:ping"))
++                        .expect("plug send echo reply");
++                    if let Some(s) = managed.session_mut() {
++                        s.send(play::Serverbound::CustomPayload(cfg::CustomPayload {
++                            channel: reply.channel,
++                            data: reply.body,
++                        }));
++                        echo_reply_sent = true;
++                    }
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            let elapsed = start.elapsed();
++            managed.close();
++            let _ = std::fs::remove_dir_all(&root);
++
++            let obs = observer.lock().unwrap().clone();
++            let seen_bodies = seen.lock().unwrap().clone();
++            println!(
++                "HORIZON_FIXTURE_CONTENT elapsed_ms={} carried_item_sent={carried_item_sent} echo_reply_sent={echo_reply_sent} passthrough_echo={passthrough_echo_packets} seen={seen_bodies:?} ended={ended_reason:?}",
++                elapsed.as_millis()
++            );
++            println!("HORIZON_FIXTURE_CONTENT obs={obs:?}");
++            println!(
++                "HORIZON_WORLD joined={} login_player={:?} first_chunk={:?}",
++                tally.joined, tally.login_player, tally.first_chunk
++            );
++            println!("HORIZON_WORLD counts={:?}", tally.counts);
++            println!("HORIZON_WORLD entities={:?} bundles={}", tally.entities, tally.bundles);
++            println!("HORIZON_WORLD chunk_0_0_section_0_column={:?}", tally.chunk_column);
++            println!("HORIZON_WORLD block_updates={:?}", tally.block_updates);
++            println!("HORIZON_WORLD slots={:?}", tally.slots);
++            println!("HORIZON_WORLD attributes={:?}", tally.attributes);
++            println!("HORIZON_WORLD containers={:?}", tally.containers);
++            println!("HORIZON_WORLD unknown_ids={:?}", tally.unknown_ids);
++            for (nodes, root, showfile) in &tally.commands {
++                println!(
++                    "HORIZON_WORLD commands nodes={nodes} root_children={} showfile_children={showfile:?}",
++                    root.len()
++                );
++                println!("HORIZON_WORLD commands root={root:?}");
++            }
++            println!("HORIZON_WORLD command_sent={command_sent:?}");
++            for chat in &tally.system_chat {
++                println!("HORIZON_WORLD system_chat={chat}");
++            }
++            for error in &tally.decode_errors {
++                println!("HORIZON_WORLD decode_error={error}");
++            }
++
++            let obs = obs.expect("fixture content observation recorded");
++            assert!(obs.task_graph_ok, "real stock configuration task graph passed: {obs:?}");
++            assert!(
++                obs.config_applied_files.iter().any(|f| f == "neoforge-server.toml"),
++                "neoforge-server.toml applied: {obs:?}"
++            );
++            assert!(tally.joined, "Joined published");
++            assert!(carried_item_sent, "outbound SetCarriedItem sent");
++            assert!(echo_reply_sent, "deferred Echo(2, pong:ping) sent via TestPlugRoute::send");
++            assert_eq!(seen_bodies, vec![example_mod::encode(1, "ping")]);
++            assert_eq!(passthrough_echo_packets, 0, "mod payload must never pass through");
++            assert!(tally.first_chunk.is_some(), "first chunk decoded");
++            assert!(!tally.commands.is_empty(), "command tree decoded");
++            assert!(tally.decode_errors.is_empty(), "no decode errors: {:?}", tally.decode_errors);
++            assert!(tally.unknown_ids.is_empty(), "no unknown ids: {:?}", tally.unknown_ids);
++            if expect_content {
++                expect_stock_content(&tally);
++            }
++            assert!(
++                tally
++                    .system_chat
++                    .iter()
++                    .any(|c| c.contains("commands.list.players") && c.contains("Tester")),
++                "the server answered /list"
++            );
++            let reason = ended_reason.expect("server disconnected client after deferred echo");
++            assert!(
++                reason.contains("horizon loopback echo ok"),
++                "expected echo ok disconnect, got: {reason:?}"
++            );
 +        }
 +
 +        fn send_compressed_empty_frame(peer: &mut Connection) -> horizon_protocol::Result<()> {

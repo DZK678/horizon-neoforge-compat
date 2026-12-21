@@ -973,9 +973,18 @@
           "id": "baseline-join",
           "title": "Isolated exact NeoForge baseline join",
           "weight": 3,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Only after all prerequisites: exact 21.1.248 isolated server completes real configuration and representative play with retained sanitized logs and exact versions.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-baseline-join-live.md",
+              "checkpoint_sha": "b992e433af89a135047b4519c910f3b059d90c19"
+            },
+            {
+              "path": "integration/live-baseline-join-21.1.248.txt",
+              "checkpoint_sha": "b992e433af89a135047b4519c910f3b059d90c19"
+            }
+          ],
           "depends_on": [
             "task-order",
             "java-split",
@@ -992,9 +1001,18 @@
           "id": "fixture-join",
           "title": "Minimal fixture-mod join and content round trips",
           "weight": 3,
-          "status": "blocked",
+          "status": "complete",
           "acceptance": "Small licensed fixture exercises required payloads/tasks and semantic content in both directions on isolated server; no production-first testing.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-fixture-join-live.md",
+              "checkpoint_sha": "009683d47a37418c33b5292b72ca512796fc1f2a"
+            },
+            {
+              "path": "integration/live-fixture-join-21.1.248.txt",
+              "checkpoint_sha": "009683d47a37418c33b5292b72ca512796fc1f2a"
+            }
+          ],
           "depends_on": [
             "baseline-join"
           ]
@@ -1003,7 +1021,7 @@
           "id": "live-lifecycle",
           "title": "Real disconnect, failure and reconnect matrix",
           "weight": 2,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Timeout, malformed/unsupported/mismatch, mid-write failure and clean reconnect produce terminal cleanup and no stale state; compression/encryption covered.",
           "evidence": [],
           "depends_on": [

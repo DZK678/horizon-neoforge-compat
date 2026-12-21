@@ -600,6 +600,27 @@ impl Loader {
             "configuration completion/play".into(),
         ))
     }
+    /// Test profile ONLY (`test-profile` Cargo feature, off by default):
+    /// finishes configuration into [`State::Play`] after
+    /// `ConfigurationTaskRunner` has already evaluated the full task graph.
+    /// Production [`Loader::finish_configuration`] is unchanged and always refuses.
+    #[cfg(feature = "test-profile")]
+    pub(crate) fn finish_test_profile_after_task_graph(&mut self) -> Result<()> {
+        if self.failed {
+            return Err(Error::State("loader epoch failed"));
+        }
+        if self.negotiation.state() != State::Configuring {
+            return Err(Error::State("test-profile finish before modded setup"));
+        }
+        self.failed = true;
+        let result = self.negotiation.finish_test_profile();
+        if result.is_ok() {
+            self.failed = false;
+        } else {
+            self.fail_epoch();
+        }
+        result
+    }
     pub fn close(&mut self) {
         self.failed = true;
         self.setup_failure = None;

@@ -2691,3 +2691,162 @@ fn panicking_validate_send_in_loader_revokes_grants_and_registry_sync_panic_mark
     assert_eq!(runner.state(), TaskRunnerState::Failed);
     assert!(runner.failure().is_none());
 }
+
+#[cfg(feature = "test-profile")]
+mod test_profile_plug_activation {
+    use super::*;
+    use horizon_neoforge_compat::plug::{Channel, ChannelHandle, ChannelHandler, Outbox, Plug, Routed};
+
+    struct TestEchoHandler;
+    impl ChannelHandler for TestEchoHandler {
+        fn receive(
+            &mut self,
+            channel: &ChannelHandle,
+            body: &[u8],
+            outbox: &mut Outbox<'_>,
+        ) -> Result<()> {
+            let (&counter, text) = body.split_first().ok_or(Error::Truncated)?;
+            let text = std::str::from_utf8(text).map_err(|_| Error::Utf8)?;
+            let mut reply = vec![counter + 1];
+            reply.extend_from_slice(format!("pong:{text}").as_bytes());
+            outbox.send(channel, reply)
+        }
+    }
+
+    fn make_echo_plug(optional: bool) -> (Plug, ChannelHandle) {
+        let mut plug = Plug::new();
+        let handle = plug
+            .register(
+                Channel {
+                    id: id("example_mod:echo"),
+                    version: "1".into(),
+                    direction: Direction::Bidirectional,
+                    optional,
+                    max_body: 256,
+                },
+                Some(Box::new(TestEchoHandler)),
+            )
+            .unwrap();
+        (plug, handle)
+    }
+
+    #[test]
+    fn test_profile_finish_activates_negotiated_plug_after_stock_tasks() {
+        let log = Rc::new(RefCell::new(SharedHostLog::default()));
+        let (plug, handle) = make_echo_plug(true);
+        let bundle = build_full_bundle(1, &log, false)
+            .unwrap()
+            .with_extra_registrations(plug.registrations());
+        let mut runner = ConfigurationTaskRunner::new(
+            1,
+            MINECRAFT,
+            PROTOCOL,
+            NEOFORGE,
+            bundle,
+            TaskGraphPolicy::default(),
+            100,
+        )
+        .unwrap();
+        run_query_and_setup(&mut runner, &[], 110, 120).unwrap();
+        run_all_seven_tasks(&mut runner, 130);
+
+        let (summary, mut active) = runner
+            .finish_test_profile_and_activate_plug(plug, 300)
+            .unwrap();
+        assert_eq!(
+            summary.completed_tasks(),
+            &ConfigurationTaskId::BASELINE_ORDER
+        );
+        assert!(active.owns("example_mod:echo"));
+        assert!(active.negotiated(&handle));
+
+        let Routed::Delivered(replies) = active.receive("example_mod:echo", b"\x01ping").unwrap()
+        else {
+            panic!("expected delivered echo reply");
+        };
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].channel.as_str(), "example_mod:echo");
+        assert_eq!(replies[0].body, b"\x02pong:ping");
+
+        let direct = active.send(&handle, b"\x02pong:ping".to_vec()).unwrap();
+        assert_eq!(direct.channel.as_str(), "example_mod:echo");
+        assert_eq!(direct.body, b"\x02pong:ping");
+    }
+
+    #[test]
+    fn test_profile_finish_refuses_plug_activation_when_task_graph_incomplete_or_required_channel_missing() {
+        // 1. Incomplete required task refuses before activating plug.
+        let log = Rc::new(RefCell::new(SharedHostLog::default()));
+        let (plug, _handle) = make_echo_plug(true);
+        let bundle = build_full_bundle(1, &log, false)
+            .unwrap()
+            .with_extra_registrations(plug.registrations());
+        let mut runner = ConfigurationTaskRunner::new(
+            1,
+            MINECRAFT,
+            PROTOCOL,
+            NEOFORGE,
+            bundle,
+            TaskGraphPolicy::default(),
+            100,
+        )
+        .unwrap();
+        run_query_and_setup(&mut runner, &[], 110, 120).unwrap();
+        // No tasks run at all -> evaluate_task_graph fails.
+        assert!(runner
+            .finish_test_profile_and_activate_plug(plug, 300)
+            .is_err());
+        assert_eq!(runner.state(), TaskRunnerState::Failed);
+
+        // 2. A required plug channel that was not selected by setup refuses and poisons runner.
+        let log2 = Rc::new(RefCell::new(SharedHostLog::default()));
+        let (plug_for_query, _handle_q) = make_echo_plug(true);
+        let (plug_required, _handle_req) = make_echo_plug(false);
+        let bundle2 = build_full_bundle(2, &log2, false)
+            .unwrap()
+            .with_extra_registrations(plug_for_query.registrations());
+        let mut runner2 = ConfigurationTaskRunner::new(
+            2,
+            MINECRAFT,
+            PROTOCOL,
+            NEOFORGE,
+            bundle2,
+            TaskGraphPolicy::default(),
+            100,
+        )
+        .unwrap();
+        run_query_and_setup(&mut runner2, &["example_mod:echo"], 110, 120).unwrap();
+        run_all_seven_tasks(&mut runner2, 130);
+        assert!(matches!(
+            runner2.finish_test_profile_and_activate_plug(plug_required, 300),
+            Err(Error::Missing(_))
+        ));
+        assert_eq!(runner2.state(), TaskRunnerState::Failed);
+    }
+
+    #[test]
+    fn production_finish_still_refuses_with_completed_tasks_and_plug_registrations() {
+        let log = Rc::new(RefCell::new(SharedHostLog::default()));
+        let (plug, _handle) = make_echo_plug(true);
+        let bundle = build_full_bundle(1, &log, false)
+            .unwrap()
+            .with_extra_registrations(plug.registrations());
+        let mut runner = ConfigurationTaskRunner::new(
+            1,
+            MINECRAFT,
+            PROTOCOL,
+            NEOFORGE,
+            bundle,
+            TaskGraphPolicy::default(),
+            100,
+        )
+        .unwrap();
+        run_query_and_setup(&mut runner, &[], 110, 120).unwrap();
+        run_all_seven_tasks(&mut runner, 130);
+        assert!(matches!(
+            runner.finish_configuration(300),
+            Err(Error::UnsupportedTask(_))
+        ));
+        assert_eq!(runner.state(), TaskRunnerState::Failed);
+    }
+}

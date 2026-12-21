@@ -1808,3 +1808,370 @@ mod actual_engine_launcher {
         }
     }
 }
+
+#[test]
+fn baseline_stock_factory_completes_real_tasks_and_keeps_production_finish_refusal() {
+    use super::{
+        BaselineObservation, BaselineObserver, BaselineStockFactory, stock_script,
+    };
+    use horizon_neoforge_compat::{
+        codec::{CommonRegister, CommonVersion, Id, Phase},
+        config_files::{ConfigFilePayload, NEOFORGE_SERVER_CONFIG, NeoForgeServerConfigCapabilities},
+        data_maps::{BuiltinDataMapCapabilities, KnownRegistryDataMapsPayload},
+        extensible_enums::test_profile::stock_inventory,
+        feature_flags::FeatureFlagData,
+        modded::{ConnectionProtocol, ModdedQuery, ModdedSetup, NetworkChannel},
+        task_order::TaskOrderDeadlines,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    let observer: BaselineObserver = Arc::new(Mutex::new(None));
+    let pack = [0x42; 32];
+    let factory = Arc::new(BaselineStockFactory::new(
+        pack,
+        stock_inventory(),
+        NeoForgeServerConfigCapabilities::default(),
+        BuiltinDataMapCapabilities::new(),
+        "horizon-neoforge-21.1.248-baseline",
+        TaskOrderDeadlines::default(),
+        BTreeSet::new(),
+        (None, None),
+        observer.clone(),
+    ));
+    let profile = Profile::neoforge("1.21.1", 767, "21.1.248", pack, vec![], factory).unwrap();
+    let mut endpoint = profile.begin().unwrap();
+
+    let query_replies = endpoint.receive(stock_script::QUERY, &[0]).unwrap();
+    assert_eq!(query_replies.len(), 1);
+    let _client_query = ModdedQuery::decode(&query_replies[0].body).unwrap();
+
+    let mut cfg_channels = BTreeMap::new();
+    for name in [
+        "neoforge:config_file",
+        "neoforge:known_registry_data_maps",
+        "neoforge:known_registry_data_maps_reply",
+        "neoforge:extensible_enum_data",
+        "neoforge:extensible_enum_ack",
+        "neoforge:feature_flags",
+        "neoforge:feature_flags_ack",
+    ] {
+        let id = Id::parse(name).unwrap();
+        cfg_channels.insert(
+            id.clone(),
+            NetworkChannel {
+                id,
+                chosen_version: "1".into(),
+            },
+        );
+    }
+    let mut phases = BTreeMap::new();
+    phases.insert(ConnectionProtocol::Configuration, cfg_channels);
+    let setup = ModdedSetup { phases }.encode().unwrap();
+    let _ = endpoint.receive(stock_script::SETUP, &setup).unwrap();
+
+    let v_reply = endpoint
+        .receive("c:version", &CommonVersion { versions: vec![1] }.encode().unwrap())
+        .unwrap();
+    assert_eq!(v_reply[0].channel, "c:version");
+
+    let r_reply = endpoint
+        .receive(
+            "c:register",
+            &CommonRegister {
+                version: 1,
+                phase: Phase::Play,
+                channels: BTreeSet::new(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(r_reply[0].channel, "c:register");
+
+    let cfg_body = ConfigFilePayload {
+        file_name: NEOFORGE_SERVER_CONFIG.into(),
+        contents: b"fullBoundingBoxLadders = false\nremoveErroringEntities = false\n".to_vec(),
+    }
+    .encode()
+    .unwrap();
+    assert!(endpoint.receive("neoforge:config_file", &cfg_body).unwrap().is_empty());
+
+    let mut dm = KnownRegistryDataMapsPayload::default();
+    dm.data_maps
+        .entry(Id::parse("minecraft:item").unwrap())
+        .or_default()
+        .insert(Id::parse("neoforge:compostables").unwrap(), false);
+    let dm_reply = endpoint
+        .receive("neoforge:known_registry_data_maps", &dm.encode().unwrap())
+        .unwrap();
+    assert_eq!(dm_reply[0].channel, "neoforge:known_registry_data_maps_reply");
+
+    let enum_body = horizon_neoforge_compat::extensible_enums::ExtensibleEnumData {
+        entries: stock_inventory(),
+    }
+    .encode()
+    .unwrap();
+    let enum_reply = endpoint.receive(stock_script::ENUM_DATA, &enum_body).unwrap();
+    assert_eq!(enum_reply[0].channel, stock_script::ENUM_ACK);
+
+    let flag_body = FeatureFlagData {
+        modded_flags: BTreeSet::new(),
+    }
+    .encode()
+    .unwrap();
+    let flag_reply = endpoint.receive(stock_script::FLAG_DATA, &flag_body).unwrap();
+    assert_eq!(flag_reply[0].channel, stock_script::FLAG_ACK);
+
+    // Production finish refusal MUST stay intact even after all stock tasks complete.
+    assert!(endpoint.finish().is_err());
+
+    let obs: BaselineObservation = observer.lock().unwrap().clone().expect("observation recorded");
+    assert!(obs.task_graph_ok);
+    assert_eq!(obs.config_applied_files, vec![NEOFORGE_SERVER_CONFIG.to_owned()]);
+    assert_eq!(obs.completed_tasks.len(), 6);
+    assert!(obs.error.is_none());
+}
+
+#[test]
+fn baseline_stock_factory_refuses_unenforced_config_setting() {
+    use super::{BaselineObserver, BaselineStockFactory, stock_script};
+    use horizon_neoforge_compat::{
+        codec::Id,
+        config_files::{ConfigFilePayload, NEOFORGE_SERVER_CONFIG, NeoForgeServerConfigCapabilities},
+        data_maps::BuiltinDataMapCapabilities,
+        extensible_enums::test_profile::stock_inventory,
+        modded::{ConnectionProtocol, ModdedSetup, NetworkChannel},
+        task_order::TaskOrderDeadlines,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Mutex;
+
+    let observer: BaselineObserver = Arc::new(Mutex::new(None));
+    let pack = [0x43; 32];
+    let factory = Arc::new(BaselineStockFactory::new(
+        pack,
+        stock_inventory(),
+        NeoForgeServerConfigCapabilities::default(),
+        BuiltinDataMapCapabilities::new(),
+        "horizon-neoforge-21.1.248-baseline",
+        TaskOrderDeadlines::default(),
+        BTreeSet::new(),
+        (None, None),
+        observer.clone(),
+    ));
+    let profile = Profile::neoforge("1.21.1", 767, "21.1.248", pack, vec![], factory).unwrap();
+    let mut endpoint = profile.begin().unwrap();
+    endpoint.receive(stock_script::QUERY, &[0]).unwrap();
+    let mut phases = BTreeMap::new();
+    let mut cfg_map = BTreeMap::new();
+    let cfg_id = Id::parse("neoforge:config_file").unwrap();
+    cfg_map.insert(
+        cfg_id.clone(),
+        NetworkChannel {
+            id: cfg_id,
+            chosen_version: "1".into(),
+        },
+    );
+    phases.insert(ConnectionProtocol::Configuration, cfg_map);
+    endpoint
+        .receive(stock_script::SETUP, &ModdedSetup { phases }.encode().unwrap())
+        .unwrap();
+    let bad_cfg = ConfigFilePayload {
+        file_name: NEOFORGE_SERVER_CONFIG.into(),
+        contents: b"fullBoundingBoxLadders = true\n".to_vec(),
+    }
+    .encode()
+    .unwrap();
+    assert!(endpoint.receive("neoforge:config_file", &bad_cfg).is_err());
+    let obs = observer.lock().unwrap().clone().expect("observation recorded");
+    assert!(!obs.task_graph_ok);
+    assert!(obs.error.is_some());
+}
+
+#[test]
+fn baseline_fixture_production_profile_offers_mod_channel_and_keeps_finish_refusal() {
+    use super::{
+        BaselineObservation, BaselineObserver, build_baseline_engine_profile_with_registrations,
+        example_mod, stock_script,
+    };
+    use horizon_neoforge_compat::{
+        config_files::{ConfigFilePayload, NEOFORGE_SERVER_CONFIG, NeoForgeServerConfigCapabilities},
+        data_maps::{BuiltinDataMapCapabilities, KnownRegistryDataMapsPayload},
+        extensible_enums::test_profile::stock_inventory,
+        feature_flags::FeatureFlagData,
+        launcher::LaunchProfile,
+        modded::ModdedQuery,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    let seen: example_mod::Seen = Arc::new(Mutex::new(Vec::new()));
+    let observer: BaselineObserver = Arc::new(Mutex::new(None));
+    let launch = LaunchProfile::parse_kv(concat!(
+        "minecraft=1.21.1\n",
+        "protocol=767\n",
+        "neoforge=21.1.248\n",
+        "pack_sha256=4444444444444444444444444444444444444444444444444444444444444444\n",
+        "transfer_policy=refuse\n",
+        "split_opt_in=false\n",
+    ))
+    .unwrap();
+    let profile = build_baseline_engine_profile_with_registrations(
+        &launch,
+        stock_inventory(),
+        NeoForgeServerConfigCapabilities::default(),
+        BuiltinDataMapCapabilities::new(),
+        "horizon-neoforge-21.1.248-baseline",
+        BTreeSet::new(),
+        example_mod::plug(&seen).registrations(),
+        None,
+        observer.clone(),
+    )
+    .unwrap();
+    let mut endpoint = profile.begin().unwrap();
+    let q = endpoint.receive(stock_script::QUERY, &[0]).unwrap();
+    let offered = ModdedQuery::decode(&q[0].body).unwrap();
+    let play_channels = offered
+        .phases
+        .get(&horizon_neoforge_compat::modded::ConnectionProtocol::Play)
+        .expect("play channels offered");
+    assert!(
+        play_channels.contains_key(&horizon_neoforge_compat::codec::Id::parse(example_mod::ECHO).unwrap()),
+        "production fixture profile offers example_mod:echo"
+    );
+
+    let (setup, _) = stock_script::setup_with(&q[0].body, ECHO_ON_SERVER).unwrap();
+    endpoint.receive(stock_script::SETUP, &setup).unwrap();
+    let cfg_body = ConfigFilePayload {
+        file_name: NEOFORGE_SERVER_CONFIG.into(),
+        contents: b"removeErroringBlockEntities = false\n".to_vec(),
+    }
+    .encode()
+    .unwrap();
+    endpoint.receive("neoforge:config_file", &cfg_body).unwrap();
+    let mut dm = KnownRegistryDataMapsPayload::default();
+    dm.data_maps
+        .entry(horizon_neoforge_compat::codec::Id::parse("minecraft:item").unwrap())
+        .or_default()
+        .insert(
+            horizon_neoforge_compat::codec::Id::parse("neoforge:compostables").unwrap(),
+            false,
+        );
+    endpoint
+        .receive("neoforge:known_registry_data_maps", &dm.encode().unwrap())
+        .unwrap();
+    let enum_body = horizon_neoforge_compat::extensible_enums::ExtensibleEnumData {
+        entries: stock_inventory(),
+    }
+    .encode()
+    .unwrap();
+    endpoint.receive(stock_script::ENUM_DATA, &enum_body).unwrap();
+    let flag_body = FeatureFlagData {
+        modded_flags: BTreeSet::new(),
+    }
+    .encode()
+    .unwrap();
+    endpoint.receive(stock_script::FLAG_DATA, &flag_body).unwrap();
+
+    // Production finish refusal MUST stay intact.
+    assert!(endpoint.finish().is_err());
+    let obs: BaselineObservation = observer.lock().unwrap().clone().expect("observation recorded");
+    assert!(obs.task_graph_ok);
+    assert_eq!(obs.config_applied_files, vec![NEOFORGE_SERVER_CONFIG.to_owned()]);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn baseline_fixture_live_test_profile_completes_real_tasks_and_activates_plug_on_commit() {
+    use super::{
+        BaselineObservation, BaselineObserver, TestPlugRoute,
+        build_baseline_fixture_live_test_profile, example_mod, stock_script,
+    };
+    use horizon_neoforge_compat::{
+        config_files::{ConfigFilePayload, NEOFORGE_SERVER_CONFIG},
+        data_maps::KnownRegistryDataMapsPayload,
+        extensible_enums::test_profile::stock_inventory,
+        feature_flags::FeatureFlagData,
+        launcher::LaunchProfile,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    let seen: example_mod::Seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = seen.clone();
+    let route = Arc::new(TestPlugRoute::default());
+    let observer: BaselineObserver = Arc::new(Mutex::new(None));
+    let launch = LaunchProfile::parse_kv(concat!(
+        "minecraft=1.21.1\n",
+        "protocol=767\n",
+        "neoforge=21.1.248\n",
+        "pack_sha256=4545454545454545454545454545454545454545454545454545454545454545\n",
+        "transfer_policy=refuse\n",
+        "split_opt_in=false\n",
+    ))
+    .unwrap();
+    let profile = build_baseline_fixture_live_test_profile(
+        &launch,
+        None,
+        Box::new(move || example_mod::plug(&seen_cb)),
+        route.clone(),
+        observer.clone(),
+    )
+    .unwrap();
+    let mut endpoint = profile.begin().unwrap();
+    let q = endpoint.receive(stock_script::QUERY, &[0]).unwrap();
+    let (setup, _) = stock_script::setup_with(&q[0].body, ECHO_ON_SERVER).unwrap();
+    endpoint.receive(stock_script::SETUP, &setup).unwrap();
+    let cfg_body = ConfigFilePayload {
+        file_name: NEOFORGE_SERVER_CONFIG.into(),
+        contents: b"removeErroringBlockEntities = false\n".to_vec(),
+    }
+    .encode()
+    .unwrap();
+    endpoint.receive("neoforge:config_file", &cfg_body).unwrap();
+    let mut dm = KnownRegistryDataMapsPayload::default();
+    dm.data_maps
+        .entry(horizon_neoforge_compat::codec::Id::parse("minecraft:item").unwrap())
+        .or_default()
+        .insert(
+            horizon_neoforge_compat::codec::Id::parse("neoforge:compostables").unwrap(),
+            false,
+        );
+    endpoint
+        .receive("neoforge:known_registry_data_maps", &dm.encode().unwrap())
+        .unwrap();
+    let enum_body = horizon_neoforge_compat::extensible_enums::ExtensibleEnumData {
+        entries: stock_inventory(),
+    }
+    .encode()
+    .unwrap();
+    endpoint.receive(stock_script::ENUM_DATA, &enum_body).unwrap();
+    let flag_body = FeatureFlagData {
+        modded_flags: BTreeSet::new(),
+    }
+    .encode()
+    .unwrap();
+    endpoint.receive(stock_script::FLAG_DATA, &flag_body).unwrap();
+
+    assert!(!route.active());
+    assert_eq!(endpoint.finish(), Ok(()));
+    drop(endpoint);
+    assert!(route.active() && route.owns(example_mod::ECHO));
+    let replies = route
+        .deliver(example_mod::ECHO, &example_mod::encode(1, "ping"))
+        .unwrap();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].channel, example_mod::ECHO);
+    assert_eq!(replies[0].body, example_mod::encode(2, "pong:ping"));
+    assert_eq!(*seen.lock().unwrap(), vec![example_mod::encode(1, "ping")]);
+
+    let obs: BaselineObservation = observer.lock().unwrap().clone().expect("observation recorded");
+    assert!(obs.task_graph_ok);
+    assert_eq!(obs.config_applied_files, vec![NEOFORGE_SERVER_CONFIG.to_owned()]);
+    assert_eq!(obs.completed_tasks.len(), 4);
+
+    // Next epoch revokes prior activation immediately.
+    let _next = profile.begin().unwrap();
+    assert!(!route.active());
+}
