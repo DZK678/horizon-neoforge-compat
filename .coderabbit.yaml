@@ -1,0 +1,13 @@
+reviews:
+  profile: "chill"
+  high_level_summary: false
+  collapse_walkthrough: true
+  path_instructions:
+    - path: "src/**/*.rs"
+      instructions: >
+        Focus only on MC 1.21.1 / NeoForge 21.1.248 protocol/wire correctness,
+        memory bounds, and real logic bugs. Ignore hypothetical panics inside
+        caller-provided trait callbacks unless explicitly required, and do not
+        suggest adding retry/recovery state machines when failing closed is simpler.
+    - path: "docs/**/*.md"
+      instructions: "Only flag factual protocol inaccuracies, not minor wording nitpicks."
