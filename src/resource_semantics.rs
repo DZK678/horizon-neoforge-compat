@@ -2118,7 +2118,27 @@ pub trait ResourcePackAssetMounter {
     fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()>;
     /// Verify that `(epoch, pack_id)` is no longer mounted in the backend.
     fn verify_pack_unmounted(&self, epoch: u64, pack_id: [u8; 16]) -> Result<()>;
+    /// Verify that no packs from `epoch` remain mounted in the backend.
+    fn verify_epoch_unmounted(&self, epoch: u64) -> Result<()>;
     fn verify_clean_state(&self) -> Result<()>;
+}
+
+/// Sole-owner asset mounter extracted from [`ResourceSemanticsEndpoint`]
+/// together with its complete cleanup scope (every epoch that still had
+/// staged, active, or unconfirmed unmounts and any recorded teardown error).
+pub struct ExtractedAssetMounter {
+    pub mounter: Box<dyn ResourcePackAssetMounter>,
+    pub epochs_needing_cleanup: BTreeSet<u64>,
+    pub last_unmount_error: Option<Error>,
+}
+
+impl fmt::Debug for ExtractedAssetMounter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtractedAssetMounter")
+            .field("epochs_needing_cleanup", &self.epochs_needing_cleanup)
+            .field("last_unmount_error", &self.last_unmount_error)
+            .finish()
+    }
 }
 
 /// Concrete in-memory transactional consumer for Step 24.
@@ -2253,17 +2273,39 @@ impl ResourceSemanticsEndpoint {
     }
 
     /// Revoke all mounted leases, clear local records, and return ownership of
-    /// the attached sole-owner asset mounter for external recovery or
-    /// quarantine.
-    pub fn into_asset_mounter(mut self) -> Option<Box<dyn ResourcePackAssetMounter>> {
-        for (_, _, revoked) in self.active_packs.values() {
-            revoked.store(LEASE_STATE_REVOKED, Ordering::Release);
+    /// the attached sole-owner asset mounter together with every epoch that
+    /// still needs cleanup (staged, active, or previously failed teardown) and
+    /// any recorded teardown error.
+    pub fn into_asset_mounter_with_recovery(mut self) -> Option<ExtractedAssetMounter> {
+        let mut epochs_needing_cleanup = std::mem::take(&mut self.pending_unmount_epochs);
+        for (p, _) in self.staged_packs.values() {
+            epochs_needing_cleanup.insert(p.epoch);
         }
+        for (p, _, revoked) in self.active_packs.values() {
+            revoked.store(LEASE_STATE_REVOKED, Ordering::Release);
+            epochs_needing_cleanup.insert(p.epoch);
+        }
+        self.staged_datapack = None;
+        self.active_datapack = None;
         self.staged_packs.clear();
         self.active_packs.clear();
-        self.pending_unmount_epochs.clear();
-        self.last_unmount_error = None;
-        self.mounter.take()
+        let last_unmount_error = self.last_unmount_error.take();
+        self.mounter.take().map(|mounter| ExtractedAssetMounter {
+            mounter,
+            epochs_needing_cleanup,
+            last_unmount_error,
+        })
+    }
+
+    /// Revoke all mounted leases, clear local records, and return ownership of
+    /// the attached sole-owner asset mounter for external quarantine.
+    ///
+    /// Hosts transferring cleanup ownership to another recovery owner should
+    /// prefer [`Self::into_asset_mounter_with_recovery`] so the set of epochs
+    /// needing unmount and the recorded teardown error are transferred alongside
+    /// the mounter.
+    pub fn into_asset_mounter(self) -> Option<Box<dyn ResourcePackAssetMounter>> {
+        self.into_asset_mounter_with_recovery().map(|e| e.mounter)
     }
 
     /// Borrow the set of epochs that have recorded unconfirmed unmount or
@@ -2271,6 +2313,39 @@ impl ResourceSemanticsEndpoint {
     /// [`Self::retry_unmount_epoch`].
     pub fn pending_unmount_epochs(&self) -> &BTreeSet<u64> {
         &self.pending_unmount_epochs
+    }
+
+    /// Re-verify endpoint and mounter clean state to clear a sticky
+    /// clean-state failure when no pending unmount epochs or local
+    /// staged/active state remain.
+    ///
+    /// Unlike [`Self::retry_unmount_epoch`], this performs no `unmount_pack`
+    /// call and refuses if any epoch remains in
+    /// [`Self::pending_unmount_epochs`] or any staged/active state is still
+    /// present.
+    pub fn confirm_clean_state_recovery(&mut self) -> Result<()> {
+        if !self.pending_unmount_epochs.is_empty() {
+            return Err(Error::State(
+                "resource semantics endpoint has unconfirmed epoch unmounts",
+            ));
+        }
+        if self.staged_datapack.is_some()
+            || self.active_datapack.is_some()
+            || !self.staged_packs.is_empty()
+            || !self.active_packs.is_empty()
+        {
+            return Err(Error::State(
+                "resource semantics endpoint retains active or staged state",
+            ));
+        }
+        if let Some(mounter) = self.mounter.as_ref() {
+            if let Err(err) = mounter.verify_clean_state() {
+                self.last_unmount_error.get_or_insert(err.clone());
+                return Err(err);
+            }
+        }
+        self.last_unmount_error = None;
+        Ok(())
     }
 
     /// Retry epoch teardown/unmount and verify the endpoint and mounter are
@@ -2298,29 +2373,7 @@ impl ResourceSemanticsEndpoint {
         }
         self.pop_resource_pack(epoch, None)?;
         self.pending_unmount_epochs.remove(&epoch);
-        if !self.pending_unmount_epochs.is_empty() {
-            return Err(Error::State(
-                "resource semantics endpoint has unconfirmed epoch unmounts",
-            ));
-        }
-        if self.staged_datapack.is_some()
-            || self.active_datapack.is_some()
-            || !self.staged_packs.is_empty()
-            || !self.active_packs.is_empty()
-        {
-            return Err(Error::State(
-                "resource semantics endpoint retains active or staged state",
-            ));
-        }
-        if let Some(mounter) = self.mounter.as_ref() {
-            if let Err(err) = mounter.verify_clean_state() {
-                self.pending_unmount_epochs.insert(epoch);
-                self.last_unmount_error.get_or_insert(err.clone());
-                return Err(err);
-            }
-        }
-        self.last_unmount_error = None;
-        Ok(())
+        self.confirm_clean_state_recovery()
     }
 
     /// Eagerly remove and unmount any staged or active state bound to a
@@ -2802,7 +2855,7 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                 .unmount_pack(epoch, pack_id)
                 .and_then(|()| match pack_id {
                     Some(id) => mounter.verify_pack_unmounted(epoch, id),
-                    None => Ok(()),
+                    None => mounter.verify_epoch_unmounted(epoch),
                 })
                 .and_then(|()| {
                     if self.staged_packs.is_empty()

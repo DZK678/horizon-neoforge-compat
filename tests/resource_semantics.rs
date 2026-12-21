@@ -425,6 +425,20 @@ impl ResourcePackAssetMounter for RecordingAssetMounter {
         }
     }
 
+    fn verify_epoch_unmounted(&self, epoch: u64) -> Result<()> {
+        if self
+            .state
+            .borrow()
+            .mounted
+            .values()
+            .any(|(e, _, _)| *e == epoch)
+        {
+            Err(Error::State("recording asset mounter epoch still mounted"))
+        } else {
+            Ok(())
+        }
+    }
+
     fn verify_clean_state(&self) -> Result<()> {
         let st = self.state.borrow();
         if st.fail_verify_clean {
@@ -4061,6 +4075,14 @@ fn failed_into_consumer_handoff_preserves_sole_owner_endpoint_for_retry_and_quar
             }
         }
 
+        fn verify_epoch_unmounted(&self, epoch: u64) -> Result<()> {
+            if self.mounted.values().any(|(e, _)| *e == epoch) {
+                Err(Error::State("sole-owner mounter epoch still mounted"))
+            } else {
+                Ok(())
+            }
+        }
+
         fn verify_clean_state(&self) -> Result<()> {
             if self.mounted.is_empty() {
                 Ok(())
@@ -4278,6 +4300,14 @@ fn mounted_pack_lease_stays_non_live_until_mount_commits() {
             }
         }
 
+        fn verify_epoch_unmounted(&self, epoch: u64) -> Result<()> {
+            if self.mounted.values().any(|(e, _)| *e == epoch) {
+                Err(Error::State("observing mounter epoch still mounted"))
+            } else {
+                Ok(())
+            }
+        }
+
         fn verify_clean_state(&self) -> Result<()> {
             if self.mounted.is_empty() {
                 Ok(())
@@ -4305,6 +4335,9 @@ fn mounted_pack_lease_stays_non_live_until_mount_commits() {
         }
         fn verify_pack_unmounted(&self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
             self.0.borrow().verify_pack_unmounted(epoch, pack_id)
+        }
+        fn verify_epoch_unmounted(&self, epoch: u64) -> Result<()> {
+            self.0.borrow().verify_epoch_unmounted(epoch)
         }
         fn verify_clean_state(&self) -> Result<()> {
             self.0.borrow().verify_clean_state()
@@ -4972,6 +5005,11 @@ fn prune_revoked_mounts_retains_global_verify_clean_state_failure_until_retry() 
 
     m1.borrow_mut().fail_verify_clean = false;
     assert!(matches!(ep1.prune_revoked_mounts(), Err(Error::State(_))));
+    assert!(matches!(
+        ep1.confirm_clean_state_recovery(),
+        Err(Error::State(_))
+    ));
+    assert_eq!(ep1.pending_unmount_epochs(), &BTreeSet::from([1, 2]));
     assert!(ep1.verify_clean_state().is_err());
     assert!(ep1.stage_resource_pack(3, &pack3, &arch).is_err());
     assert!(ep1.stage_datapack_state(3, &dp3).is_err());
@@ -4984,7 +5022,8 @@ fn prune_revoked_mounts_retains_global_verify_clean_state_failure_until_retry() 
     ep1.stage_resource_pack(3, &pack3, &arch).unwrap();
 
     // Part 2: Empty to_unmount where global verify_clean_state() fails must still record
-    // last_unmount_error so subsequent prune/stage fail closed until explicit retry succeeds.
+    // last_unmount_error so subsequent prune/stage fail closed until verification-only recovery
+    // (confirm_clean_state_recovery) succeeds without issuing spurious unmount_pack calls.
     let m2 = Rc::new(RefCell::new(MounterState {
         fail_verify_clean: true,
         ..Default::default()
@@ -4997,6 +5036,11 @@ fn prune_revoked_mounts_retains_global_verify_clean_state_failure_until_retry() 
         ep_empty.prune_revoked_mounts(),
         Err(Error::State(_))
     ));
+    assert!(matches!(
+        ep_empty.confirm_clean_state_recovery(),
+        Err(Error::State(_))
+    ));
+    assert!(ep_empty.pending_unmount_epochs().is_empty());
 
     m2.borrow_mut().fail_verify_clean = false;
     assert!(matches!(
@@ -5006,8 +5050,147 @@ fn prune_revoked_mounts_retains_global_verify_clean_state_failure_until_retry() 
     assert!(ep_empty.verify_clean_state().is_err());
     assert!(ep_empty.stage_resource_pack(3, &pack3, &arch).is_err());
 
-    ep_empty.retry_unmount_epoch(1).unwrap();
+    ep_empty.confirm_clean_state_recovery().unwrap();
+    assert_eq!(m2.borrow().unmount_calls, 0);
     assert!(ep_empty.verify_clean_state().is_ok());
     assert_eq!(ep_empty.prune_revoked_mounts().unwrap(), 0);
     ep_empty.stage_resource_pack(3, &pack3, &arch).unwrap();
+}
+
+#[test]
+fn retry_unmount_epoch_verifies_epoch_release_before_clearing_pending_and_transfers_recovery_scope()
+{
+    let limits = ResourceSemanticsLimits::default();
+    let lt1 = lifetime(1);
+    let lt2 = lifetime(2);
+    let raw = b"verify-epoch-unmount-pack";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    let (_h1, s1) = commit_step19_snapshot(1, lt1.clone());
+    let (_h2, s2) = commit_step19_snapshot(2, lt2.clone());
+    let mut sess_seed = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt1.clone(), limits),
+        mounted_endpoint(),
+    )
+    .unwrap();
+    sess_seed.bind_content_snapshot(s1.clone()).unwrap();
+    let t_seed = accept_push(
+        &mut sess_seed,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(98),
+            "https://cdn.example.org/veu-seed.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    let template = match sess_seed
+        .verify_and_apply_resource_pack(t_seed, &arch)
+        .unwrap()
+    {
+        ResourcePackApplyOutcome::Applied { pack, .. } => *pack,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+
+    let make_pack =
+        |id_byte: u8, epoch: u64, lt: &ContentLifetime, snap: &PublishedContentSnapshot| {
+            let mut p = template.clone();
+            p.id = pack_uuid(id_byte);
+            p.epoch = epoch;
+            p.lifetime = lt.clone();
+            p.content_publication_id = Some(snap.publication_id());
+            p.content_snapshot = Some(snap.clone());
+            p
+        };
+
+    let pack1 = make_pack(99, 1, &lt1, &s1);
+    let pack2 = make_pack(100, 2, &lt2, &s2);
+
+    // Part 1: CodeRabbit 4998716630 exact fault scenario — silent dirty unmount returning Ok(())
+    // while another epoch is pending must NOT remove the epoch's pending marker.
+    let m1 = Rc::new(RefCell::new(MounterState::default()));
+    let mut ep1 = ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+        state: m1.clone(),
+    }));
+    ep1.stage_resource_pack(1, &pack1, &arch).unwrap();
+    ep1.activate_resource_pack(1, pack1.id).unwrap();
+    ep1.stage_resource_pack(2, &pack2, &arch).unwrap();
+    ep1.activate_resource_pack(2, pack2.id).unwrap();
+
+    m1.borrow_mut().fail_unmount = true;
+    assert!(matches!(
+        ep1.pop_resource_pack(1, None),
+        Err(Error::State(_))
+    ));
+    assert!(matches!(
+        ep1.pop_resource_pack(2, None),
+        Err(Error::State(_))
+    ));
+    assert_eq!(ep1.pending_unmount_epochs(), &BTreeSet::from([1, 2]));
+    assert_eq!(m1.borrow().mounted.len(), 2);
+
+    m1.borrow_mut().fail_unmount = false;
+    m1.borrow_mut().leave_dirty_on_unmount = true;
+    assert!(matches!(ep1.retry_unmount_epoch(1), Err(Error::State(_))));
+    assert_eq!(ep1.pending_unmount_epochs(), &BTreeSet::from([1, 2]));
+    assert!(m1.borrow().mounted.contains_key(&pack1.id));
+    assert!(m1.borrow().mounted.contains_key(&pack2.id));
+
+    m1.borrow_mut().leave_dirty_on_unmount = false;
+    assert!(matches!(ep1.retry_unmount_epoch(2), Err(Error::State(_))));
+    assert_eq!(ep1.pending_unmount_epochs(), &BTreeSet::from([1]));
+    assert!(!m1.borrow().mounted.contains_key(&pack2.id));
+    assert!(m1.borrow().mounted.contains_key(&pack1.id));
+
+    ep1.retry_unmount_epoch(1).unwrap();
+    assert!(ep1.pending_unmount_epochs().is_empty());
+    assert!(m1.borrow().mounted.is_empty());
+    assert!(ep1.verify_clean_state().is_ok());
+
+    // Part 2: Active epoch 1 + pending epoch 2 with leave_dirty_on_unmount keeps epoch 2 pending
+    // and rejects confirm_clean_state_recovery().
+    let m2 = Rc::new(RefCell::new(MounterState::default()));
+    let mut ep2 = ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+        state: m2.clone(),
+    }));
+    ep2.stage_resource_pack(1, &pack1, &arch).unwrap();
+    ep2.activate_resource_pack(1, pack1.id).unwrap();
+    let lease1 = m2.borrow().mounted.get(&pack1.id).unwrap().2.clone();
+    assert!(lease1.is_live());
+    ep2.stage_resource_pack(2, &pack2, &arch).unwrap();
+    ep2.activate_resource_pack(2, pack2.id).unwrap();
+
+    m2.borrow_mut().fail_unmount = true;
+    assert!(matches!(
+        ep2.pop_resource_pack(2, None),
+        Err(Error::State(_))
+    ));
+    assert_eq!(ep2.pending_unmount_epochs(), &BTreeSet::from([2]));
+
+    m2.borrow_mut().fail_unmount = false;
+    m2.borrow_mut().leave_dirty_on_unmount = true;
+    assert!(matches!(ep2.retry_unmount_epoch(2), Err(Error::State(_))));
+    assert_eq!(ep2.pending_unmount_epochs(), &BTreeSet::from([2]));
+    assert!(matches!(
+        ep2.confirm_clean_state_recovery(),
+        Err(Error::State(_))
+    ));
+
+    // Part 3: into_asset_mounter_with_recovery revokes active leases and transfers the complete
+    // cleanup epoch set and sticky error so another recovery owner can clean and verify it.
+    let mut extracted = ep2.into_asset_mounter_with_recovery().unwrap();
+    assert!(!lease1.is_live());
+    assert_eq!(extracted.epochs_needing_cleanup, BTreeSet::from([1, 2]));
+    assert!(extracted.last_unmount_error.is_some());
+
+    m2.borrow_mut().leave_dirty_on_unmount = false;
+    for &epoch in &extracted.epochs_needing_cleanup {
+        extracted.mounter.unmount_pack(epoch, None).unwrap();
+        extracted.mounter.verify_epoch_unmounted(epoch).unwrap();
+    }
+    extracted.mounter.verify_clean_state().unwrap();
+    assert!(m2.borrow().mounted.is_empty());
 }

@@ -145,19 +145,25 @@ configuration/play resource packs on top of
     revocation as well as Step 24 unmount, rollback, or `Drop`); on
     rollback/pop/revoke it revokes the lease, calls
     `unmount_pack(...) -> Result<()>`, checks
-    `verify_pack_unmounted(epoch, pack_id)` for selective unmounts, and calls
+    `verify_pack_unmounted(epoch, pack_id)` for selective unmounts and
+    `verify_epoch_unmounted(epoch)` for every epoch-wide
+    `pop_resource_pack(epoch, None)` / `retry_unmount_epoch(epoch)` (even when
+    other epochs remain pending or active), and calls
     `verify_clean_state()` when no staged or active packs remain (and no other
     epochs have pending unmounts). Any failure is
     recorded on the endpoint (`pending_unmount_epochs` / `last_unmount_error`)
     and blocks further staging, activation (both datapack and resource pack),
     and clean handoff (even if the
-    mounter's own `verify_clean_state()` passes) until an explicit
-    `retry_unmount_epoch(...)` succeeds. `pending_unmount_epochs()` exposes
+    mounter's own `verify_clean_state()` passes) until explicit recovery
+    succeeds (`retry_unmount_epoch(...)` for unconfirmed epochs, or
+    `confirm_clean_state_recovery()` for targetless sticky clean-state failures).
+    `pending_unmount_epochs()` exposes
     epochs with unconfirmed teardowns; when multiple epochs failed teardown or
     other state remains active, `retry_unmount_epoch(epoch)` removes each
-    cleaned epoch without reinserting it and clears `last_unmount_error` only
-    once all pending epochs and local staged/active state are empty and
-    `mounter.verify_clean_state()` passes. `ResourceSemanticsConsumer::pop_resource_pack`
+    cleaned epoch only after `verify_epoch_unmounted(epoch)` passes (without
+    reinserting it) and clears `last_unmount_error` only once all pending epochs
+    and local staged/active state are empty and `mounter.verify_clean_state()`
+    passes. `ResourceSemanticsConsumer::pop_resource_pack`
     and `rollback_resource_pack` return `Result<()>`, so any unmount or
     clean-state failure during live pop or rollback immediately poisons the
     session, blocks further pack admission, and preserves the endpoint inside
@@ -178,8 +184,10 @@ configuration/play resource packs on top of
     checking `verify_clean_state()` whenever both pack maps are empty (even
     when no new revoked records were found), retaining any global
     `verify_clean_state()` failure in `last_unmount_error` (and any pruned
-    epochs in `pending_unmount_epochs`) until explicit `retry_unmount_epoch(...)`
-    succeeds.
+    epochs in `pending_unmount_epochs`). When no pending epochs or local state
+    remain, `confirm_clean_state_recovery()` re-verifies clean state without
+    calling `unmount_pack` and clears the sticky error once recovered (refusing
+    if any pending epoch or local state remains).
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
     validate registry wire-order integrity, reject already-revoked snapshots,
@@ -193,9 +201,12 @@ configuration/play resource packs on top of
     (with no lossy `From<ConsumerHandoffError<C>> for Error` conversion) so
     sole-owner hosts retain their consumer handle on admission failure,
     teardown failure, or dirty clean-state verification and can call
-    `ResourceSemanticsEndpoint::retry_unmount_epoch(...)`, borrow via
-    `asset_mounter()` / `asset_mounter_mut()`, or extract the mounter via
-    `into_asset_mounter()` for quarantine.
+    `ResourceSemanticsEndpoint::retry_unmount_epoch(...)`,
+    `confirm_clean_state_recovery()`, borrow via `asset_mounter()` /
+    `asset_mounter_mut()`, extract the mounter together with its full cleanup
+    scope (`epochs_needing_cleanup`, `last_unmount_error`) via
+    `into_asset_mounter_with_recovery()` (`ExtractedAssetMounter`) for transfer
+    to another recovery owner, or use `into_asset_mounter()` for quarantine.
 - **Content surface audit alignment (`src/recipes_tags.rs`)**:
   - Replaces `ContentSurfaceDisposition::DeferredToStep24` with
     `ImplementedInStep24` and promotes all 9 Step 24 wire packets
