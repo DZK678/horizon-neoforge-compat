@@ -41,4 +41,4 @@ This step adds opt-in launcher/runtime profile validation and lifecycle coordina
 ## Limits
 
 - Offline unit tests, patch/bridge checks, and scripted TCP tests only; **no live NeoForge 21.1.248 server was run**.
-- Production client still cannot join; steps 26–29 (`baseline-join`, `fixture-join`, `live-lifecycle`, `finish-proof`) remain ahead.
+- Production client still cannot join; steps 26–29 (`baseline-join`, `fixture-join`, `live-lifecycle`, `finish-proof`) remain ahead. Closed on verified hosted run `50815126506` (commit `24a8c444eeb23c92cd5c6e78b07d34b74177a1b0`; see `docs/validation-launcher-hosted.md`). Tracker moves to **86/100; CANNOT JOIN.**

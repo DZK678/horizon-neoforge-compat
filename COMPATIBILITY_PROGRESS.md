@@ -1,6 +1,6 @@
 # Compatibility layer completion tracker
 
-**Evidence-backed checklist completion: 84% (84/100 points).**
+**Evidence-backed checklist completion: 86% (86/100 points).**
 
 **Ready to begin individual mod rewrites: NO.**
 
@@ -17,8 +17,8 @@ Updated: 2026-12-21. Rubric: v1.
 
 ## Latest executed engine checkpoint
 
-- Tested source SHA: `50c6e7e91acd04410094e90898b140c5201a8e75`; distinct from newer tracking/docs commits.
-- [Successful hosted run](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50767358683); [retained selected-engine evidence](integration/hosted-50767358683-full-check.txt).
+- Tested source SHA: `24a8c444eeb23c92cd5c6e78b07d34b74177a1b0`; distinct from newer tracking/docs commits.
+- [Successful hosted run](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50815126506); [retained selected-engine evidence](integration/hosted-50815126506-full-check.txt).
 - See the exact checkpoint evidence for executed suites and counts. Retained bounded log tails are labelled as such, not complete artifacts. Selected engine suites are not all upstream tests; overlapping isolated tests are not additional coverage.
 - **Current runtime: CANNOT JOIN.** Production split routing, complete tasks, real semantic content publication, launcher/UI and live interoperability remain unproven. Default split/feature-flag opt-ins remain disabled; both finish refusals remain.
 
@@ -31,7 +31,7 @@ Updated: 2026-12-21. Rubric: v1.
 | Ordered production transport and split support | 20 / 20 | 100.0% |
 | Required configuration tasks and host behavior | 16 / 16 | 100.0% |
 | Atomic bidirectional semantic content compatibility | 24 / 24 | 100.0% |
-| Actual engine validation and usable integration | 6 / 8 | 75.0% |
+| Actual engine validation and usable integration | 8 / 8 | 100.0% |
 | Isolated live interoperability and completion proof | 0 / 10 | 0.0% |
 | Readiness to BEGIN separate mod rewrites | 0 / 4 | 0.0% |
 
@@ -100,13 +100,13 @@ Evidence checkpoint SHAs identify where the referenced record/source was reviewe
 | --- | ---: | --- | --- |
 | `engine-build` — Full patched actual-client and companion typecheck | 3 | complete | Full pinned actual client and wired companion typecheck; upstream locked graph unchanged except local dependency-free core. Evidence: [integration/hosted-46087704109-full-check.txt](integration/hosted-46087704109-full-check.txt) (checkpoint `fb0294b`) |
 | `engine-tests` — Selected actual-engine TCP and lifecycle regressions | 3 | complete | Recorded selected suites execute: 16 companion, 9 early, 14 protocol, 81 network-filter passed/3 ignored; not all upstream tests. Evidence: [integration/hosted-46087704109-full-check.txt](integration/hosted-46087704109-full-check.txt) (checkpoint `fb0294b`); [integration/hosted-46087704109-core.txt](integration/hosted-46087704109-core.txt) (checkpoint `fb0294b`) |
-| `launcher` — Usable opt-in launcher/runtime wiring | 2 | not started | Reproducible real entry-point/profile wiring with ownership and cleanup is exercised; not merely a standalone checker/patch. Preserve/renegotiate explicit profile on reconnect, transfer and reconfiguration; no vanilla fallback. Prerequisites: `owner`, `transport-runtime`, `task-order`. No completion evidence yet. |
+| `launcher` — Usable opt-in launcher/runtime wiring | 2 | complete | Reproducible real entry-point/profile wiring with ownership and cleanup is exercised; not merely a standalone checker/patch. Preserve/renegotiate explicit profile on reconnect, transfer and reconfiguration; no vanilla fallback. Prerequisites: `owner`, `transport-runtime`, `task-order`. Evidence: [docs/validation-launcher-hosted.md](docs/validation-launcher-hosted.md) (checkpoint `24a8c44`); [integration/hosted-50815126506-full-check.txt](integration/hosted-50815126506-full-check.txt) (checkpoint `24a8c44`); [integration/hosted-50815126506-companion-isolated.txt](integration/hosted-50815126506-companion-isolated.txt) (checkpoint `24a8c44`); [integration/hosted-50815126506-core.txt](integration/hosted-50815126506-core.txt) (checkpoint `24a8c44`); [src/launcher.rs](src/launcher.rs) (checkpoint `24a8c44`); [tests/launcher.rs](tests/launcher.rs) (checkpoint `24a8c44`); [integration/compat_bridge.rs](integration/compat_bridge.rs) (checkpoint `24a8c44`); [docs/LAUNCHER.md](docs/LAUNCHER.md) (checkpoint `24a8c44`) |
 
 ### Isolated live interoperability and completion proof
 
 | ID / deliverable | Points | Status | Acceptance / retained evidence |
 | --- | ---: | --- | --- |
-| `baseline-join` — Isolated exact NeoForge baseline join | 3 | blocked | Only after all prerequisites: exact 21.1.248 isolated server completes real configuration and representative play with retained sanitized logs and exact versions. Prerequisites: `task-order`, `java-split`, `diagnostics`, `items`, `blocks`, `entities`, `recipes-tags`, `resource-semantics`, `launcher`. No completion evidence yet. |
+| `baseline-join` — Isolated exact NeoForge baseline join | 3 | not started | Only after all prerequisites: exact 21.1.248 isolated server completes real configuration and representative play with retained sanitized logs and exact versions. Prerequisites: `task-order`, `java-split`, `diagnostics`, `items`, `blocks`, `entities`, `recipes-tags`, `resource-semantics`, `launcher`. No completion evidence yet. |
 | `fixture-join` — Minimal fixture-mod join and content round trips | 3 | blocked | Small licensed fixture exercises required payloads/tasks and semantic content in both directions on isolated server; no production-first testing. Prerequisites: `baseline-join`. No completion evidence yet. |
 | `live-lifecycle` — Real disconnect, failure and reconnect matrix | 2 | blocked | Timeout, malformed/unsupported/mismatch, mid-write failure and clean reconnect produce terminal cleanup and no stale state; compression/encryption covered. Prerequisites: `baseline-join`. No completion evidence yet. |
 | `finish-proof` — Reviewed completion gate and end-to-end repeatability | 2 | blocked | Review both finish refusals only after actual complete prerequisites; replace with proven gating, rerun regressions and live matrix on exact final source SHA. No unconditional unlock. Prerequisites: `fixture-join`, `live-lifecycle`. No completion evidence yet. |
@@ -133,6 +133,8 @@ Read [GOAL.md](GOAL.md) first. It replaces "implement `owner` next" and the olde
 5. Before reporting 100%, review ALL acceptance criteria and final exact-source runtime/live evidence. This file never grants Loader authority or toggles a finish gate.
 
 ## Change ledger
+
+- 2026-12-21, rubric v1: `launcher` (2) moves to complete after verifying successful exact-source hosted run 50815126506 (`24a8c444eeb23c92cd5c6e78b07d34b74177a1b0`, PR #41 merge of `feat/step25-launcher`, artifact digest verified against GitHub: `sha256:0705c1f311d573d8690446f4043a66e694e1a9390c67676dc9256e2ea14718ab`). Both jobs (`companion-preflight` 24s, `full-integration` 17m24s) and all core/full-integration suites passed (`src/lib.rs` 8/8, `tests/launcher.rs` 17/17, `tests/cli.rs` 4/4, `tests/recipes_tags.rs` 63/63, `tests/resource_semantics.rs` 40/40, `tests/items.rs` 18/18, `tests/blocks.rs` 22/22, `tests/entities.rs` 15/15, `tests/content_transaction.rs` 20/20, `tests/task_order.rs` 30/30, `tests/host_flags.rs` 14/14, `tests/feature_flags.rs` 12/12, `tests/feature_flags_loader.rs` 13/13, `tests/config_files.rs` 14/14, `tests/data_maps.rs` 11/11, `tests/extensible_enums*.rs` 48/48, `tests/registry_sync.rs` 23/23, `tests/stock_configuration.rs` 14/14, `tests/split.rs` 40/40, `tests/negotiation.rs` 12/12, and `tests/loader.rs` 17/17 in both debug and release; `43` isolated companion / `37` bridge / `17` early-config / `73` ordered-owner [2 live ignored] / `7` launcher-runtime / `11` reconnect / `81` network-filter [3 ignored] / `25` protocol-framing / `8` command-tree / `4` attribute tests; `19` patch structure tests; 41 Python integration tests). `Actual engine validation and usable integration` reaches 8/8 (100.0%) and unblocks `baseline-join` to `not_started`. **84% → 86% complete.** No production finish gate removed, default split/flag/enum/transfer opt-outs remain disabled, and no Minecraft server started. Next: GOAL Step 26 (`baseline-join`, Server. Strong. Alone.).
 
 - 2026-12-21, rubric v1: `recipes-tags` (4) and `resource-semantics` (2) move to complete after verifying successful exact-source hosted run 50767358683 (`50c6e7e91acd04410094e90898b140c5201a8e75`, PR #40 merge of `feat/step24-resource-semantics`, containing Step 23 PR #34 `feat/step23-recipes-tags` merge `4bad208e`, PR #35 `fix/audit-review-issues` merge `c6916407`, and PR #39 `fix/step23-followup-issues-37-38` merge `621a1bf7`, artifact digest verified against GitHub: `sha256:901e57ec2c1c384eb58201e2ebfad21145aba6acc83ee31ffb1ef44cf8468edd`). Both jobs (`companion-preflight` 19s, `full-integration` 13m36s) and all core/full-integration suites passed (`src/lib.rs` 8/8, `tests/recipes_tags.rs` 63/63, `tests/resource_semantics.rs` 40/40, `tests/items.rs` 18/18, `tests/blocks.rs` 22/22, `tests/entities.rs` 15/15, `tests/content_transaction.rs` 20/20, `tests/task_order.rs` 30/30, `tests/host_flags.rs` 14/14, `tests/feature_flags.rs` 12/12, `tests/feature_flags_loader.rs` 13/13, `tests/config_files.rs` 14/14, `tests/data_maps.rs` 11/11, `tests/extensible_enums*.rs` 48/48, `tests/registry_sync.rs` 23/23, `tests/stock_configuration.rs` 14/14, `tests/split.rs` 40/40, `tests/negotiation.rs` 12/12, and `tests/loader.rs` 17/17 in both debug and release; `37` isolated companion / `32` bridge / `13` early-config / `73` ordered-owner [2 live ignored] / `81` network-filter [3 ignored] / `25` protocol-framing / `8` command-tree / `4` attribute tests; `18` patch structure tests; 41 Python integration tests). `Atomic bidirectional semantic content compatibility` reaches 24/24 (100.0%); `baseline-join` remains `blocked` pending `launcher`. **78% → 84% complete.** No production finish gate removed, default split/flag/enum opt-outs remain disabled, and no Minecraft server started. Next: GOAL Step 25 (`launcher`, Alone).
 

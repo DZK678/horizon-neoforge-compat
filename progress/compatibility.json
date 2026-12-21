@@ -9,9 +9,9 @@
     "horizon": "ae632edf48f6cae3ba52a5c81523ec712488c9cc"
   },
   "last_engine_validation": {
-    "tested_sha": "50c6e7e91acd04410094e90898b140c5201a8e75",
-    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50767358683",
-    "retained_evidence": "integration/hosted-50767358683-full-check.txt"
+    "tested_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0",
+    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50815126506",
+    "retained_evidence": "integration/hosted-50815126506-full-check.txt"
   },
   "sections": [
     {
@@ -921,9 +921,42 @@
           "id": "launcher",
           "title": "Usable opt-in launcher/runtime wiring",
           "weight": 2,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Reproducible real entry-point/profile wiring with ownership and cleanup is exercised; not merely a standalone checker/patch. Preserve/renegotiate explicit profile on reconnect, transfer and reconfiguration; no vanilla fallback.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-launcher-hosted.md",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "integration/hosted-50815126506-full-check.txt",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "integration/hosted-50815126506-companion-isolated.txt",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "integration/hosted-50815126506-core.txt",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "src/launcher.rs",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "tests/launcher.rs",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "integration/compat_bridge.rs",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "docs/LAUNCHER.md",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            }
+          ],
           "depends_on": [
             "owner",
             "transport-runtime",
@@ -940,7 +973,7 @@
           "id": "baseline-join",
           "title": "Isolated exact NeoForge baseline join",
           "weight": 3,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Only after all prerequisites: exact 21.1.248 isolated server completes real configuration and representative play with retained sanitized logs and exact versions.",
           "evidence": [],
           "depends_on": [

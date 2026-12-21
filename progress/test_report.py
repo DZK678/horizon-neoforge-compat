@@ -23,8 +23,8 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, message):
             report.validate(self.data)
 
-    def test_baseline_valid_and_eighty_four_percent(self):
-        self.assertEqual(report.score(report.validate(self.data)), 84)
+    def test_baseline_valid_and_eighty_six_percent(self):
+        self.assertEqual(report.score(report.validate(self.data)), 86)
 
     def test_non_object_metadata_root_refuses(self):
         for value in (None, [], 'metadata'):
@@ -59,7 +59,7 @@ class ReportTests(unittest.TestCase):
         for status in ('blocked', 'in_progress', 'not_started'):
             changed = copy.deepcopy(tasks)
             changed['owner']['status'] = status
-            self.assertEqual(report.score(changed), 80)
+            self.assertEqual(report.score(changed), 82)
 
     def test_weights_must_total_one_hundred(self):
         self.task('pins')['weight'] += 1
@@ -126,11 +126,11 @@ class ReportTests(unittest.TestCase):
         self.rejects('invalid dependencies')
 
     def test_cycle_refuses(self):
-        self.task('launcher')['depends_on'] = ['baseline-join']
+        self.task('baseline-join')['depends_on'] = ['fixture-join']
         self.rejects('dependency cycle')
 
     def test_complete_cannot_depend_on_incomplete(self):
-        self.task('engine-build')['depends_on'] = ['launcher']
+        self.task('engine-build')['depends_on'] = ['baseline-join']
         self.rejects('incomplete prerequisite')
 
     def test_required_gate_cannot_disappear(self):
@@ -152,7 +152,7 @@ class ReportTests(unittest.TestCase):
     def test_report_is_deterministic_and_contains_no_ready_claim(self):
         first = report.render(self.data)
         self.assertEqual(first, report.render(self.data))
-        self.assertIn('84% (84/100 points)', first)
+        self.assertIn('86% (86/100 points)', first)
         self.assertIn('mod rewrites: NO', first)
         self.assertIn('CANNOT JOIN', first)
         self.assertIn('both finish refusals remain', first)
