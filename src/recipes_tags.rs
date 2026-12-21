@@ -534,8 +534,8 @@ pub enum ContentSurfaceDisposition {
     ImplementedInStep22,
     /// Implemented bidirectionally in Step 23 (`src/recipes_tags.rs`).
     ImplementedInStep23,
-    /// Deferred to Step 24 (`resource-semantics`); refused before finish until Step 24 lands.
-    DeferredToStep24,
+    /// Implemented in Step 24 (`src/resource_semantics.rs`).
+    ImplementedInStep24,
     /// Explicitly rejected fail-closed before finish; cannot be overridden via
     /// [`ContentSurfaceGate::certify_custom`] (no raw passthrough and no vanilla fallback).
     ExplicitlyRejectedBeforeFinish,
@@ -543,7 +543,7 @@ pub enum ContentSurfaceDisposition {
 
 impl ContentSurfaceDisposition {
     /// Returns `true` if this disposition represents an implemented content path
-    /// across Steps 20–23.
+    /// across Steps 20–24.
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
@@ -551,6 +551,7 @@ impl ContentSurfaceDisposition {
                 | Self::ImplementedInStep21
                 | Self::ImplementedInStep22
                 | Self::ImplementedInStep23
+                | Self::ImplementedInStep24
         )
     }
 }
@@ -1075,16 +1076,72 @@ pub const CONTENT_SURFACE_AUDIT: &[ContentSurfaceEntry] = &[
         phase: Phase::Configuration,
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Packet,
-        disposition: ContentSurfaceDisposition::DeferredToStep24,
-        rationale: "Known-pack semantic parity is Step 24 (resource-semantics); never claim by hash/name alone",
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Inbound SelectKnownPacksPacket validated against host-certified semantic inventory",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:select_known_packs",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Outbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Outbound SelectKnownPacksPacket claims only host-certified subset with satisfied dependencies",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:registry_data",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Inbound RegistryDataPacket resolves omitted entries strictly from claimed certified known packs",
     },
     ContentSurfaceEntry {
         id: "minecraft:resource_pack_push",
         phase: Phase::Configuration,
         direction: PacketDirection::Inbound,
         category: ContentSurfaceCategory::Packet,
-        disposition: ContentSurfaceDisposition::DeferredToStep24,
-        rationale: "Resource-pack semantic parity is Step 24 (resource-semantics)",
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Configuration ResourcePackPushPacket enforces URL/hash hygiene and full semantic verification",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:resource_pack_push",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Play ResourcePackPushPacket enforces URL/hash hygiene and full semantic verification",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:resource_pack_pop",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Configuration ResourcePackPopPacket removes pending/active packs with Discarded responses",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:resource_pack_pop",
+        phase: Phase::Play,
+        direction: PacketDirection::Inbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Play ResourcePackPopPacket removes pending/active packs with Discarded responses",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:resource_pack",
+        phase: Phase::Configuration,
+        direction: PacketDirection::Outbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Configuration ResourcePackResponsePacket emits accurate terminal and progress actions",
+    },
+    ContentSurfaceEntry {
+        id: "minecraft:resource_pack",
+        phase: Phase::Play,
+        direction: PacketDirection::Outbound,
+        category: ContentSurfaceCategory::Packet,
+        disposition: ContentSurfaceDisposition::ImplementedInStep24,
+        rationale: "Play ResourcePackResponsePacket emits accurate terminal and progress actions",
     },
     // --- Explicitly Rejected Before Finish ---
     ContentSurfaceEntry {
@@ -1413,7 +1470,7 @@ impl SurfaceRequirement {
 
 /// Machine-checked pre-finish audit gate over [`CONTENT_SURFACE_AUDIT`].
 ///
-/// Ensures that no unaudited, Step-24-deferred, or explicitly rejected content-bearing
+/// Ensures that no unaudited or explicitly rejected content-bearing
 /// packet, registry, serializer, or custom payload can slip past configuration finish.
 #[derive(Debug, Default, Clone)]
 pub struct ContentSurfaceGate {
@@ -1428,15 +1485,15 @@ impl ContentSurfaceGate {
     /// Certify an explicitly host-implemented custom surface requirement scoped to its
     /// exact `(id, phase, direction, category)` tuple.
     ///
-    /// Rejects any attempt to shadow an `ExplicitlyRejectedBeforeFinish` or
-    /// `DeferredToStep24` built-in entry. Certifying a custom ID for one phase/direction/
-    /// category (e.g., Play `RecipeSerializer`) never waives another surface (e.g.,
-    /// Configuration `CustomPayload`) with the same ID.
+    /// Rejects any attempt to shadow an `ExplicitlyRejectedBeforeFinish` built-in
+    /// entry. Certifying a custom ID for one phase/direction/category (e.g., Play
+    /// `RecipeSerializer`) never waives another surface (e.g., Configuration
+    /// `CustomPayload`) with the same ID.
     pub fn certify_custom(&mut self, req: SurfaceRequirement) -> Result<()> {
         if let Some(entry) = Self::lookup(req.id.as_str(), req.phase, req.direction, req.category) {
             if !entry.disposition.is_implemented() {
                 return Err(Error::Invalid(
-                    "cannot certify an explicitly rejected or deferred built-in surface entry",
+                    "cannot certify an explicitly rejected built-in surface entry",
                 ));
             }
         }
@@ -1457,6 +1514,7 @@ impl ContentSurfaceGate {
         let mut has_step21 = false;
         let mut has_step22 = false;
         let mut has_step23 = false;
+        let mut has_step24 = false;
         let mut has_rejected = false;
         for entry in CONTENT_SURFACE_AUDIT {
             let parsed = Id::parse(entry.id)?;
@@ -1475,11 +1533,11 @@ impl ContentSurfaceGate {
                 ContentSurfaceDisposition::ImplementedInStep21 => has_step21 = true,
                 ContentSurfaceDisposition::ImplementedInStep22 => has_step22 = true,
                 ContentSurfaceDisposition::ImplementedInStep23 => has_step23 = true,
+                ContentSurfaceDisposition::ImplementedInStep24 => has_step24 = true,
                 ContentSurfaceDisposition::ExplicitlyRejectedBeforeFinish => has_rejected = true,
-                ContentSurfaceDisposition::DeferredToStep24 => {}
             }
         }
-        if !(has_step20 && has_step21 && has_step22 && has_step23 && has_rejected) {
+        if !(has_step20 && has_step21 && has_step22 && has_step23 && has_step24 && has_rejected) {
             return Err(Error::Invalid("incomplete content surface audit coverage"));
         }
         Ok(())
@@ -2240,7 +2298,7 @@ struct DecodedRecipeOrigin {
 /// Minimal FIPS 180-4 SHA-256 `Hasher` used to fingerprint `RecipeHolder` slices
 /// without holding duplicate `Vec<RecipeHolder>` clones in memory.
 #[derive(Clone)]
-struct Sha256Hasher {
+pub(crate) struct Sha256Hasher {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
@@ -2261,7 +2319,7 @@ impl Sha256Hasher {
         0xc67178f2,
     ];
 
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             state: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
@@ -2317,7 +2375,7 @@ impl Sha256Hasher {
         state[7] = state[7].wrapping_add(h);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -2341,7 +2399,7 @@ impl Sha256Hasher {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.update(&[0x80]);
         if self.buf_len > 56 {

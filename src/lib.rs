@@ -19,6 +19,7 @@ pub mod plug;
 pub mod recipes_tags;
 pub mod registry;
 pub mod registry_sync;
+pub mod resource_semantics;
 pub mod session;
 pub mod setup_failure;
 pub mod split;

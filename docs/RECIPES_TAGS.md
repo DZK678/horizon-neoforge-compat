@@ -16,7 +16,7 @@ tags, menus, and remaining content-bearing play packets on top of
     packet, registry, serializer, and custom-payload surface across
     `Phase::Configuration` and `Phase::Play` into explicit dispositions:
     `ImplementedInStep20`, `ImplementedInStep21`, `ImplementedInStep22`,
-    `ImplementedInStep23`, `DeferredToStep24`, and
+    `ImplementedInStep23`, `ImplementedInStep24`, and
     `ExplicitlyRejectedBeforeFinish`.
   - Covers Step 20 auxiliary registries (`minecraft:enchantment`,
     `minecraft:potion`, `minecraft:trim_material`, `minecraft:trim_pattern`,
@@ -42,8 +42,7 @@ tags, menus, and remaining content-bearing play packets on top of
     `minecraft:set_objective`, `minecraft:set_score`) as
     `ExplicitlyRejectedBeforeFinish`.
   - `ContentSurfaceGate::verify_before_finish` enforces fail-closed refusal
-    against any unaudited, Step-24-deferred (`minecraft:select_known_packs`,
-    `minecraft:resource_pack_push`), or explicitly rejected surface item
+    against any unaudited or explicitly rejected surface item
     (`minecraft:update_advancements`, `minecraft:commands`,
     `minecraft:command_argument_type`, `minecraft:level_event`,
     `minecraft:villager_profession`, `minecraft:villager_type`,
@@ -179,8 +178,10 @@ and cross-registry isolation across the shared content-transaction substrate:
   `src/items.rs`, `src/blocks.rs`, `src/entities.rs`, `src/codec.rs`,
   `src/lib.rs`, `tests/recipes_tags.rs`, `tests/content_transaction.rs`,
   `tests/items.rs`, `docs/RECIPES_TAGS.md`, and `SHA256SUMS`.
-- Does **not** implement resource/datapack semantic parity (`GOAL.md` step 24,
-  `resource-semantics`) or launcher/join work (`GOAL.md` steps 25–30).
+- Resource/datapack semantic parity (`GOAL.md` step 24, `resource-semantics`) is
+  implemented separately in [`src/resource_semantics.rs`](../src/resource_semantics.rs)
+  (and documented in [`docs/RESOURCE_SEMANTICS.md`](RESOURCE_SEMANTICS.md));
+  this module does **not** implement launcher/join work (`GOAL.md` steps 25–30).
 - Both production finish refusals (`Loader::finish_configuration`,
   `ConfigurationTaskRunner::finish_configuration`, and the Horizon engine
   latch) and all default opt-outs remain completely unchanged. Offline

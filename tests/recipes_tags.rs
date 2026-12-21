@@ -620,22 +620,68 @@ fn content_surface_audit_invariants_and_pre_finish_gate() {
     gate.verify_before_finish(&ok_reqs)
         .expect("implemented Steps 20-23 items pass");
 
-    // Step 24 deferred items are rejected before finish.
-    let deferred = vec![SurfaceRequirement::new(
-        "minecraft:select_known_packs",
-        Phase::Configuration,
-        PacketDirection::Inbound,
-        ContentSurfaceCategory::Packet,
-    )
-    .unwrap()];
-    assert!(matches!(
-        gate.verify_before_finish(&deferred),
-        Err(Error::UnsupportedTask(_))
-    ));
-    assert!(matches!(
-        gate.certify_custom(deferred[0].clone()),
-        Err(Error::Invalid(_))
-    ));
+    // Step 24 resource & datapack surface items are now implemented and pass before finish.
+    let step24_reqs = [
+        (
+            "minecraft:select_known_packs",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+        ),
+        (
+            "minecraft:select_known_packs",
+            Phase::Configuration,
+            PacketDirection::Outbound,
+        ),
+        (
+            "minecraft:registry_data",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+        ),
+        (
+            "minecraft:resource_pack_push",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+        ),
+        (
+            "minecraft:resource_pack_push",
+            Phase::Play,
+            PacketDirection::Inbound,
+        ),
+        (
+            "minecraft:resource_pack_pop",
+            Phase::Configuration,
+            PacketDirection::Inbound,
+        ),
+        (
+            "minecraft:resource_pack_pop",
+            Phase::Play,
+            PacketDirection::Inbound,
+        ),
+        (
+            "minecraft:resource_pack",
+            Phase::Configuration,
+            PacketDirection::Outbound,
+        ),
+        (
+            "minecraft:resource_pack",
+            Phase::Play,
+            PacketDirection::Outbound,
+        ),
+    ];
+    for (id_str, phase, dir) in step24_reqs {
+        let entry = ContentSurfaceGate::lookup(id_str, phase, dir, ContentSurfaceCategory::Packet)
+            .expect("step 24 entry audited");
+        assert_eq!(
+            entry.disposition,
+            ContentSurfaceDisposition::ImplementedInStep24,
+            "unexpected disposition for {id_str}"
+        );
+        let req = vec![
+            SurfaceRequirement::new(id_str, phase, dir, ContentSurfaceCategory::Packet).unwrap(),
+        ];
+        gate.verify_before_finish(&req)
+            .expect("implemented Step 24 item passes");
+    }
     assert_eq!(
         NEOFORGE_OPEN_SCREEN_CHANNEL,
         "neoforge:advanced_open_screen"
