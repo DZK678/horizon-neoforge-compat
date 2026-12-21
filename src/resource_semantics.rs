@@ -2014,8 +2014,8 @@ pub trait ResourceSemanticsConsumer {
         archive: &ResourcePackArchive,
     ) -> Result<()>;
     fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()>;
-    fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]);
-    fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>);
+    fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()>;
+    fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()>;
 
     fn revoke_epoch(&mut self, epoch: u64);
     fn verify_clean_state(&self) -> Result<()>;
@@ -2098,7 +2098,9 @@ impl MountedPackLease {
 /// only after `activate_resource_pack` commits the pack as active; revocation
 /// of the bound Step 19 snapshot or Step 24 unmount, rollback, or drop reverts
 /// it immediately. Unmount hooks MUST NOT panic (they run during rollback,
-/// revocation, and drop).
+/// revocation, and drop) and MUST return `Err(_)` whenever the backend fails to
+/// release the mount so the live session poisons immediately instead of
+/// admitting further packs.
 pub trait ResourcePackAssetMounter {
     fn mount_verified_pack(
         &mut self,
@@ -2107,7 +2109,7 @@ pub trait ResourcePackAssetMounter {
         archive: &ResourcePackArchive,
         lease: MountedPackLease,
     ) -> Result<()>;
-    fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>);
+    fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()>;
     fn verify_clean_state(&self) -> Result<()>;
 }
 
@@ -2246,14 +2248,28 @@ impl ResourceSemanticsEndpoint {
     /// Retry epoch teardown/unmount and verify the endpoint and mounter are
     /// clean afterward.
     pub fn retry_unmount_epoch(&mut self, epoch: u64) -> Result<()> {
-        self.revoke_epoch(epoch);
+        if self
+            .staged_datapack
+            .as_ref()
+            .is_some_and(|s| s.epoch == epoch)
+        {
+            self.staged_datapack = None;
+        }
+        if self
+            .active_datapack
+            .as_ref()
+            .is_some_and(|s| s.epoch == epoch)
+        {
+            self.active_datapack = None;
+        }
+        self.pop_resource_pack(epoch, None)?;
         self.verify_clean_state()
     }
 
     /// Eagerly remove and unmount any staged or active state bound to a
     /// revoked Step 19 [`PublishedContentSnapshot`]. Returns the number of
-    /// distinct resource packs pruned.
-    pub fn prune_revoked_mounts(&mut self) -> usize {
+    /// distinct resource packs pruned, or the first unmount/clean-state error.
+    pub fn prune_revoked_mounts(&mut self) -> Result<usize> {
         if self.staged_datapack.as_ref().is_some_and(|s| {
             s.content_snapshot
                 .as_ref()
@@ -2285,6 +2301,7 @@ impl ResourceSemanticsEndpoint {
                 to_unmount.insert((p.epoch, *id));
             }
         }
+        let mut first_err: Option<Error> = None;
         for &(epoch, pack_id) in &to_unmount {
             if self
                 .staged_packs
@@ -2303,10 +2320,22 @@ impl ResourceSemanticsEndpoint {
                 }
             }
             if let Some(mounter) = self.mounter.as_mut() {
-                mounter.unmount_pack(epoch, Some(pack_id));
+                if let Err(err) = mounter.unmount_pack(epoch, Some(pack_id)) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
         }
-        to_unmount.len()
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        if !to_unmount.is_empty() && self.staged_packs.is_empty() && self.active_packs.is_empty() {
+            if let Some(mounter) = self.mounter.as_ref() {
+                mounter.verify_clean_state()?;
+            }
+        }
+        Ok(to_unmount.len())
     }
 
     /// Return the active datapack state only if `(epoch, lifetime)` matches and
@@ -2561,7 +2590,7 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                 };
                 mounter.mount_verified_pack(epoch, p, archive, lease)?;
                 if !p.is_valid_for(epoch, &p.lifetime) {
-                    mounter.unmount_pack(epoch, Some(pack_id));
+                    let _ = mounter.unmount_pack(epoch, Some(pack_id));
                     return Err(Error::State(
                         "staged resource pack content snapshot was revoked during mount",
                     ));
@@ -2580,7 +2609,7 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         Ok(())
     }
 
-    fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) {
+    fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
         if self
             .staged_packs
             .get(&pack_id)
@@ -2598,11 +2627,15 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
             }
         }
         if let Some(mounter) = self.mounter.as_mut() {
-            mounter.unmount_pack(epoch, Some(pack_id));
+            mounter.unmount_pack(epoch, Some(pack_id))?;
+            if self.staged_packs.is_empty() && self.active_packs.is_empty() {
+                mounter.verify_clean_state()?;
+            }
         }
+        Ok(())
     }
 
-    fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+    fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()> {
         match pack_id {
             Some(id) => {
                 if self
@@ -2635,8 +2668,12 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
             }
         }
         if let Some(mounter) = self.mounter.as_mut() {
-            mounter.unmount_pack(epoch, pack_id);
+            mounter.unmount_pack(epoch, pack_id)?;
+            if self.staged_packs.is_empty() && self.active_packs.is_empty() {
+                mounter.verify_clean_state()?;
+            }
         }
+        Ok(())
     }
 
     fn revoke_epoch(&mut self, epoch: u64) {
@@ -2654,7 +2691,7 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         {
             self.active_datapack = None;
         }
-        self.pop_resource_pack(epoch, None);
+        let _ = self.pop_resource_pack(epoch, None);
     }
 
     fn verify_clean_state(&self) -> Result<()> {
@@ -2689,7 +2726,7 @@ impl Drop for ResourceSemanticsEndpoint {
         if let Some(mounter) = self.mounter.as_mut() {
             for epoch in epochs {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mounter.unmount_pack(epoch, None);
+                    let _ = mounter.unmount_pack(epoch, None);
                 }));
             }
         }
@@ -2952,12 +2989,16 @@ impl<C: ResourceSemanticsConsumer> Drop for ResourcePackCommitGuard<'_, C> {
             self.failure
                 .get_or_insert(Error::State("resource pack commit panicked"));
         }
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.consumer.rollback_resource_pack(epoch, pack_id);
-        }))
-        .is_err()
-        {
-            *self.revocation_failed = true;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.consumer.rollback_resource_pack(epoch, pack_id)
+        })) {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => {
+                *self.revocation_failed = true;
+                *self.session_state = ResourceSessionState::Failed;
+                self.failure
+                    .get_or_insert(Error::State("resource pack rollback failed"));
+            }
         }
         if panicking
             && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4386,7 +4427,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             }
         }
 
-        if let Some(consumer) = self.consumer.as_mut() {
+        let pop_res = if let Some(consumer) = self.consumer.as_mut() {
             let epoch = self.epoch;
             let mut guard = PopUnwindGuard {
                 consumer,
@@ -4401,8 +4442,15 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                 staged_registries: &mut self.staged_registries,
                 datapack_committed: &mut self.datapack_committed,
             };
-            guard.consumer.pop_resource_pack(epoch, pkt.id);
+            let res = guard.consumer.pop_resource_pack(epoch, pkt.id);
             guard.armed = false;
+            res
+        } else {
+            Ok(())
+        };
+        if let Err(err) = pop_res {
+            self.revocation_failed = true;
+            return Err(self.poison(err));
         }
 
         Ok(ResourcePackPopOutcome {

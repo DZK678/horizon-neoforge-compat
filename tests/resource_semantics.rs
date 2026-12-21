@@ -355,6 +355,7 @@ struct FaultFlags {
 #[derive(Default)]
 struct MounterState {
     fail_mount: bool,
+    fail_unmount: bool,
     leave_dirty_on_unmount: bool,
     unmount_calls: usize,
     mounted: BTreeMap<[u8; 16], (u64, Sha256Digest, MountedPackLease)>,
@@ -389,11 +390,14 @@ impl ResourcePackAssetMounter for RecordingAssetMounter {
         Ok(())
     }
 
-    fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+    fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()> {
         let mut st = self.state.borrow_mut();
         st.unmount_calls += 1;
+        if st.fail_unmount {
+            return Err(Error::State("recording asset mounter failed unmount"));
+        }
         if st.leave_dirty_on_unmount {
-            return;
+            return Ok(());
         }
         match pack_id {
             Some(id) => {
@@ -403,6 +407,7 @@ impl ResourcePackAssetMounter for RecordingAssetMounter {
             }
             None => st.mounted.retain(|_, (e, _, _)| *e != epoch),
         }
+        Ok(())
     }
 
     fn verify_clean_state(&self) -> Result<()> {
@@ -505,7 +510,7 @@ impl ResourceSemanticsConsumer for FaultConsumer {
         res
     }
 
-    fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) {
+    fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
         let should_panic = {
             let mut f = self.flags.borrow_mut();
             f.rp_rollbacks.push((epoch, pack_id));
@@ -514,14 +519,14 @@ impl ResourceSemanticsConsumer for FaultConsumer {
         if should_panic {
             panic!("injected rp rollback panic");
         }
-        self.inner.rollback_resource_pack(epoch, pack_id);
+        self.inner.rollback_resource_pack(epoch, pack_id)
     }
 
-    fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+    fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()> {
         if self.flags.borrow().panic_rp_pop {
             panic!("injected rp pop panic");
         }
-        self.inner.pop_resource_pack(epoch, pack_id);
+        self.inner.pop_resource_pack(epoch, pack_id)
     }
 
     fn revoke_epoch(&mut self, epoch: u64) {
@@ -3966,7 +3971,7 @@ fn mounted_pack_lease_revokes_immediately_on_step19_revocation_and_prunes() {
     assert!(lease2.is_live());
     host2.rotate_lifetime(lifetime(2));
     assert!(!lease2.is_live());
-    assert_eq!(ep2.prune_revoked_mounts(), 1);
+    assert_eq!(ep2.prune_revoked_mounts().unwrap(), 1);
     assert!(m2.borrow().mounted.is_empty());
     assert!(ep2.verify_clean_state().is_ok());
 
@@ -4011,10 +4016,10 @@ fn failed_into_consumer_handoff_preserves_sole_owner_endpoint_for_retry_and_quar
             Ok(())
         }
 
-        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()> {
             if self.fail_unmounts_remaining > 0 {
                 self.fail_unmounts_remaining -= 1;
-                return;
+                return Err(Error::State("sole-owner mounter failed unmount"));
             }
             match pack_id {
                 Some(id) => {
@@ -4024,6 +4029,7 @@ fn failed_into_consumer_handoff_preserves_sole_owner_endpoint_for_retry_and_quar
                 }
                 None => self.mounted.retain(|_, (e, _)| *e != epoch),
             }
+            Ok(())
         }
 
         fn verify_clean_state(&self) -> Result<()> {
@@ -4223,7 +4229,7 @@ fn mounted_pack_lease_stays_non_live_until_mount_commits() {
             Ok(())
         }
 
-        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()> {
             match pack_id {
                 Some(id) => {
                     if self.mounted.get(&id).map(|(e, _)| *e) == Some(epoch) {
@@ -4232,6 +4238,7 @@ fn mounted_pack_lease_stays_non_live_until_mount_commits() {
                 }
                 None => self.mounted.retain(|_, (e, _)| *e != epoch),
             }
+            Ok(())
         }
 
         fn verify_clean_state(&self) -> Result<()> {
@@ -4256,8 +4263,8 @@ fn mounted_pack_lease_stays_non_live_until_mount_commits() {
                 .borrow_mut()
                 .mount_verified_pack(epoch, pack, archive, lease)
         }
-        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
-            self.0.borrow_mut().unmount_pack(epoch, pack_id);
+        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) -> Result<()> {
+            self.0.borrow_mut().unmount_pack(epoch, pack_id)
         }
         fn verify_clean_state(&self) -> Result<()> {
             self.0.borrow().verify_clean_state()
@@ -4382,4 +4389,221 @@ fn mounted_pack_lease_stays_non_live_until_mount_commits() {
     ));
     assert_eq!(obs3.borrow().live_during_callback, vec![false]);
     assert!(obs3.borrow().captured_leases[0].is_live());
+}
+
+#[test]
+fn failed_unmount_during_pop_or_rollback_poisons_live_session() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let raw = b"unmount-ack-pack";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    // 1. Explicit unmount_pack Err during selective pop while another pack remains active
+    //    poisons the session immediately, blocks further pushes, revokes the popped lease,
+    //    and preserves the dirty endpoint inside ConsumerHandoffError.
+    let (_h1, s1) = commit_step19_snapshot(1, lt.clone());
+    let m1 = Rc::new(RefCell::new(MounterState::default()));
+    let mut sess1 = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+            state: m1.clone(),
+        })),
+    )
+    .unwrap();
+    sess1.bind_content_snapshot(s1).unwrap();
+    let p1 = pack_uuid(71);
+    let p2 = pack_uuid(72);
+    let t1 = accept_push(
+        &mut sess1,
+        Phase::Play,
+        &push_wire(p1, "https://cdn.example.org/u1.zip", &sha1, false, None),
+    );
+    assert!(matches!(
+        sess1.verify_and_apply_resource_pack(t1, &arch).unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    let t2 = accept_push(
+        &mut sess1,
+        Phase::Play,
+        &push_wire(p2, "https://cdn.example.org/u2.zip", &sha1, false, None),
+    );
+    assert!(matches!(
+        sess1.verify_and_apply_resource_pack(t2, &arch).unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    let lease_p1 = m1.borrow().mounted.get(&p1).unwrap().2.clone();
+    assert!(lease_p1.is_live());
+
+    m1.borrow_mut().fail_unmount = true;
+    assert!(matches!(
+        sess1.handle_resource_pack_pop(Phase::Play, &pop_wire(Some(p1))),
+        Err(Error::State(_))
+    ));
+    assert_eq!(sess1.state(), ResourceSessionState::Failed);
+    assert!(!lease_p1.is_live());
+    assert!(sess1.verify_ready_for_play_evidence().is_err());
+    assert!(sess1
+        .handle_resource_pack_push(
+            Phase::Play,
+            &push_wire(
+                pack_uuid(73),
+                "https://cdn.example.org/u3.zip",
+                &sha1,
+                false,
+                None,
+            ),
+        )
+        .is_err());
+    let handoff1 = sess1
+        .into_consumer()
+        .expect_err("failed unmount must fail handoff");
+    assert!(handoff1.into_consumer().is_some());
+
+    // 2. Buggy mounter returning Ok(()) while still retaining the only mount is caught by
+    //    verify_clean_state() during pop, poisoning the session and blocking further pushes.
+    let (_h2, s2) = commit_step19_snapshot(1, lt.clone());
+    let m2 = Rc::new(RefCell::new(MounterState::default()));
+    let mut sess2 = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+            state: m2.clone(),
+        })),
+    )
+    .unwrap();
+    sess2.bind_content_snapshot(s2).unwrap();
+    let p_silent = pack_uuid(74);
+    let t_silent = accept_push(
+        &mut sess2,
+        Phase::Play,
+        &push_wire(
+            p_silent,
+            "https://cdn.example.org/u-silent.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        sess2
+            .verify_and_apply_resource_pack(t_silent, &arch)
+            .unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    m2.borrow_mut().leave_dirty_on_unmount = true;
+    assert!(matches!(
+        sess2.handle_resource_pack_pop(Phase::Play, &pop_wire(Some(p_silent))),
+        Err(Error::State(_))
+    ));
+    assert_eq!(sess2.state(), ResourceSessionState::Failed);
+    assert!(sess2
+        .handle_resource_pack_push(
+            Phase::Play,
+            &push_wire(
+                pack_uuid(75),
+                "https://cdn.example.org/u-after.zip",
+                &sha1,
+                false,
+                None,
+            ),
+        )
+        .is_err());
+    let handoff2 = sess2
+        .into_consumer()
+        .expect_err("silent dirty unmount must fail handoff");
+    assert!(handoff2.into_consumer().is_some());
+
+    // 3. Failed unmount during optional-pack mount rollback poisons the session immediately
+    //    instead of returning a recoverable optional rejection.
+    let (_h3, s3) = commit_step19_snapshot(1, lt.clone());
+    let m3 = Rc::new(RefCell::new(MounterState {
+        fail_mount: true,
+        fail_unmount: true,
+        ..Default::default()
+    }));
+    let mut sess3 = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+            state: m3,
+        })),
+    )
+    .unwrap();
+    sess3.bind_content_snapshot(s3).unwrap();
+    let t_rb = accept_push(
+        &mut sess3,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(76),
+            "https://cdn.example.org/u-rb.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        sess3.verify_and_apply_resource_pack(t_rb, &arch),
+        Err(Error::State(_))
+    ));
+    assert_eq!(sess3.state(), ResourceSessionState::Failed);
+    assert!(sess3
+        .handle_resource_pack_push(
+            Phase::Play,
+            &push_wire(
+                pack_uuid(77),
+                "https://cdn.example.org/u-rb2.zip",
+                &sha1,
+                false,
+                None,
+            ),
+        )
+        .is_err());
+    let handoff3 = sess3
+        .into_consumer()
+        .expect_err("failed rollback unmount must fail handoff");
+    assert!(handoff3.into_consumer().is_some());
+
+    // 4. Direct endpoint prune_revoked_mounts propagates unmount errors and retry recovers.
+    let (mut h4, s4) = commit_step19_snapshot(1, lt.clone());
+    let m4 = Rc::new(RefCell::new(MounterState::default()));
+    let mut ep4 = ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+        state: m4.clone(),
+    }));
+    let mut sess_seed = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt, limits),
+        mounted_endpoint(),
+    )
+    .unwrap();
+    sess_seed.bind_content_snapshot(s4.clone()).unwrap();
+    let t_seed = accept_push(
+        &mut sess_seed,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(78),
+            "https://cdn.example.org/u-seed.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    let mut pack4 = match sess_seed
+        .verify_and_apply_resource_pack(t_seed, &arch)
+        .unwrap()
+    {
+        ResourcePackApplyOutcome::Applied { pack, .. } => *pack,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    pack4.id = pack_uuid(79);
+    pack4.content_publication_id = Some(s4.publication_id());
+    pack4.content_snapshot = Some(s4);
+    ep4.stage_resource_pack(1, &pack4, &arch).unwrap();
+    ep4.activate_resource_pack(1, pack4.id).unwrap();
+    h4.rotate_lifetime(lifetime(2));
+    m4.borrow_mut().fail_unmount = true;
+    assert!(matches!(ep4.prune_revoked_mounts(), Err(Error::State(_))));
+    m4.borrow_mut().fail_unmount = false;
+    assert!(ep4.retry_unmount_epoch(1).is_ok());
 }

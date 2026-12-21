@@ -143,13 +143,19 @@ configuration/play resource packs on top of
     commits) so independent asset backends gate reads on `lease.is_live()` /
     `lease.is_live_for(...)` (immediately invalidating on Step 19 snapshot
     revocation as well as Step 24 unmount, rollback, or `Drop`); on
-    rollback/pop/revoke/`Drop` it revokes the lease and calls `unmount_pack`;
-    and `verify_clean_state` checks the mounter too. It retains each verified
-    archive alongside its descriptor and exposes `active_resource_pack_archive`.
+    rollback/pop/revoke/`Drop` it revokes the lease and calls
+    `unmount_pack(...) -> Result<()>`, and when no staged or active packs remain
+    it also calls `verify_clean_state()`. `ResourceSemanticsConsumer::pop_resource_pack`
+    and `rollback_resource_pack` also return `Result<()>`, so any unmount or
+    clean-state failure during live pop or rollback immediately poisons the
+    session, blocks further pack admission, and preserves the endpoint inside
+    `ConsumerHandoffError`. It retains each verified archive alongside its
+    descriptor and exposes `active_resource_pack_archive`.
   - `ResourceSemanticsSession::poll_snapshot_liveness()` eagerly poisons and
     unmounts/revokes the consumer when a bound Step 19 snapshot or content
     lifetime is revoked, and `ResourceSemanticsEndpoint::prune_revoked_mounts()`
-    removes and unmounts any endpoint state bound to a revoked snapshot.
+    returns `Result<usize>` after attempting unmount for every revoked pack and
+    checking `verify_clean_state()` once empty.
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
     validate registry wire-order integrity, reject already-revoked snapshots,
