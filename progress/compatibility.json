@@ -1021,9 +1021,18 @@
           "id": "live-lifecycle",
           "title": "Real disconnect, failure and reconnect matrix",
           "weight": 2,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Timeout, malformed/unsupported/mismatch, mid-write failure and clean reconnect produce terminal cleanup and no stale state; compression/encryption covered.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/validation-live-lifecycle.md",
+              "checkpoint_sha": "4a85c7df709cd6962ec63f4d5a9300ae617a49f1"
+            },
+            {
+              "path": "integration/live-lifecycle-21.1.248.txt",
+              "checkpoint_sha": "4a85c7df709cd6962ec63f4d5a9300ae617a49f1"
+            }
+          ],
           "depends_on": [
             "baseline-join"
           ]
@@ -1032,7 +1041,7 @@
           "id": "finish-proof",
           "title": "Reviewed completion gate and end-to-end repeatability",
           "weight": 2,
-          "status": "blocked",
+          "status": "not_started",
           "acceptance": "Review both finish refusals only after actual complete prerequisites; replace with proven gating, rerun regressions and live matrix on exact final source SHA. No unconditional unlock.",
           "evidence": [],
           "depends_on": [

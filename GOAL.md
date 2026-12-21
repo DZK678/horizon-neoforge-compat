@@ -3,8 +3,8 @@
 Read this before `NEXT_AGENT.md`, `AGENTS.md`, `README.md`, or `docs/HANDOFF.md`.
 Where those disagree with this file, this file wins. Older checkpoints are
 history. This file changes the goal only. It does not make the client able to
-join, and it awards no tracker points. **92/100. CANNOT JOIN.** Steps 12–27
-are done. Step 28 (`live-lifecycle`, Server, Alone) is next.
+join, and it awards no tracker points. **94/100. CANNOT JOIN.** Steps 12–28
+are done. Step 29 (`finish-proof`, Server, Alone) is next.
 
 ## What to build
 
@@ -46,8 +46,8 @@ Step 13 (Java split) is done. Fabric payloads through Sinytra
 and Simple Voice Chat's UDP voice path are outside this plug. Defer only
 custom `IConfigurationTask` handlers.
 
-92/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
-Steps 1–6 and 8–27 do not mean the rest is close. Do not add another no-point
+94/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
+Steps 1–6 and 8–28 do not mean the rest is close. Do not add another no-point
 owner regression, timer, or opted-out codec unless it is the current step.
 
 **Server rule.** A step marked **No server** is unit tests, a scripted peer,
@@ -131,8 +131,10 @@ other. Steps 9–12, 18, and 19 are done; the next **Alone** connection step is 
     **Server.** Production config + finish refusal, full-config `example_mod:echo`
     round trip, and bidirectional content round trip passed on isolated 21.1.248.
     Do not redo it.
-28. **`live-lifecycle` (2).** **Server. Strong. Alone.** After 26, not beside
-    27. Timeout, malformed, unsupported, mid-write failure, clean reconnect.
+28. **`live-lifecycle` (2).** Done (`docs/validation-live-lifecycle.md`).
+    **Server.** Timeout, malformed, unsupported/mismatch, mid-write failure,
+    and clean reconnect (with `network-compression-threshold=256` and TCP
+    compression×encryption matrix) passed on isolated 21.1.248. Do not redo it.
 29. **`finish-proof` (2).** **Server. Strong. Alone.** After 27 and 28.
     Only here may the remaining production finish refusal be removed, then
     rerun 26–28 on that exact source. Still 21.1.248 only.

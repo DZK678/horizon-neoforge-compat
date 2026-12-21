@@ -4890,7 +4890,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner_tests.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,9775 @@
+@@ -0,0 +1,10617 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -12203,6 +12203,848 @@ new file mode 100644
 +                reason.contains("horizon loopback echo ok"),
 +                "expected echo ok disconnect, got: {reason:?}"
 +            );
++        }
++
++        /// Helper: write a single varint-length-prefixed uncompressed-under-threshold
++        /// packet (data_length = 0) for a server with compression enabled.
++        fn write_compressed_under_threshold_frame(
++            stream: &mut std::net::TcpStream,
++            packet_id: i32,
++            body: &[u8],
++        ) -> std::io::Result<()> {
++            use std::io::Write;
++            let mut inner = Vec::new();
++            inner.push(0u8); // data_length = 0 (uncompressed under threshold)
++            horizon_protocol::buf::write_varint(&mut inner, packet_id);
++            inner.extend_from_slice(body);
++            let mut frame = Vec::new();
++            horizon_protocol::buf::write_varint(&mut frame, inner.len() as i32);
++            frame.extend_from_slice(&inner);
++            stream.write_all(&frame)?;
++            stream.flush()
++        }
++
++        fn build_cfg_custom_payload_body(channel: &str, data: &[u8]) -> Vec<u8> {
++            let mut w = horizon_protocol::buf::Writer::new();
++            w.string(channel);
++            w.bytes(data);
++            w.data
++        }
++
++        fn spawn_stall_proxy(
++            upstream_addr: std::net::SocketAddr,
++            stall_after_s2c_bytes: usize,
++            stop: Arc<std::sync::atomic::AtomicBool>,
++        ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
++            use std::io::{Read, Write};
++            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            let local_addr = listener.local_addr().unwrap();
++            let handle = std::thread::spawn(move || {
++                let Ok((client, _)) = listener.accept() else { return; };
++                let Ok(upstream) = std::net::TcpStream::connect(upstream_addr) else { return; };
++                let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
++                let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
++                let mut c_r = client.try_clone().unwrap();
++                let mut c_w = client;
++                let mut u_r = upstream.try_clone().unwrap();
++                let mut u_w = upstream;
++                let stop_c = stop.clone();
++                let c2s = std::thread::spawn(move || {
++                    let mut buf = [0u8; 4096];
++                    while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
++                        match c_r.read(&mut buf) {
++                            Ok(0) => break,
++                            Ok(n) => {
++                                if u_w.write_all(&buf[..n]).is_err() {
++                                    break;
++                                }
++                            }
++                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
++                            Err(_) => break,
++                        }
++                    }
++                });
++                let mut forwarded = 0usize;
++                let mut stalled = false;
++                let mut buf = [0u8; 4096];
++                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
++                    if stalled {
++                        std::thread::sleep(Duration::from_millis(50));
++                        continue;
++                    }
++                    match u_r.read(&mut buf) {
++                        Ok(0) => break,
++                        Ok(n) => {
++                            let take = n.min(stall_after_s2c_bytes.saturating_sub(forwarded));
++                            if take > 0 && c_w.write_all(&buf[..take]).is_err() {
++                                break;
++                            }
++                            forwarded += take;
++                            if forwarded >= stall_after_s2c_bytes {
++                                stalled = true;
++                            }
++                        }
++                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
++                        Err(_) => break,
++                    }
++                }
++                let _ = c2s.join();
++            });
++            (local_addr, handle)
++        }
++
++        fn spawn_malformed_inject_proxy(
++            upstream_addr: std::net::SocketAddr,
++            stop: Arc<std::sync::atomic::AtomicBool>,
++        ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
++            use std::io::{Read, Write};
++            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            let local_addr = listener.local_addr().unwrap();
++            let handle = std::thread::spawn(move || {
++                let Ok((client, _)) = listener.accept() else { return; };
++                let Ok(upstream) = std::net::TcpStream::connect(upstream_addr) else { return; };
++                let _ = client.set_read_timeout(Some(Duration::from_millis(50)));
++                let _ = upstream.set_read_timeout(Some(Duration::from_millis(50)));
++                let mut c_r = client.try_clone().unwrap();
++                let mut c_w = client;
++                let mut u_r = upstream.try_clone().unwrap();
++                let mut u_w = upstream;
++                let stop_c = stop.clone();
++                let c2s = std::thread::spawn(move || {
++                    let mut buf = [0u8; 4096];
++                    while !stop_c.load(std::sync::atomic::Ordering::Relaxed) {
++                        match c_r.read(&mut buf) {
++                            Ok(0) => break,
++                            Ok(n) => {
++                                if u_w.write_all(&buf[..n]).is_err() {
++                                    break;
++                                }
++                            }
++                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
++                            Err(_) => break,
++                        }
++                    }
++                });
++                let mut pending = Vec::<u8>::new();
++                let mut injected = false;
++                let mut buf = [0u8; 4096];
++                while !stop.load(std::sync::atomic::Ordering::Relaxed) && !injected {
++                    match u_r.read(&mut buf) {
++                        Ok(0) => break,
++                        Ok(n) => pending.extend_from_slice(&buf[..n]),
++                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
++                            continue;
++                        }
++                        Err(_) => break,
++                    }
++                    loop {
++                        let mut r = horizon_protocol::buf::Reader::new(&pending);
++                        let Ok(frame_len) = r.varint() else { break; };
++                        let Ok(frame_len) = usize::try_from(frame_len) else { injected = true; break; };
++                        let hdr_len = pending.len() - r.rest().len();
++                        let total = hdr_len + frame_len;
++                        if pending.len() < total {
++                            break;
++                        }
++                        let frame: Vec<u8> = pending.drain(..total).collect();
++                        if c_w.write_all(&frame).is_err() {
++                            injected = true;
++                            break;
++                        }
++                        let saw_setup = frame.windows(b"neoforge:network".len()).any(|w| w == b"neoforge:network");
++                        if saw_setup {
++                            let body = build_cfg_custom_payload_body("neoforge:extensible_enum_data", &[0x80]);
++                            // Protocol 767 clientbound configuration custom_payload wire id = 0x01.
++                            let _ = write_compressed_under_threshold_frame(&mut c_w, 0x01, &body);
++                            injected = true;
++                            break;
++                        }
++                    }
++                }
++                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
++                    std::thread::sleep(Duration::from_millis(50));
++                }
++                let _ = c2s.join();
++            });
++            (local_addr, handle)
++        }
++
++        fn spawn_drop_proxy(
++            upstream_addr: std::net::SocketAddr,
++            drop_now: Arc<std::sync::atomic::AtomicBool>,
++        ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
++            use std::io::{Read, Write};
++            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            let local_addr = listener.local_addr().unwrap();
++            let handle = std::thread::spawn(move || {
++                let Ok((client, _)) = listener.accept() else { return; };
++                let Ok(upstream) = std::net::TcpStream::connect(upstream_addr) else { return; };
++                let _ = client.set_read_timeout(Some(Duration::from_millis(25)));
++                let _ = upstream.set_read_timeout(Some(Duration::from_millis(25)));
++                let mut c_r = client.try_clone().unwrap();
++                let mut c_w = client;
++                let mut u_r = upstream.try_clone().unwrap();
++                let mut u_w = upstream;
++                let drop_c = drop_now.clone();
++                let c2s = std::thread::spawn(move || {
++                    let mut buf = [0u8; 4096];
++                    while !drop_c.load(std::sync::atomic::Ordering::Relaxed) {
++                        match c_r.read(&mut buf) {
++                            Ok(0) => break,
++                            Ok(n) => {
++                                if u_w.write_all(&buf[..n]).is_err() {
++                                    break;
++                                }
++                            }
++                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
++                            Err(_) => break,
++                        }
++                    }
++                    let _ = u_w.shutdown(std::net::Shutdown::Both);
++                });
++                let mut buf = [0u8; 4096];
++                while !drop_now.load(std::sync::atomic::Ordering::Relaxed) {
++                    match u_r.read(&mut buf) {
++                        Ok(0) => break,
++                        Ok(n) => {
++                            if c_w.write_all(&buf[..n]).is_err() {
++                                break;
++                            }
++                        }
++                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
++                        Err(_) => break,
++                    }
++                }
++                let _ = c_w.shutdown(std::net::Shutdown::Both);
++                let _ = c2s.join();
++            });
++            (local_addr, handle)
++        }
++
++        /// GOAL.md step 28 (Proof 1), operator-run only: stall server->client
++        /// bytes mid-configuration against a real isolated NeoForge 21.1.248
++        /// server (network-compression-threshold=256), verify task timeout
++        /// terminates cleanly with no stale state, then verify an immediate
++        /// fresh direct connection enters play cleanly.
++        #[test]
++        #[ignore = "needs the operator's isolated stock NeoForge 21.1.248 server (GOAL.md step 28)"]
++        fn live_lifecycle_task_timeout_against_real_server() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, build_baseline_live_test_profile,
++            };
++            use horizon_neoforge_compat::launcher::LaunchProfile;
++            use horizon_world::native_load_context::DataLoadOrigin;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let upstream = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++            let (proxy_addr, proxy_handle) = spawn_stall_proxy(upstream, 600, stop.clone());
++
++            let kv_timeout = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2828282828282828282828282828282828282828282828282828282828282828\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "task_timeout_ms=1000\n",
++                "epoch_lifetime_ms=5000\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv_timeout).unwrap();
++            let obs1: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_live_test_profile(
++                &launch,
++                Some(Arc::new(CompatSplitHandler)),
++                obs1.clone(),
++            )
++            .unwrap();
++            let root = std::env::temp_dir().join(format!("horizon-lc-timeout-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let res = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let mut managed = ManagedSession::launch(
++                LaunchConfig::new(
++                    proxy_addr.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res.clone(),
++                    profile,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++            let start = std::time::Instant::now();
++            let deadline = start + Duration::from_secs(10);
++            let mut saw_joined = false;
++            let mut saw_reconnecting = false;
++            let mut ended = None;
++            while std::time::Instant::now() < deadline {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => saw_joined = true,
++                        ManagedEvent::Reconnecting { .. } => saw_reconnecting = true,
++                        ManagedEvent::Ended { reason, .. } => ended = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended.is_some() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            let elapsed_ms = start.elapsed().as_millis();
++            managed.close();
++            stop.store(true, std::sync::atomic::Ordering::Relaxed);
++            let _ = proxy_handle.join();
++
++            println!("HORIZON_LC_TIMEOUT elapsed_ms={elapsed_ms} joined={saw_joined} reconnecting={saw_reconnecting} ended={ended:?}");
++            assert!(!saw_joined, "stalled timeout must not enter play");
++            assert!(!saw_reconnecting, "reconnect_max_attempts=0 must not reconnect");
++            let reason = ended.expect("timeout ended session");
++            assert!(
++                reason.contains("timeout") || reason.contains("timed out") || reason.contains("task"),
++                "expected timeout reason, got: {reason:?}"
++            );
++
++            // Clean recovery on direct connection to real server.
++            let kv_ok = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2828282828282828282828282828282828282828282828282828282828282828\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch_ok = LaunchProfile::parse_kv(kv_ok).unwrap();
++            let obs2: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile_ok = build_baseline_live_test_profile(
++                &launch_ok,
++                Some(Arc::new(CompatSplitHandler)),
++                obs2.clone(),
++            )
++            .unwrap();
++            let mut m2 = ManagedSession::launch(
++                LaunchConfig::new(
++                    upstream.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res,
++                    profile_ok,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++            let d2 = std::time::Instant::now() + Duration::from_secs(15);
++            let mut joined2 = false;
++            let mut decode_errors2 = Vec::new();
++            while std::time::Instant::now() < d2 {
++                for ev in m2.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => joined2 = true,
++                        ManagedEvent::SessionEvent(Event::DecodeError(e)) => decode_errors2.push(e),
++                        _ => {}
++                    }
++                }
++                if joined2 {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            m2.close();
++            let _ = std::fs::remove_dir_all(&root);
++            let obs2 = obs2.lock().unwrap().clone().expect("recovery obs recorded");
++            println!("HORIZON_LC_TIMEOUT_RECOVERY joined={joined2} decode_errors={} obs={obs2:?}", decode_errors2.len());
++            assert!(obs2.task_graph_ok && joined2 && decode_errors2.is_empty());
++        }
++
++        /// GOAL.md step 28 (Proof 2), operator-run only: inject a malformed
++        /// compressed-under-threshold `neoforge:extensible_enum_data` payload
++        /// (`[0x80]`) right after real NeoForge 21.1.248 setup, verify terminal
++        /// fail-closed rejection with no play entry or auto-reconnect.
++        #[test]
++        #[ignore = "needs the operator's isolated stock NeoForge 21.1.248 server (GOAL.md step 28)"]
++        fn live_lifecycle_malformed_payload_against_real_server() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, build_baseline_live_test_profile,
++            };
++            use horizon_neoforge_compat::launcher::LaunchProfile;
++            use horizon_world::native_load_context::DataLoadOrigin;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let upstream = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
++            let (proxy_addr, proxy_handle) = spawn_malformed_inject_proxy(upstream, stop.clone());
++
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2828282828282828282828282828282828282828282828282828282828282828\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_live_test_profile(
++                &launch,
++                Some(Arc::new(CompatSplitHandler)),
++                observer.clone(),
++            )
++            .unwrap();
++            let root = std::env::temp_dir().join(format!("horizon-lc-malformed-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let res = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let mut managed = ManagedSession::launch(
++                LaunchConfig::new(
++                    proxy_addr.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res,
++                    profile,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++            let deadline = std::time::Instant::now() + Duration::from_secs(15);
++            let mut saw_joined = false;
++            let mut saw_reconnecting = false;
++            let mut ended = None;
++            while std::time::Instant::now() < deadline {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => saw_joined = true,
++                        ManagedEvent::Reconnecting { .. } => saw_reconnecting = true,
++                        ManagedEvent::Ended { reason, .. } => ended = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended.is_some() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            managed.close();
++            stop.store(true, std::sync::atomic::Ordering::Relaxed);
++            let _ = proxy_handle.join();
++            let _ = std::fs::remove_dir_all(&root);
++
++            let obs = observer.lock().unwrap().clone();
++            println!("HORIZON_LC_MALFORMED joined={saw_joined} reconnecting={saw_reconnecting} ended={ended:?} obs={obs:?}");
++            assert!(!saw_joined, "malformed payload must not enter play");
++            assert!(!saw_reconnecting, "malformed payload must not auto-reconnect");
++            let obs = obs.expect("malformed payload observation recorded");
++            assert!(!obs.task_graph_ok && obs.error.is_some());
++            let reason = ended.expect("malformed payload ended session");
++            assert!(
++                reason.contains("compatibility_payload_rejected"),
++                "expected compatibility_payload_rejected, got: {reason:?}"
++            );
++        }
++
++        /// GOAL.md step 28 (Proof 3), operator-run only: directly against real
++        /// NeoForge 21.1.248, verify fail-closed refusal on (a) empty enum
++        /// inventory mismatch and (b) unsupported required mod channel mismatch.
++        #[test]
++        #[ignore = "needs the operator's isolated stock NeoForge 21.1.248 server (GOAL.md step 28)"]
++        fn live_lifecycle_unsupported_and_mismatch_against_real_server() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, build_baseline_engine_profile,
++                build_baseline_engine_profile_with_registrations,
++            };
++            use horizon_neoforge_compat::{
++                codec::{Id, Phase},
++                config_files::NeoForgeServerConfigCapabilities,
++                data_maps::BuiltinDataMapCapabilities,
++                extensible_enums::test_profile::stock_inventory,
++                launcher::LaunchProfile,
++                negotiation::{Direction, Registration},
++            };
++            use horizon_world::native_load_context::DataLoadOrigin;
++            use std::collections::{BTreeMap, BTreeSet};
++
++            fn refuse_dummy(_: &[u8]) -> horizon_neoforge_compat::Result<()> {
++                Err(horizon_neoforge_compat::Error::State("unused"))
++            }
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2828282828282828282828282828282828282828282828282828282828282828\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let root = std::env::temp_dir().join(format!("horizon-lc-mismatch-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let res = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++
++            // (a) Enum inventory mismatch: locally extended enum entry vs unextended real NeoForge 21.1.248.
++            let obs_a: BaselineObserver = Arc::new(Mutex::new(None));
++            let mut mismatched_enums = stock_inventory();
++            if let Some(entry) = mismatched_enums.values_mut().next() {
++                entry.data = Some(horizon_neoforge_compat::extensible_enums::ExtensionData {
++                    vanilla_count: 1,
++                    total_count: 2,
++                    entries: vec!["MISMATCH".into()],
++                });
++            }
++            let prof_a = build_baseline_engine_profile(
++                &launch,
++                mismatched_enums,
++                NeoForgeServerConfigCapabilities::default(),
++                BuiltinDataMapCapabilities::new(),
++                "horizon-neoforge-21.1.248-baseline",
++                BTreeSet::new(),
++                Some(Arc::new(CompatSplitHandler)),
++                obs_a.clone(),
++            )
++            .unwrap();
++            let mut m_a = ManagedSession::launch(
++                LaunchConfig::new(
++                    addr.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res.clone(),
++                    prof_a,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++            let d_a = std::time::Instant::now() + Duration::from_secs(15);
++            let mut joined_a = false;
++            let mut reconn_a = false;
++            let mut ended_a = None;
++            while std::time::Instant::now() < d_a {
++                for ev in m_a.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => joined_a = true,
++                        ManagedEvent::Reconnecting { .. } => reconn_a = true,
++                        ManagedEvent::Ended { reason, .. } => ended_a = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended_a.is_some() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            m_a.close();
++            let obs_a = obs_a.lock().unwrap().clone();
++            println!("HORIZON_LC_ENUM_MISMATCH joined={joined_a} reconnecting={reconn_a} ended={ended_a:?} obs={obs_a:?}");
++            assert!(!joined_a && !reconn_a);
++            let obs_a = obs_a.expect("enum mismatch observation recorded");
++            assert!(!obs_a.task_graph_ok);
++            let reason_a = ended_a.expect("enum mismatch ended session");
++            assert!(
++                reason_a.contains("compatibility_payload_rejected"),
++                "expected compatibility_payload_rejected, got: {reason_a:?}"
++            );
++
++            // (b) Unsupported required mod channel rejected by real NeoForge 21.1.248.
++            let obs_b: BaselineObserver = Arc::new(Mutex::new(None));
++            let required_reg = Registration {
++                phase: Phase::Play,
++                id: Id::parse("fixture_mismatch:required_v99").unwrap(),
++                version: "99".into(),
++                direction: Direction::Bidirectional,
++                optional: false,
++                max_body: 64,
++                receive: Some(refuse_dummy),
++                validate_send: Some(refuse_dummy),
++            };
++            let prof_b = build_baseline_engine_profile_with_registrations(
++                &launch,
++                stock_inventory(),
++                NeoForgeServerConfigCapabilities::default(),
++                BuiltinDataMapCapabilities::new(),
++                "horizon-neoforge-21.1.248-baseline",
++                BTreeSet::new(),
++                vec![required_reg],
++                Some(Arc::new(CompatSplitHandler)),
++                obs_b.clone(),
++            )
++            .unwrap();
++            let mut m_b = ManagedSession::launch(
++                LaunchConfig::new(
++                    addr.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res,
++                    prof_b,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++            let d_b = std::time::Instant::now() + Duration::from_secs(15);
++            let mut joined_b = false;
++            let mut reconn_b = false;
++            let mut ended_b = None;
++            while std::time::Instant::now() < d_b {
++                for ev in m_b.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => joined_b = true,
++                        ManagedEvent::Reconnecting { .. } => reconn_b = true,
++                        ManagedEvent::Ended { reason, .. } => ended_b = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended_b.is_some() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            m_b.close();
++            let _ = std::fs::remove_dir_all(&root);
++            println!("HORIZON_LC_UNSUPPORTED_CHANNEL joined={joined_b} reconnecting={reconn_b} ended={ended_b:?}");
++            assert!(!joined_b && !reconn_b);
++            assert!(ended_b.is_some(), "required unsupported channel must end session");
++        }
++
++        /// GOAL.md step 28 (Proof 4), operator-run only: abruptly drop the TCP
++        /// proxy while sending outbound play packets against real NeoForge
++        /// 21.1.248; verify prompt terminal cleanup with no hang or panic.
++        #[test]
++        #[ignore = "needs the operator's isolated stock NeoForge 21.1.248 server (GOAL.md step 28)"]
++        fn live_lifecycle_mid_write_failure_against_real_server() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, build_baseline_live_test_profile,
++            };
++            use horizon_neoforge_compat::launcher::LaunchProfile;
++            use horizon_world::native_load_context::DataLoadOrigin;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let upstream = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let drop_now = Arc::new(std::sync::atomic::AtomicBool::new(false));
++            let (proxy_addr, proxy_handle) = spawn_drop_proxy(upstream, drop_now.clone());
++
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2828282828282828282828282828282828282828282828282828282828282828\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_live_test_profile(
++                &launch,
++                Some(Arc::new(CompatSplitHandler)),
++                observer.clone(),
++            )
++            .unwrap();
++            let root = std::env::temp_dir().join(format!("horizon-lc-midwrite-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let res = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let mut managed = ManagedSession::launch(
++                LaunchConfig::new(
++                    proxy_addr.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res,
++                    profile,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++            let deadline = std::time::Instant::now() + Duration::from_secs(20);
++            let mut joined = false;
++            let mut saw_chunk = false;
++            let mut triggered_drop = false;
++            let mut ended = None;
++            while std::time::Instant::now() < deadline {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(Event::Joined { .. }) => joined = true,
++                        ManagedEvent::SessionEvent(Event::Packet(p)) => {
++                            if matches!(*p, play::Clientbound::LevelChunkWithLight(_)) {
++                                saw_chunk = true;
++                            }
++                        }
++                        ManagedEvent::Ended { reason, .. } => ended = Some(reason),
++                        _ => {}
++                    }
++                }
++                if joined && saw_chunk && !triggered_drop {
++                    drop_now.store(true, std::sync::atomic::Ordering::Relaxed);
++                    let _ = proxy_handle.join();
++                    if let Some(s) = managed.session_mut() {
++                        s.send(play::Serverbound::ChatCommand(play::ChatCommand {
++                            command: "list".into(),
++                        }));
++                        s.send(play::Serverbound::SetCarriedItem(play::SetCarriedItem {
++                            slot: 1,
++                        }));
++                    }
++                    triggered_drop = true;
++                    break;
++                }
++                if ended.is_some() {
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            if triggered_drop {
++                let end_deadline = std::time::Instant::now() + Duration::from_secs(10);
++                while std::time::Instant::now() < end_deadline {
++                    for ev in managed.poll(std::time::Instant::now()) {
++                        if let ManagedEvent::Ended { reason, .. } = ev {
++                            ended = Some(reason);
++                        }
++                    }
++                    if ended.is_some() {
++                        break;
++                    }
++                    std::thread::sleep(Duration::from_millis(25));
++                }
++            }
++            managed.close();
++            drop_now.store(true, std::sync::atomic::Ordering::Relaxed);
++            let _ = std::fs::remove_dir_all(&root);
++            println!("HORIZON_LC_MIDWRITE joined={joined} saw_chunk={saw_chunk} triggered_drop={triggered_drop} ended={ended:?}");
++            assert!(joined && saw_chunk && triggered_drop);
++            assert!(ended.is_some(), "mid-write failure must terminate cleanly");
++        }
++
++        /// GOAL.md step 28 (Proof 5), operator-run only: connect with
++        /// `network-compression-threshold=256` enabled on real NeoForge
++        /// 21.1.248, complete Epoch 1 (chunks + /list), call
++        /// `managed.reconnect_now()` preserving the exact profile, and verify
++        /// Epoch 2 starts cleanly at epoch=2 with 0 decode errors and 0 unknown IDs.
++        #[test]
++        #[ignore = "needs the operator's isolated stock NeoForge 21.1.248 server (GOAL.md step 28)"]
++        fn live_lifecycle_clean_reconnect_with_compression_against_real_server() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, build_baseline_live_test_profile,
++            };
++            use horizon_neoforge_compat::launcher::LaunchProfile;
++            use horizon_world::native_load_context::DataLoadOrigin;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2828282828282828282828282828282828282828282828282828282828282828\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=2\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_live_test_profile(
++                &launch,
++                Some(Arc::new(CompatSplitHandler)),
++                observer.clone(),
++            )
++            .unwrap();
++            let root = std::env::temp_dir().join(format!("horizon-lc-reconnect-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let res = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let mut managed = ManagedSession::launch(
++                LaunchConfig::new(
++                    addr.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res,
++                    profile,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++
++            let run_epoch = |m: &mut ManagedSession| -> WorldTally {
++                let start = std::time::Instant::now();
++                let deadline = start + Duration::from_secs(20);
++                let mut tally = WorldTally::default();
++                let mut sent_list = false;
++                while std::time::Instant::now() < deadline {
++                    for ev in m.poll(std::time::Instant::now()) {
++                        if let ManagedEvent::SessionEvent(sev) = ev {
++                            tally.take(sev);
++                        }
++                    }
++                    if !sent_list && tally.first_chunk.is_some() && !tally.commands.is_empty() {
++                        if let Some(s) = m.session_mut() {
++                            s.send(play::Serverbound::ChatCommand(play::ChatCommand {
++                                command: "list".into(),
++                            }));
++                            sent_list = true;
++                        }
++                    }
++                    if tally
++                        .system_chat
++                        .iter()
++                        .any(|c| c.contains("commands.list.players") && c.contains("Tester"))
++                    {
++                        break;
++                    }
++                    std::thread::sleep(Duration::from_millis(25));
++                }
++                tally
++            };
++
++            let t1 = run_epoch(&mut managed);
++            let obs1 = observer.lock().unwrap().clone().expect("epoch 1 obs");
++            println!(
++                "HORIZON_LC_RECONNECT epoch1={} joined={} chunks={:?} unknown={} decode_errors={} task_ok={}",
++                obs1.epoch,
++                t1.joined,
++                t1.counts.get("LevelChunkWithLight"),
++                t1.unknown_ids.len(),
++                t1.decode_errors.len(),
++                obs1.task_graph_ok
++            );
++            assert_eq!(obs1.epoch, 1);
++            assert!(obs1.task_graph_ok && t1.joined && t1.first_chunk.is_some());
++            assert!(t1.decode_errors.is_empty() && t1.unknown_ids.is_empty());
++            assert!(obs1.config_applied_files.iter().any(|f| f == "neoforge-server.toml"));
++            assert!(t1.system_chat.iter().any(|c| c.contains("commands.list.players") && c.contains("Tester")));
++
++            let new_serial = managed.reconnect_now().expect("manual reconnect");
++            let t2 = run_epoch(&mut managed);
++            let obs2 = observer.lock().unwrap().clone().expect("epoch 2 obs");
++            managed.close();
++            let _ = std::fs::remove_dir_all(&root);
++            println!(
++                "HORIZON_LC_RECONNECT epoch2={} serial={new_serial} joined={} chunks={:?} unknown={} decode_errors={} task_ok={}",
++                obs2.epoch,
++                t2.joined,
++                t2.counts.get("LevelChunkWithLight"),
++                t2.unknown_ids.len(),
++                t2.decode_errors.len(),
++                obs2.task_graph_ok
++            );
++            assert_eq!(obs2.epoch, 2);
++            assert!(obs2.task_graph_ok && t2.joined && t2.first_chunk.is_some());
++            assert!(t2.decode_errors.is_empty() && t2.unknown_ids.is_empty());
++            assert!(obs2.config_applied_files.iter().any(|f| f == "neoforge-server.toml"));
++            assert!(t2.system_chat.iter().any(|c| c.contains("commands.list.players") && c.contains("Tester")));
 +        }
 +
 +        fn send_compressed_empty_frame(peer: &mut Connection) -> horizon_protocol::Result<()> {
