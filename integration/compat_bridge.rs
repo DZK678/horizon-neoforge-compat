@@ -10,14 +10,37 @@ use crate::net::early_configuration::{
     SplitHandler, Splitting, TransferTarget,
 };
 use horizon_neoforge_compat::{
-    codec::Phase,
+    codec::{Id, Phase},
+    config_files::{
+        self, ConfigFileHost, ConfigFileLimits, ConfigFileTask,
+        ConnectionLocality as ConfigLocality, NEOFORGE_SERVER_CONFIG, NeoForgeServerConfig,
+        NeoForgeServerConfigCapabilities,
+    },
+    data_maps::{
+        BuiltinDataMapCapabilities, BuiltinDataMapValue, DataMapHost, DataMapKey,
+        DataMapSyncLimits, DataMapTask,
+    },
+    extensible_enums::{
+        ConnectionLocality as EnumLocality, EnumEntry, ExtensibleEnumData, ExtensibleEnumHost,
+        HostExtensibleEnumTask,
+    },
+    feature_flags::{HostFlagOffer, HostFlagProfile, HostFlagTask, ImplementationLifetime},
     launcher::{LaunchProfile, TransferPolicy as LaunchTransferPolicy},
     loader::Loader,
     modded::{ConnectionProtocol, Flow},
     negotiation::{Direction, Registration},
     split::{self, OutboundPacket, OutboundSplitter, Reassembler, SplitGrant as CompatSplitGrant},
+    task_order::{
+        ConfigurationTaskBundle, ConfigurationTaskId, ConfigurationTaskRunner, TaskGraphPolicy,
+        TaskOrderDeadlines,
+    },
 };
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Instant;
 #[cfg(test)]
 use crate::net::early_configuration::PlugRoute;
 #[cfg(test)]
@@ -812,6 +835,752 @@ pub fn build_test_play_engine_profile(
         profile = profile.with_split_handler(handler);
     }
     Ok(profile.with_test_only_play())
+}
+
+/// Read-only snapshot of a `ConfigurationTaskRunner`-backed baseline epoch.
+/// Recorded on `finish()` (before production refusal or test-only play commit)
+/// and on terminal errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaselineObservation {
+    pub epoch: u64,
+    pub negotiated_tasks: Vec<String>,
+    pub completed_tasks: Vec<String>,
+    pub skipped_optional_tasks: Vec<String>,
+    pub config_applied_files: Vec<String>,
+    pub negotiated_data_maps: Vec<String>,
+    pub task_graph_ok: bool,
+    pub error: Option<String>,
+}
+
+/// Shared observer slot filled by [`BaselineStockFactory`] and
+/// [`BaselineLiveTestFactory`].
+pub type BaselineObserver = Arc<Mutex<Option<BaselineObservation>>>;
+
+/// Honest host for `neoforge:config_file` (`neoforge-server.toml`).
+/// Refuses unknown files, unknown keys, syntax errors, and unenforceable
+/// settings (such as `fullBoundingBoxLadders = true` when unsupported).
+pub struct BaselineStockConfigHost {
+    known: BTreeSet<String>,
+    capabilities: NeoForgeServerConfigCapabilities,
+    committed: Option<(u64, BTreeMap<String, NeoForgeServerConfig>)>,
+}
+impl BaselineStockConfigHost {
+    pub fn new(capabilities: NeoForgeServerConfigCapabilities) -> Self {
+        let mut known = BTreeSet::new();
+        known.insert(NEOFORGE_SERVER_CONFIG.to_owned());
+        Self {
+            known,
+            capabilities,
+            committed: None,
+        }
+    }
+}
+impl ConfigFileHost for BaselineStockConfigHost {
+    type Prepared = NeoForgeServerConfig;
+    fn known_files(&self) -> horizon_neoforge_compat::Result<&BTreeSet<String>> {
+        Ok(&self.known)
+    }
+    fn validate_config(
+        &self,
+        _epoch: u64,
+        file_name: &str,
+        contents: &[u8],
+    ) -> horizon_neoforge_compat::Result<Self::Prepared> {
+        if file_name != NEOFORGE_SERVER_CONFIG {
+            return Err(horizon_neoforge_compat::Error::UnsupportedTask(format!(
+                "{}: unknown config file {file_name}",
+                config_files::CHANNEL
+            )));
+        }
+        let parsed = NeoForgeServerConfig::parse_toml(contents)?;
+        parsed.enforce(self.capabilities)?;
+        Ok(parsed)
+    }
+    fn commit_atomically(
+        &mut self,
+        epoch: u64,
+        prepared: BTreeMap<String, Self::Prepared>,
+    ) -> horizon_neoforge_compat::Result<()> {
+        self.committed = Some((epoch, prepared));
+        Ok(())
+    }
+    fn clear_epoch(&mut self, epoch: u64) {
+        if self
+            .committed
+            .as_ref()
+            .is_some_and(|(active, _)| *active == epoch)
+        {
+            self.committed = None;
+        }
+    }
+}
+
+/// Honest host for `neoforge:known_registry_data_maps` / `_reply`.
+/// Declares only the built-in data maps attested by `capabilities` (default empty).
+pub struct BaselineStockDataMapHost {
+    capabilities: BuiltinDataMapCapabilities,
+    inventory: BTreeMap<DataMapKey, bool>,
+    negotiated: Option<(u64, BTreeSet<DataMapKey>)>,
+}
+impl BaselineStockDataMapHost {
+    pub fn new(
+        capabilities: BuiltinDataMapCapabilities,
+    ) -> horizon_neoforge_compat::Result<Self> {
+        let inventory = capabilities.inventory()?;
+        Ok(Self {
+            capabilities,
+            inventory,
+            negotiated: None,
+        })
+    }
+}
+impl DataMapHost for BaselineStockDataMapHost {
+    type Prepared = BuiltinDataMapValue;
+    fn known_data_maps(&self) -> horizon_neoforge_compat::Result<&BTreeMap<DataMapKey, bool>> {
+        Ok(&self.inventory)
+    }
+    fn record_negotiated(
+        &mut self,
+        epoch: u64,
+        negotiated: &BTreeSet<DataMapKey>,
+    ) -> horizon_neoforge_compat::Result<()> {
+        self.negotiated = Some((epoch, negotiated.clone()));
+        Ok(())
+    }
+    fn validate_entry(
+        &self,
+        _epoch: u64,
+        registry: &Id,
+        data_map_id: &Id,
+        _entry_key: &Id,
+        raw_json: &str,
+    ) -> horizon_neoforge_compat::Result<Self::Prepared> {
+        self.capabilities
+            .decode_enforced(registry, data_map_id, raw_json)
+    }
+    fn commit_registry_atomically(
+        &mut self,
+        _epoch: u64,
+        _registry: Id,
+        _prepared: BTreeMap<Id, BTreeMap<Id, Self::Prepared>>,
+    ) -> horizon_neoforge_compat::Result<()> {
+        Ok(())
+    }
+    fn clear_epoch(&mut self, epoch: u64) {
+        if self
+            .negotiated
+            .as_ref()
+            .is_some_and(|(active, _)| *active == epoch)
+        {
+            self.negotiated = None;
+        }
+    }
+}
+
+/// Honest host for `neoforge:extensible_enum_data` / `_ack`.
+/// Uses only the caller-supplied inventory (no invented empty fallback).
+pub struct BaselineStockEnumHost {
+    inventory: BTreeMap<String, EnumEntry>,
+    checked_epoch: Option<u64>,
+}
+impl BaselineStockEnumHost {
+    pub fn new(inventory: BTreeMap<String, EnumEntry>) -> Self {
+        Self {
+            inventory,
+            checked_epoch: None,
+        }
+    }
+}
+impl ExtensibleEnumHost for BaselineStockEnumHost {
+    fn local_inventory(
+        &self,
+        _epoch: u64,
+    ) -> horizon_neoforge_compat::Result<&BTreeMap<String, EnumEntry>> {
+        Ok(&self.inventory)
+    }
+    fn commit_checked_epoch(
+        &mut self,
+        epoch: u64,
+        _remote: &ExtensibleEnumData,
+    ) -> horizon_neoforge_compat::Result<()> {
+        self.checked_epoch = Some(epoch);
+        Ok(())
+    }
+    fn clear_epoch(&mut self, epoch: u64) {
+        if self.checked_epoch == Some(epoch) {
+            self.checked_epoch = None;
+        }
+    }
+}
+
+fn build_split_registrations(
+    cfg_dir: Option<Direction>,
+    play_dir: Option<Direction>,
+) -> Vec<Registration> {
+    let mut regs = Vec::new();
+    if let Some(direction) = cfg_dir {
+        regs.push(split::registration(Phase::Configuration, direction));
+    }
+    if let Some(direction) = play_dir {
+        regs.push(split::registration(Phase::Play, direction));
+    }
+    regs
+}
+
+fn split_directions_for(handler: Option<&dyn SplitHandler>) -> (Option<Direction>, Option<Direction>) {
+    let Some(handler) = handler else {
+        return (None, None);
+    };
+    let dir = |inbound: bool, outbound: bool| match (inbound, outbound) {
+        (false, false) => None,
+        (true, false) => Some(Direction::Clientbound),
+        (false, true) => Some(Direction::Serverbound),
+        (true, true) => Some(Direction::Bidirectional),
+    };
+    (
+        dir(handler.reassembler().is_some(), handler.splitter().is_some()),
+        dir(
+            handler.play_reassembler().is_some(),
+            handler.play_splitter().is_some(),
+        ),
+    )
+}
+
+fn build_baseline_runner(
+    epoch: u64,
+    enum_inventory: BTreeMap<String, EnumEntry>,
+    config_capabilities: NeoForgeServerConfigCapabilities,
+    data_map_capabilities: BuiltinDataMapCapabilities,
+    flag_profile_id: &str,
+    deadlines: TaskOrderDeadlines,
+    required_tasks: BTreeSet<ConfigurationTaskId>,
+    extra_split: (Option<Direction>, Option<Direction>),
+) -> Result<ConfigurationTaskRunner> {
+    let config_task = ConfigFileTask::new(
+        epoch,
+        ConfigLocality::Remote,
+        BaselineStockConfigHost::new(config_capabilities),
+        ConfigFileLimits::default(),
+    )
+    .map_err(|_| Failure("invalid_config_file_host"))?;
+    let data_map_host = BaselineStockDataMapHost::new(data_map_capabilities)
+        .map_err(|_| Failure("invalid_data_map_host"))?;
+    let data_map_task = DataMapTask::new(epoch, data_map_host, DataMapSyncLimits::default())
+        .map_err(|_| Failure("invalid_data_map_host"))?;
+    let enum_task = HostExtensibleEnumTask::new(
+        epoch,
+        EnumLocality::Remote,
+        BaselineStockEnumHost::new(enum_inventory),
+    )
+    .map_err(|_| Failure("invalid_enum_host"))?;
+    let lifetime =
+        ImplementationLifetime::new("1.21.1", 767, "21.1.248", flag_profile_id, epoch)
+            .map_err(|_| Failure("invalid_flag_lifetime"))?;
+    let flag_task = match HostFlagTask::try_open(
+        epoch,
+        HostFlagProfile::restricted_empty(lifetime.clone()),
+        lifetime,
+    )
+    .map_err(|_| Failure("invalid_flag_host"))?
+    {
+        HostFlagOffer::Active(task) => task,
+        HostFlagOffer::Disabled { .. } => return Err(Failure("invalid_flag_host")),
+    };
+    let bundle = ConfigurationTaskBundle::new()
+        .with_config_files(config_task)
+        .with_data_maps(data_map_task)
+        .with_extensible_enums(enum_task)
+        .with_feature_flags(flag_task)
+        .with_extra_registrations(build_split_registrations(extra_split.0, extra_split.1));
+    let policy = TaskGraphPolicy {
+        deadlines,
+        required_tasks,
+    };
+    ConfigurationTaskRunner::new(epoch, "1.21.1", 767, "21.1.248", bundle, policy, 0)
+        .map_err(|_| Failure("invalid_baseline_task_runner"))
+}
+
+fn record_observation(
+    observer: &BaselineObserver,
+    epoch: u64,
+    runner: &mut ConfigurationTaskRunner,
+    now_ms: u64,
+) -> std::result::Result<(), Failure> {
+    match runner.evaluate_task_graph(now_ms) {
+        Ok(summary) => {
+            *observer.lock().unwrap() = Some(BaselineObservation {
+                epoch: summary.epoch(),
+                negotiated_tasks: summary
+                    .negotiated_tasks()
+                    .iter()
+                    .map(|t| t.task_name().to_owned())
+                    .collect(),
+                completed_tasks: summary
+                    .completed_tasks()
+                    .iter()
+                    .map(|t| t.task_name().to_owned())
+                    .collect(),
+                skipped_optional_tasks: summary
+                    .skipped_optional_tasks()
+                    .iter()
+                    .map(|t| t.task_name().to_owned())
+                    .collect(),
+                config_applied_files: summary.config_applied_files().iter().cloned().collect(),
+                negotiated_data_maps: summary
+                    .negotiated_data_maps()
+                    .iter()
+                    .map(|k| format!("{}/{}", k.registry, k.id))
+                    .collect(),
+                task_graph_ok: true,
+                error: None,
+            });
+            Ok(())
+        }
+        Err(err) => {
+            *observer.lock().unwrap() = Some(BaselineObservation {
+                epoch,
+                negotiated_tasks: runner
+                    .negotiated_tasks()
+                    .iter()
+                    .map(|t| t.task_name().to_owned())
+                    .collect(),
+                completed_tasks: runner
+                    .completed_tasks()
+                    .iter()
+                    .map(|t| t.task_name().to_owned())
+                    .collect(),
+                skipped_optional_tasks: Vec::new(),
+                config_applied_files: Vec::new(),
+                negotiated_data_maps: Vec::new(),
+                task_graph_ok: false,
+                error: Some(err.to_string()),
+            });
+            Err(Failure("compatibility_tasks_or_content_incomplete"))
+        }
+    }
+}
+
+/// Production baseline configuration factory backed by [`ConfigurationTaskRunner`]
+/// and genuine host task modules (`ConfigFileTask`, `DataMapTask`,
+/// `HostExtensibleEnumTask`, `HostFlagTask`).
+///
+/// Both production finish refusals remain strictly intact: `finish()` evaluates
+/// and records the task graph, then ALWAYS calls `runner.finish_configuration`
+/// (which refuses via `Loader::finish_configuration`), and `Endpoint::finish`
+/// retains `modded_play_boundary_not_implemented`.
+pub struct BaselineStockFactory {
+    pub pack_sha256: [u8; 32],
+    pub enum_inventory: BTreeMap<String, EnumEntry>,
+    pub config_capabilities: NeoForgeServerConfigCapabilities,
+    pub data_map_capabilities: BuiltinDataMapCapabilities,
+    pub flag_profile_id: String,
+    pub deadlines: TaskOrderDeadlines,
+    pub required_tasks: BTreeSet<ConfigurationTaskId>,
+    pub extra_split: (Option<Direction>, Option<Direction>),
+    pub observer: BaselineObserver,
+    next_epoch: AtomicU64,
+}
+impl BaselineStockFactory {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        pack_sha256: [u8; 32],
+        enum_inventory: BTreeMap<String, EnumEntry>,
+        config_capabilities: NeoForgeServerConfigCapabilities,
+        data_map_capabilities: BuiltinDataMapCapabilities,
+        flag_profile_id: impl Into<String>,
+        deadlines: TaskOrderDeadlines,
+        required_tasks: BTreeSet<ConfigurationTaskId>,
+        extra_split: (Option<Direction>, Option<Direction>),
+        observer: BaselineObserver,
+    ) -> Self {
+        Self {
+            pack_sha256,
+            enum_inventory,
+            config_capabilities,
+            data_map_capabilities,
+            flag_profile_id: flag_profile_id.into(),
+            deadlines,
+            required_tasks,
+            extra_split,
+            observer,
+            next_epoch: AtomicU64::new(1),
+        }
+    }
+}
+impl Factory for BaselineStockFactory {
+    fn create(&self, inventory: [u8; 32]) -> Result<Box<dyn Bridge>> {
+        if self.pack_sha256 == [0; 32] || inventory != self.pack_sha256 {
+            return Err(Failure("inventory_mismatch"));
+        }
+        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        BaselineStockBridge::spawn(
+            epoch,
+            self.enum_inventory.clone(),
+            self.config_capabilities,
+            self.data_map_capabilities.clone(),
+            self.flag_profile_id.clone(),
+            self.deadlines,
+            self.required_tasks.clone(),
+            self.extra_split,
+            self.observer.clone(),
+            false,
+        )
+        .map(|b| Box::new(b) as Box<dyn Bridge>)
+    }
+}
+
+enum RunnerCmd {
+    SplitGrants {
+        reply: std::sync::mpsc::Sender<(SplitGrant, SplitGrant)>,
+    },
+    Receive {
+        channel: String,
+        body: Vec<u8>,
+        reply: std::sync::mpsc::Sender<Result<Vec<Reply>>>,
+    },
+    Finish {
+        reply: std::sync::mpsc::Sender<Result<()>>,
+    },
+    Close,
+}
+
+struct BaselineStockBridge {
+    tx: Option<std::sync::mpsc::Sender<RunnerCmd>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl BaselineStockBridge {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(
+        epoch: u64,
+        enum_inventory: BTreeMap<String, EnumEntry>,
+        config_capabilities: NeoForgeServerConfigCapabilities,
+        data_map_capabilities: BuiltinDataMapCapabilities,
+        flag_profile_id: String,
+        deadlines: TaskOrderDeadlines,
+        required_tasks: BTreeSet<ConfigurationTaskId>,
+        extra_split: (Option<Direction>, Option<Direction>),
+        observer: BaselineObserver,
+        allow_test_play_finish: bool,
+    ) -> Result<Self> {
+        let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<()>>();
+        let (tx, rx) = std::sync::mpsc::channel::<RunnerCmd>();
+        let handle = std::thread::Builder::new()
+            .name(format!("neoforge-baseline-epoch-{epoch}"))
+            .spawn(move || {
+                let mut runner = match build_baseline_runner(
+                    epoch,
+                    enum_inventory,
+                    config_capabilities,
+                    data_map_capabilities,
+                    &flag_profile_id,
+                    deadlines,
+                    required_tasks,
+                    extra_split,
+                ) {
+                    Ok(runner) => {
+                        let _ = init_tx.send(Ok(()));
+                        runner
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let started = Instant::now();
+                let now_ms = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        RunnerCmd::SplitGrants { reply } => {
+                            let cfg = to_engine_grant(runner.split_grant(Phase::Configuration));
+                            let play = to_engine_grant(runner.split_grant(Phase::Play));
+                            let _ = reply.send((cfg, play));
+                        }
+                        RunnerCmd::Receive {
+                            channel,
+                            body,
+                            reply,
+                        } => {
+                            let res = runner
+                                .receive(&channel, &body, now_ms())
+                                .map(|out| {
+                                    out.into_iter()
+                                        .map(|r| Reply {
+                                            channel: r.channel.to_string(),
+                                            body: r.body,
+                                        })
+                                        .collect()
+                                })
+                                .map_err(|err| {
+                                    *observer.lock().unwrap() = Some(BaselineObservation {
+                                        epoch,
+                                        negotiated_tasks: runner
+                                            .negotiated_tasks()
+                                            .iter()
+                                            .map(|t| t.task_name().to_owned())
+                                            .collect(),
+                                        completed_tasks: runner
+                                            .completed_tasks()
+                                            .iter()
+                                            .map(|t| t.task_name().to_owned())
+                                            .collect(),
+                                        skipped_optional_tasks: Vec::new(),
+                                        config_applied_files: Vec::new(),
+                                        negotiated_data_maps: Vec::new(),
+                                        task_graph_ok: false,
+                                        error: Some(err.to_string()),
+                                    });
+                                    Failure("compatibility_payload_rejected")
+                                });
+                            let _ = reply.send(res);
+                        }
+                        RunnerCmd::Finish { reply } => {
+                            let t = now_ms();
+                            let res = record_observation(&observer, epoch, &mut runner, t).and_then(
+                                |()| {
+                                    #[cfg(test)]
+                                    if allow_test_play_finish {
+                                        return Ok(());
+                                    }
+                                    let _ = allow_test_play_finish;
+                                    runner
+                                        .finish_configuration(t)
+                                        .map_err(|_| Failure("compatibility_tasks_or_content_incomplete"))
+                                },
+                            );
+                            let _ = reply.send(res);
+                        }
+                        RunnerCmd::Close => break,
+                    }
+                }
+                runner.close();
+            })
+            .map_err(|_| Failure("invalid_baseline_task_runner"))?;
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx: Some(tx),
+                handle: Some(handle),
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(Failure("invalid_baseline_task_runner"))
+            }
+        }
+    }
+    fn split_grants(&self) -> (SplitGrant, SplitGrant) {
+        let Some(tx) = self.tx.as_ref() else {
+            return (SplitGrant::None, SplitGrant::None);
+        };
+        let (reply, rx) = std::sync::mpsc::channel();
+        if tx.send(RunnerCmd::SplitGrants { reply }).is_err() {
+            return (SplitGrant::None, SplitGrant::None);
+        }
+        rx.recv().unwrap_or((SplitGrant::None, SplitGrant::None))
+    }
+}
+impl Drop for BaselineStockBridge {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+impl Bridge for BaselineStockBridge {
+    fn split_grant(&self) -> SplitGrant {
+        self.split_grants().0
+    }
+    fn play_split_grant(&self) -> SplitGrant {
+        self.split_grants().1
+    }
+    fn receive(&mut self, channel: &str, body: &[u8]) -> Result<Vec<Reply>> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or(Failure("closed_compatibility_epoch"))?;
+        let (reply, rx) = std::sync::mpsc::channel();
+        tx.send(RunnerCmd::Receive {
+            channel: channel.to_owned(),
+            body: body.to_vec(),
+            reply,
+        })
+        .map_err(|_| Failure("closed_compatibility_epoch"))?;
+        rx.recv()
+            .map_err(|_| Failure("closed_compatibility_epoch"))?
+    }
+    fn finish(&mut self) -> Result<()> {
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or(Failure("closed_compatibility_epoch"))?;
+        let (reply, rx) = std::sync::mpsc::channel();
+        tx.send(RunnerCmd::Finish { reply })
+            .map_err(|_| Failure("closed_compatibility_epoch"))?;
+        rx.recv()
+            .map_err(|_| Failure("closed_compatibility_epoch"))?
+    }
+    fn reset(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(RunnerCmd::Close);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn apply_launch_settings(mut profile: Profile, launch: &LaunchProfile, split_handler: Option<Arc<dyn SplitHandler>>) -> Result<Profile> {
+    let epoch_ms = launch.deadlines().epoch_lifetime_ms;
+    profile = profile.with_configuration_limits(
+        16_384,
+        64 * 1_048_576,
+        std::time::Duration::from_millis(epoch_ms),
+    )?;
+    profile = profile.with_task_timeout(std::time::Duration::from_millis(
+        launch.deadlines().task_timeout_ms,
+    ))?;
+    profile = profile.with_reconnect_max_attempts(launch.reconnect_policy().max_attempts)?;
+    if let LaunchTransferPolicy::RetainExactProfile {
+        allowed_targets,
+        max_hops,
+    } = launch.transfer_policy()
+    {
+        let mut targets = Vec::with_capacity(allowed_targets.len());
+        for target in allowed_targets {
+            targets.push(TransferTarget::new(
+                target.host(),
+                i32::from(target.port()),
+            )?);
+        }
+        profile = profile.with_transfer_targets(targets, *max_hops)?;
+    }
+    if let Some(handler) = split_handler {
+        profile = profile.with_split_handler(handler);
+    }
+    Ok(profile)
+}
+
+/// Convert a validated [`LaunchProfile`] and caller-supplied stock host
+/// configuration into a production engine [`Profile`] backed by
+/// [`BaselineStockFactory`]. Both production finish refusals remain intact.
+#[allow(clippy::too_many_arguments)]
+pub fn build_baseline_engine_profile(
+    launch: &LaunchProfile,
+    enum_inventory: BTreeMap<String, EnumEntry>,
+    config_capabilities: NeoForgeServerConfigCapabilities,
+    data_map_capabilities: BuiltinDataMapCapabilities,
+    flag_profile_id: &str,
+    required_tasks: BTreeSet<ConfigurationTaskId>,
+    split_handler: Option<Arc<dyn SplitHandler>>,
+    observer: BaselineObserver,
+) -> Result<Profile> {
+    launch
+        .validate()
+        .map_err(|_| Failure("invalid_launch_profile"))?;
+    if launch.split_opt_in() != split_handler.is_some() {
+        return Err(Failure("split_opt_in_mismatch"));
+    }
+    if launch.deadlines().epoch_lifetime_ms > 120_000 {
+        return Err(Failure("invalid_configuration_limits"));
+    }
+    let extra_split = split_directions_for(split_handler.as_deref());
+    let adapters = launch.adapters().iter().map(|id| id.to_string()).collect();
+    let profile = Profile::neoforge(
+        launch.minecraft(),
+        launch.protocol(),
+        launch.loader(),
+        launch.pack_sha256(),
+        adapters,
+        Arc::new(BaselineStockFactory::new(
+            launch.pack_sha256(),
+            enum_inventory,
+            config_capabilities,
+            data_map_capabilities,
+            flag_profile_id,
+            launch.deadlines(),
+            required_tasks,
+            extra_split,
+            observer,
+        )),
+    )?;
+    apply_launch_settings(profile, launch, split_handler)
+}
+
+/// Unit-test builds ONLY (`GOAL.md` Step 26): factory backed by the exact same
+/// [`ConfigurationTaskRunner`] and real stock host modules as
+/// [`BaselineStockFactory`], differing only in the `#[cfg(test)]` play gate
+/// (`Profile::with_test_only_play`). Production finish refusals stay intact.
+#[cfg(test)]
+pub struct BaselineLiveTestFactory {
+    pub pack_sha256: [u8; 32],
+    pub config_capabilities: NeoForgeServerConfigCapabilities,
+    pub data_map_capabilities: BuiltinDataMapCapabilities,
+    pub deadlines: TaskOrderDeadlines,
+    pub required_tasks: BTreeSet<ConfigurationTaskId>,
+    pub extra_split: (Option<Direction>, Option<Direction>),
+    pub observer: BaselineObserver,
+    next_epoch: AtomicU64,
+}
+#[cfg(test)]
+impl Factory for BaselineLiveTestFactory {
+    fn create(&self, inventory: [u8; 32]) -> Result<Box<dyn Bridge>> {
+        if self.pack_sha256 == [0; 32] || inventory != self.pack_sha256 {
+            return Err(Failure("inventory_mismatch"));
+        }
+        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+        BaselineStockBridge::spawn(
+            epoch,
+            horizon_neoforge_compat::extensible_enums::test_profile::stock_inventory(),
+            self.config_capabilities,
+            self.data_map_capabilities.clone(),
+            "horizon-neoforge-21.1.248-baseline".to_owned(),
+            self.deadlines,
+            self.required_tasks.clone(),
+            self.extra_split,
+            self.observer.clone(),
+            true,
+        )
+        .map(|b| Box::new(b) as Box<dyn Bridge>)
+    }
+}
+
+/// Unit-test builds ONLY (`GOAL.md` Step 26): build a [`Profile`] backed by
+/// [`BaselineLiveTestFactory`] + `Profile::with_test_only_play()`.
+#[cfg(test)]
+pub fn build_baseline_live_test_profile(
+    launch: &LaunchProfile,
+    split_handler: Option<Arc<dyn SplitHandler>>,
+    observer: BaselineObserver,
+) -> Result<Profile> {
+    launch
+        .validate()
+        .map_err(|_| Failure("invalid_launch_profile"))?;
+    if launch.split_opt_in() != split_handler.is_some() {
+        return Err(Failure("split_opt_in_mismatch"));
+    }
+    if launch.deadlines().epoch_lifetime_ms > 120_000 {
+        return Err(Failure("invalid_configuration_limits"));
+    }
+    let extra_split = split_directions_for(split_handler.as_deref());
+    let adapters = launch.adapters().iter().map(|id| id.to_string()).collect();
+    let profile = Profile::neoforge(
+        launch.minecraft(),
+        launch.protocol(),
+        launch.loader(),
+        launch.pack_sha256(),
+        adapters,
+        Arc::new(BaselineLiveTestFactory {
+            pack_sha256: launch.pack_sha256(),
+            config_capabilities: NeoForgeServerConfigCapabilities::default(),
+            data_map_capabilities: BuiltinDataMapCapabilities::new(),
+            deadlines: launch.deadlines(),
+            required_tasks: BTreeSet::new(),
+            extra_split,
+            observer,
+            next_epoch: AtomicU64::new(1),
+        }),
+    )?;
+    Ok(apply_launch_settings(profile, launch, split_handler)?.with_test_only_play())
 }
 
 #[cfg(test)]

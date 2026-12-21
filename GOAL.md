@@ -3,8 +3,8 @@
 Read this before `NEXT_AGENT.md`, `AGENTS.md`, `README.md`, or `docs/HANDOFF.md`.
 Where those disagree with this file, this file wins. Older checkpoints are
 history. This file changes the goal only. It does not make the client able to
-join, and it awards no tracker points. **86/100. CANNOT JOIN.** Steps 12–25
-are done. Step 26 (`baseline-join`, Server, Alone) is next.
+join, and it awards no tracker points. **89/100. CANNOT JOIN.** Steps 12–26
+are done. Step 27 (`fixture-join`, Server, Alone) and Step 28 (`live-lifecycle`, Server, Alone) are next.
 
 ## What to build
 
@@ -46,8 +46,8 @@ Step 13 (Java split) is done. Fabric payloads through Sinytra
 and Simple Voice Chat's UDP voice path are outside this plug. Defer only
 custom `IConfigurationTask` handlers.
 
-86/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
-Steps 1–6 and 8–25 do not mean the rest is close. Do not add another no-point
+89/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
+Steps 1–6 and 8–26 do not mean the rest is close. Do not add another no-point
 owner regression, timer, or opted-out codec unless it is the current step.
 
 **Server rule.** A step marked **No server** is unit tests, a scripted peer,
@@ -124,8 +124,9 @@ other. Steps 9–12, 18, and 19 are done; the next **Alone** connection step is 
     Do not redo it.
 25. **`launcher` (2).** Done (hosted run 50815126506). **No server.**
     Do not redo it.
-26. **`baseline-join` (3).** **Server. Strong. Alone.** After 18 and 25.
-    Production client, not the test profile. Retained log. Exact versions.
+26. **`baseline-join` (3).** Done (`docs/validation-baseline-join-live.md`).
+    **Server.** Production config + finish refusal and full-config play proof
+    passed on isolated 21.1.248. Do not redo it.
 27. **`fixture-join` (3).** **Server. Strong. Alone.** After 26. One channel
     on that isolated server. No helper mod. Not Create, Ponder, or Sable.
 28. **`live-lifecycle` (2).** **Server. Strong. Alone.** After 26, not beside

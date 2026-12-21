@@ -1,6 +1,6 @@
 # Next agent handoff
 
-> **Status: 86/100; CANNOT JOIN.** Steps 12–25 are closed on hosted CI (`Actual engine validation and usable integration` 8/8 = 100.0%). Next: run **Step 26 (`baseline-join`)** (**Server. Strong. Alone.**).
+> **Status: 89/100; CANNOT JOIN.** Steps 12–26 are closed (`baseline-join` proven live on isolated NeoForge 21.1.248). Next: run **Step 27 (`fixture-join`)** (**Server. Strong. Alone.**), then **Step 28 (`live-lifecycle`)** (**Server. Strong. Alone.**).
 > [GOAL.md](GOAL.md) is authoritative where anything conflicts. See [AGENTS.md](AGENTS.md) for policy and rules.
 
 ## Scope priority
@@ -14,18 +14,16 @@ Work only on the protocols and compatibility features required by the target 128
 - **Parallel (separate branches, new files only)**: independent task/content steps as specified in `GOAL.md`.
 - **Weaker models**: fixtures or Step 30 drafts only. May not close a row, edit the finish path, change points, or claim a join.
 
-## Last validated milestone — Step 25 (`launcher`, 84/100 → 86/100)
-- **Hosted run**: `50815126506` PASSED (`https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50815126506`: `companion-preflight` 24s, `full-integration` 17m24s).
-- **Exact tested SHA**: `24a8c444eeb23c92cd5c6e78b07d34b74177a1b0` (PR #41 `feat/step25-launcher`, tree `c6c6aee9304d61e9f593eec7d49c9e1f6cc80334`; Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc`, clean `source-status.txt`).
-- **Artifact ZIP SHA-256**: `sha256:0705c1f311d573d8690446f4043a66e694e1a9390c67676dc9256e2ea14718ab`.
-- **Retained evidence**: `integration/hosted-50815126506-{companion-isolated,core,full-check,full-driver,patch,scope}.txt` and `docs/validation-launcher-hosted.md`.
-- **Summary**: `43` isolated companion / `37` bridge / `17` early configuration / `73` ordered-owner (2 live ignored) / `7` launcher-runtime / `11` reconnect / `81` network-filter (3 ignored) / `25` protocol-framing / `8` command-tree / `4` attribute tests passed; 19 patch structure tests; core debug/release (`src/lib.rs` 8/8, `tests/launcher.rs` 17/17, `tests/cli.rs` 4/4, `tests/recipes_tags.rs` 63/63, `tests/resource_semantics.rs` 40/40, `tests/items.rs` 18/18, `tests/blocks.rs` 22/22, `tests/entities.rs` 15/15, `tests/content_transaction.rs` 20/20, `tests/task_order.rs` 30/30, etc.), strict Clippy, warning-denied rustdoc, fmt, and 41 Python integration tests passed.
-- **Tracker impact**: `launcher` (2) moved to `complete` (`Actual engine validation and usable integration` 8/8 = 100.0%), unblocking `baseline-join` (`GOAL.md` Step 26) to `not_started`.
+## Last validated milestone — Step 26 (`baseline-join`, 86/100 → 89/100)
+- **Live isolated server run**: PASSED against stock NeoForge `21.1.248` / MC `1.21.1` / protocol `767` / FML `4.0.43` / Temurin JDK `21.0.13.1+2-LTS` / Rust `1.97.0` / Horizon pin `ae632edf48f6cae3ba52a5c81523ec712488c9cc` (base commit `b992e433af89a135047b4519c910f3b059d90c19`).
+- **Retained evidence**: `integration/live-baseline-join-21.1.248.txt` and `docs/validation-baseline-join-live.md`.
+- **Summary**: Added `BaselineStockFactory` / `BaselineStockBridge` (`ConfigurationTaskRunner` + real stock host modules) and bounded play-phase Dinnerbone `minecraft:register` / `minecraft:unregister` control handling (`ExplicitConnection::handle_play_channel_control` + `net.rs` arm, found live). Both Proof A (production finish refusal after all 4 stock tasks including `neoforge-server.toml`) and Proof B (`35.00s` stay, `9` chunks, pruned command tree, `/list`, full `HORIZON_WORLD_EXPECT=content`, `0` decode errors, clean teardown) passed. `neoforge_compat_bridge::tests::` `39/39`, `ordered_owner_tests` `73/73` (4 ignored), `check.py` `19/19`, Python integration `41/41`.
+- **Tracker impact**: `baseline-join` (3) moved to `complete` (`Isolated live interoperability and completion proof` 3/10 = 30.0%), unblocking `fixture-join` and `live-lifecycle` to `not_started`.
 
 ## Active safeguards
 - Both production finish refusals (`finish_configuration` and `modded_play_boundary_not_implemented`) remain intact.
 - Default split, feature-flag, and enum opt-outs remain disabled.
-- No Minecraft server was started or joined.
+- Isolated NeoForge 21.1.248 server was used only for Step 26 live proofs and stopped cleanly (`java_after=0`, no committed EULA/world/logs).
 - Commit footer on every assistant commit: `AI-Assisted-By: {AI_NAME}`.
 
 ## Archived checkpoints (read only when needed)
