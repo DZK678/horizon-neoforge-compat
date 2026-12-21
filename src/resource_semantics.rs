@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 // ============================================================================
@@ -2021,17 +2021,80 @@ pub trait ResourceSemanticsConsumer {
     fn verify_clean_state(&self) -> Result<()>;
 }
 
+/// Shared live authorization lease handed to a [`ResourcePackAssetMounter`]
+/// when a verified resource pack is mounted.
+///
+/// Asset backends that serve mounted pack files independently of
+/// [`ResourceSemanticsEndpoint`] lookups MUST gate reads on [`Self::is_live`]
+/// or [`Self::is_live_for`] so revocation of the bound Step 19
+/// [`PublishedContentSnapshot`] or Step 24 unmount/rollback/drop immediately
+/// stops serving stale assets.
+#[derive(Debug, Clone)]
+pub struct MountedPackLease {
+    epoch: u64,
+    pack_id: [u8; 16],
+    lifetime: ContentLifetime,
+    semantic_digest: Sha256Digest,
+    endpoint_revoked: Arc<AtomicBool>,
+    content_snapshot: Option<PublishedContentSnapshot>,
+}
+
+impl MountedPackLease {
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn pack_id(&self) -> [u8; 16] {
+        self.pack_id
+    }
+
+    pub fn lifetime(&self) -> &ContentLifetime {
+        &self.lifetime
+    }
+
+    pub fn semantic_digest(&self) -> Sha256Digest {
+        self.semantic_digest
+    }
+
+    pub fn content_publication_id(&self) -> Option<u64> {
+        self.content_snapshot
+            .as_ref()
+            .map(PublishedContentSnapshot::publication_id)
+    }
+
+    /// Returns `true` only while this mount has not been revoked/unmounted by
+    /// the endpoint and any bound Step 19 content snapshot remains unrevoked.
+    pub fn is_live(&self) -> bool {
+        !self.endpoint_revoked.load(Ordering::Acquire)
+            && self
+                .content_snapshot
+                .as_ref()
+                .is_none_or(|s| !s.is_revoked())
+    }
+
+    /// Returns `true` only if `(epoch, lifetime)` matches and [`Self::is_live`]
+    /// holds.
+    pub fn is_live_for(&self, epoch: u64, lifetime: &ContentLifetime) -> bool {
+        self.epoch == epoch && &self.lifetime == lifetime && self.is_live()
+    }
+}
+
 /// Host-supplied asset mounter required by [`ResourceSemanticsEndpoint`]
 /// before a verified resource pack can stage, activate, and report
 /// `SuccessfullyLoaded`.
 ///
-/// Unmount hooks MUST NOT panic (they run during rollback and revocation).
+/// Backends serving mounted pack assets independently MUST gate every read on
+/// the supplied [`MountedPackLease::is_live`] / [`MountedPackLease::is_live_for`]
+/// so revocation of the bound Step 19 snapshot or Step 24 unmount, rollback, or
+/// drop takes effect immediately. Unmount hooks MUST NOT panic (they run during
+/// rollback, revocation, and drop).
 pub trait ResourcePackAssetMounter {
     fn mount_verified_pack(
         &mut self,
         epoch: u64,
         pack: &VerifiedResourcePack,
         archive: &ResourcePackArchive,
+        lease: MountedPackLease,
     ) -> Result<()>;
     fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>);
     fn verify_clean_state(&self) -> Result<()>;
@@ -2044,13 +2107,14 @@ pub trait ResourcePackAssetMounter {
 /// a host can never acknowledge `SuccessfullyLoaded` without live asset
 /// mounting. Use [`Self::with_asset_mounter`] to attach a host
 /// [`ResourcePackAssetMounter`] that mounts the exact verified
-/// [`ResourcePackArchive`] before activation succeeds.
+/// [`ResourcePackArchive`] with a live [`MountedPackLease`] before activation
+/// succeeds.
 pub struct ResourceSemanticsEndpoint {
     staged_datapack: Option<PublishedDatapackState>,
     active_datapack: Option<PublishedDatapackState>,
 
     staged_packs: BTreeMap<[u8; 16], (VerifiedResourcePack, ResourcePackArchive)>,
-    active_packs: BTreeMap<[u8; 16], (VerifiedResourcePack, ResourcePackArchive)>,
+    active_packs: BTreeMap<[u8; 16], (VerifiedResourcePack, ResourcePackArchive, Arc<AtomicBool>)>,
     max_total_archive_bytes: usize,
     mounter: Option<Box<dyn ResourcePackAssetMounter>>,
 }
@@ -2099,17 +2163,132 @@ impl ResourceSemanticsEndpoint {
         }
     }
 
-    /// Override the aggregate staged + active archive byte cap retained by this
-    /// endpoint (must be within `1..=MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES`).
-    pub fn with_max_total_archive_bytes(mut self, max_bytes: usize) -> Result<Self> {
+    fn retained_archive_bytes(&self) -> usize {
+        self.staged_packs
+            .values()
+            .map(|(_, a)| a.raw_archive_bytes.len())
+            .chain(
+                self.active_packs
+                    .values()
+                    .map(|(_, a, _)| a.raw_archive_bytes.len()),
+            )
+            .fold(0usize, usize::saturating_add)
+    }
+
+    /// Update the aggregate staged + active archive byte cap retained by this
+    /// endpoint (must be within `1..=MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES` and
+    /// at least the total bytes currently staged or active).
+    pub fn set_max_total_archive_bytes(&mut self, max_bytes: usize) -> Result<()> {
         if max_bytes == 0 {
             return Err(Error::Invalid("max_total_archive_bytes"));
         }
         if max_bytes > MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES {
             return Err(Error::Limit("max_total_archive_bytes"));
         }
+        if max_bytes < self.retained_archive_bytes() {
+            return Err(Error::Limit(
+                "max_total_archive_bytes below currently retained archives",
+            ));
+        }
         self.max_total_archive_bytes = max_bytes;
+        Ok(())
+    }
+
+    /// Override the aggregate staged + active archive byte cap retained by this
+    /// endpoint (must be within `1..=MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES` and
+    /// at least the total bytes currently staged or active).
+    pub fn with_max_total_archive_bytes(mut self, max_bytes: usize) -> Result<Self> {
+        self.set_max_total_archive_bytes(max_bytes)?;
         Ok(self)
+    }
+
+    /// Borrow the attached asset mounter, if any.
+    pub fn asset_mounter(&self) -> Option<&dyn ResourcePackAssetMounter> {
+        self.mounter.as_deref()
+    }
+
+    /// Mutably borrow the attached asset mounter, if any, for recovery or
+    /// quarantine after a failed unmount.
+    pub fn asset_mounter_mut(&mut self) -> Option<&mut (dyn ResourcePackAssetMounter + 'static)> {
+        self.mounter.as_deref_mut()
+    }
+
+    /// Revoke all mounted leases, clear local records, and return ownership of
+    /// the attached sole-owner asset mounter for external recovery or
+    /// quarantine.
+    pub fn into_asset_mounter(mut self) -> Option<Box<dyn ResourcePackAssetMounter>> {
+        for (_, _, revoked) in self.active_packs.values() {
+            revoked.store(true, Ordering::Release);
+        }
+        self.staged_packs.clear();
+        self.active_packs.clear();
+        self.mounter.take()
+    }
+
+    /// Retry epoch teardown/unmount and verify the endpoint and mounter are
+    /// clean afterward.
+    pub fn retry_unmount_epoch(&mut self, epoch: u64) -> Result<()> {
+        self.revoke_epoch(epoch);
+        self.verify_clean_state()
+    }
+
+    /// Eagerly remove and unmount any staged or active state bound to a
+    /// revoked Step 19 [`PublishedContentSnapshot`]. Returns the number of
+    /// distinct resource packs pruned.
+    pub fn prune_revoked_mounts(&mut self) -> usize {
+        if self.staged_datapack.as_ref().is_some_and(|s| {
+            s.content_snapshot
+                .as_ref()
+                .is_some_and(PublishedContentSnapshot::is_revoked)
+        }) {
+            self.staged_datapack = None;
+        }
+        if self.active_datapack.as_ref().is_some_and(|s| {
+            s.content_snapshot
+                .as_ref()
+                .is_some_and(PublishedContentSnapshot::is_revoked)
+        }) {
+            self.active_datapack = None;
+        }
+        let mut to_unmount: BTreeSet<(u64, [u8; 16])> = BTreeSet::new();
+        for (id, (p, _)) in &self.staged_packs {
+            if p.content_snapshot
+                .as_ref()
+                .is_some_and(PublishedContentSnapshot::is_revoked)
+            {
+                to_unmount.insert((p.epoch, *id));
+            }
+        }
+        for (id, (p, _, _)) in &self.active_packs {
+            if p.content_snapshot
+                .as_ref()
+                .is_some_and(PublishedContentSnapshot::is_revoked)
+            {
+                to_unmount.insert((p.epoch, *id));
+            }
+        }
+        for &(epoch, pack_id) in &to_unmount {
+            if self
+                .staged_packs
+                .get(&pack_id)
+                .is_some_and(|(p, _)| p.epoch == epoch)
+            {
+                self.staged_packs.remove(&pack_id);
+            }
+            if self
+                .active_packs
+                .get(&pack_id)
+                .is_some_and(|(p, _, _)| p.epoch == epoch)
+            {
+                if let Some((_, _, revoked)) = self.active_packs.remove(&pack_id) {
+                    revoked.store(true, Ordering::Release);
+                }
+            }
+            if let Some(mounter) = self.mounter.as_mut() {
+                mounter.unmount_pack(epoch, Some(pack_id));
+            }
+        }
+        to_unmount.len()
     }
 
     /// Return the active datapack state only if `(epoch, lifetime)` matches and
@@ -2133,8 +2312,10 @@ impl ResourceSemanticsEndpoint {
     ) -> Vec<&VerifiedResourcePack> {
         self.active_packs
             .values()
-            .map(|(pack, _)| pack)
-            .filter(|p| p.is_valid_for(epoch, lifetime))
+            .filter(|(pack, _, revoked)| {
+                !revoked.load(Ordering::Acquire) && pack.is_valid_for(epoch, lifetime)
+            })
+            .map(|(pack, _, _)| pack)
             .collect()
     }
 
@@ -2148,8 +2329,10 @@ impl ResourceSemanticsEndpoint {
     ) -> Option<&ResourcePackArchive> {
         self.active_packs
             .get(&pack_id)
-            .filter(|(pack, _)| pack.is_valid_for(epoch, lifetime))
-            .map(|(_, archive)| archive)
+            .filter(|(pack, _, revoked)| {
+                !revoked.load(Ordering::Acquire) && pack.is_valid_for(epoch, lifetime)
+            })
+            .map(|(_, archive, _)| archive)
     }
 
     /// Look up one resolved dynamic registry entry, failing closed on wrong
@@ -2286,12 +2469,7 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         if self.active_packs.contains_key(&pack.id) {
             return Err(Error::State("resource pack already active"));
         }
-        let current_bytes: usize = self
-            .staged_packs
-            .values()
-            .chain(self.active_packs.values())
-            .map(|(_, a)| a.raw_archive_bytes.len())
-            .sum();
+        let current_bytes = self.retained_archive_bytes();
         bounded_add(
             current_bytes,
             archive.raw_archive_bytes.len(),
@@ -2314,6 +2492,32 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
     }
 
     fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
+        struct LeaseAbortGuard {
+            revoked: Arc<AtomicBool>,
+            armed: bool,
+        }
+        impl Drop for LeaseAbortGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.revoked.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        if self.mounter.is_none() {
+            return Err(Error::UnsupportedTask(
+                "no ResourcePackAssetMounter attached; refusing to acknowledge resource pack without live asset mount"
+                    .into(),
+            ));
+        }
+        if self.retained_archive_bytes() > self.max_total_archive_bytes {
+            return Err(Error::Limit("endpoint active resource pack total bytes"));
+        }
+        let endpoint_revoked = Arc::new(AtomicBool::new(false));
+        let mut lease_guard = LeaseAbortGuard {
+            revoked: Arc::clone(&endpoint_revoked),
+            armed: true,
+        };
         let Some(mounter) = self.mounter.as_mut() else {
             return Err(Error::UnsupportedTask(
                 "no ResourcePackAssetMounter attached; refusing to acknowledge resource pack without live asset mount"
@@ -2327,7 +2531,15 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                         "staged resource pack content snapshot was revoked before activation",
                     ));
                 }
-                mounter.mount_verified_pack(epoch, p, archive)?;
+                let lease = MountedPackLease {
+                    epoch,
+                    pack_id,
+                    lifetime: p.lifetime.clone(),
+                    semantic_digest: p.semantic_digest,
+                    endpoint_revoked: Arc::clone(&endpoint_revoked),
+                    content_snapshot: p.content_snapshot.clone(),
+                };
+                mounter.mount_verified_pack(epoch, p, archive, lease)?;
                 if !p.is_valid_for(epoch, &p.lifetime) {
                     mounter.unmount_pack(epoch, Some(pack_id));
                     return Err(Error::State(
@@ -2337,11 +2549,13 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
             }
             _ => return Err(Error::State("no staged resource pack for epoch")),
         }
-        let staged = self
+        let (pack, archive) = self
             .staged_packs
             .remove(&pack_id)
             .ok_or(Error::State("no staged resource pack"))?;
-        self.active_packs.insert(pack_id, staged);
+        lease_guard.armed = false;
+        self.active_packs
+            .insert(pack_id, (pack, archive, endpoint_revoked));
         Ok(())
     }
 
@@ -2356,9 +2570,11 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         if self
             .active_packs
             .get(&pack_id)
-            .is_some_and(|(p, _)| p.epoch == epoch)
+            .is_some_and(|(p, _, _)| p.epoch == epoch)
         {
-            self.active_packs.remove(&pack_id);
+            if let Some((_, _, revoked)) = self.active_packs.remove(&pack_id) {
+                revoked.store(true, Ordering::Release);
+            }
         }
         if let Some(mounter) = self.mounter.as_mut() {
             mounter.unmount_pack(epoch, Some(pack_id));
@@ -2378,14 +2594,23 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                 if self
                     .active_packs
                     .get(&id)
-                    .is_some_and(|(p, _)| p.epoch == epoch)
+                    .is_some_and(|(p, _, _)| p.epoch == epoch)
                 {
-                    self.active_packs.remove(&id);
+                    if let Some((_, _, revoked)) = self.active_packs.remove(&id) {
+                        revoked.store(true, Ordering::Release);
+                    }
                 }
             }
             None => {
                 self.staged_packs.retain(|_, (p, _)| p.epoch != epoch);
-                self.active_packs.retain(|_, (p, _)| p.epoch != epoch);
+                self.active_packs.retain(|_, (p, _, revoked)| {
+                    if p.epoch == epoch {
+                        revoked.store(true, Ordering::Release);
+                        false
+                    } else {
+                        true
+                    }
+                });
             }
         }
         if let Some(mounter) = self.mounter.as_mut() {
@@ -2428,9 +2653,91 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
     }
 }
 
+impl Drop for ResourceSemanticsEndpoint {
+    fn drop(&mut self) {
+        let mut epochs: BTreeSet<u64> = BTreeSet::new();
+        for (p, _) in self.staged_packs.values() {
+            epochs.insert(p.epoch);
+        }
+        for (p, _, revoked) in self.active_packs.values() {
+            revoked.store(true, Ordering::Release);
+            epochs.insert(p.epoch);
+        }
+        self.staged_packs.clear();
+        self.active_packs.clear();
+        if let Some(mounter) = self.mounter.as_mut() {
+            for epoch in epochs {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    mounter.unmount_pack(epoch, None);
+                }));
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Session outcomes, evidence, and rollback guards
 // ============================================================================
+
+/// Error returned by [`ResourceSemanticsSession::into_consumer`] when teardown
+/// or clean-state verification fails.
+///
+/// Preserves ownership of the consumer so a host with sole ownership of its
+/// [`ResourcePackAssetMounter`] or consumer handle can retry cleanup or
+/// quarantine it rather than dropping the only handle.
+pub struct ConsumerHandoffError<C> {
+    error: Error,
+    consumer: Option<C>,
+}
+
+impl<C> fmt::Debug for ConsumerHandoffError<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsumerHandoffError")
+            .field("error", &self.error)
+            .field("has_consumer", &self.consumer.is_some())
+            .finish()
+    }
+}
+
+impl<C> fmt::Display for ConsumerHandoffError<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl<C> std::error::Error for ConsumerHandoffError<C> {}
+
+impl<C> From<ConsumerHandoffError<C>> for Error {
+    fn from(err: ConsumerHandoffError<C>) -> Self {
+        err.error
+    }
+}
+
+impl<C> ConsumerHandoffError<C> {
+    pub fn error(&self) -> &Error {
+        &self.error
+    }
+
+    pub fn into_error(self) -> Error {
+        self.error
+    }
+
+    pub fn consumer(&self) -> Option<&C> {
+        self.consumer.as_ref()
+    }
+
+    pub fn consumer_mut(&mut self) -> Option<&mut C> {
+        self.consumer.as_mut()
+    }
+
+    pub fn into_consumer(self) -> Option<C> {
+        self.consumer
+    }
+
+    pub fn into_parts(self) -> (Error, Option<C>) {
+        (self.error, self.consumer)
+    }
+}
 
 /// Lifecycle state of [`ResourceSemanticsSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4065,6 +4372,13 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         }
     }
 
+    /// Eagerly check whether the session lifetime and bound Step 19 snapshot
+    /// remain live, poisoning and revoking/unmounting the consumer immediately
+    /// if either has been revoked.
+    pub fn poll_snapshot_liveness(&mut self) -> Result<()> {
+        self.ensure_active()
+    }
+
     /// Verify task-local Step 24 completion evidence.
     ///
     /// Does **not** authorize configuration finish or play entry.
@@ -4121,15 +4435,28 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
 
     /// Close this session, revoke the epoch, verify clean consumer state, and
     /// return ownership of the consumer for reuse in a fresh reconnect epoch.
-    pub fn into_consumer(mut self) -> Result<C> {
+    ///
+    /// On teardown failure or dirty clean-state verification, returns
+    /// [`ConsumerHandoffError`] carrying the consumer back so sole-owner hosts
+    /// can retry cleanup or quarantine it.
+    pub fn into_consumer(mut self) -> std::result::Result<C, ConsumerHandoffError<C>> {
         self.close();
         let Some(consumer) = self.consumer.take() else {
-            return Err(Error::State("resource semantics consumer already taken"));
+            return Err(ConsumerHandoffError {
+                error: Error::State("resource semantics consumer already taken"),
+                consumer: None,
+            });
         };
-        if self.revocation_failed || consumer.verify_clean_state().is_err() {
-            return Err(Error::State(
-                "consumer cleanup failed during resource semantics handoff",
-            ));
+        let clean = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            consumer.verify_clean_state()
+        }))
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
+        if self.revocation_failed || !clean {
+            return Err(ConsumerHandoffError {
+                error: Error::State("consumer cleanup failed during resource semantics handoff"),
+                consumer: Some(consumer),
+            });
         }
         Ok(consumer)
     }

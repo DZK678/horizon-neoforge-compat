@@ -130,13 +130,22 @@ configuration/play resource packs on top of
     mounter. Hosts attach a `ResourcePackAssetMounter` via
     `ResourceSemanticsEndpoint::with_asset_mounter(...)` and may tighten the
     aggregate staged+active archive byte cap via
-    `with_max_total_archive_bytes(...)` (default `64 MiB`). On stage it
-    verifies archive SHA-1/SHA-256/`semantic_digest` (including full
-    `PackMetadata`) and enforces the aggregate byte budget; on activate it
-    calls `mount_verified_pack` before exposing the pack as active; on
-    rollback/pop/revoke it calls `unmount_pack`; and `verify_clean_state` checks
-    the mounter too. It retains each verified archive alongside its descriptor
-    and exposes `active_resource_pack_archive`.
+    `set_max_total_archive_bytes(...)` / `with_max_total_archive_bytes(...)`
+    (default `64 MiB`; lowering below currently retained staged+active bytes is
+    refused, and activation rechecks the cap). On stage it verifies archive
+    SHA-1/SHA-256/`semantic_digest` (including full `PackMetadata`) and
+    enforces the aggregate byte budget; on activate it hands a `Send + Sync`
+    `MountedPackLease` to `mount_verified_pack` before exposing the pack as
+    active so independent asset backends gate reads on `lease.is_live()` /
+    `lease.is_live_for(...)` (immediately invalidating on Step 19 snapshot
+    revocation as well as Step 24 unmount, rollback, or `Drop`); on
+    rollback/pop/revoke/`Drop` it revokes the lease and calls `unmount_pack`;
+    and `verify_clean_state` checks the mounter too. It retains each verified
+    archive alongside its descriptor and exposes `active_resource_pack_archive`.
+  - `ResourceSemanticsSession::poll_snapshot_liveness()` eagerly poisons and
+    unmounts/revokes the consumer when a bound Step 19 snapshot or content
+    lifetime is revoked, and `ResourceSemanticsEndpoint::prune_revoked_mounts()`
+    removes and unmounts any endpoint state bound to a revoked snapshot.
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
     validate registry wire-order integrity, reject already-revoked snapshots,
@@ -146,7 +155,12 @@ configuration/play resource packs on top of
   - Live reads on `ResourceSemanticsEndpoint` automatically fail closed once a
     bound Step 19 `PublishedContentSnapshot::is_revoked()` becomes `true`.
   - `into_consumer()` closes, revokes, verifies clean consumer state, and
-    supports clean reconnect handoff across fresh epochs/lifetimes.
+    supports clean reconnect handoff across fresh epochs/lifetimes. On teardown
+    failure or dirty clean-state verification it returns
+    `ConsumerHandoffError<C>` carrying the consumer back so sole-owner hosts
+    can call `ResourceSemanticsEndpoint::retry_unmount_epoch(...)`, borrow via
+    `asset_mounter()` / `asset_mounter_mut()`, or extract the mounter via
+    `into_asset_mounter()` for quarantine.
 - **Content surface audit alignment (`src/recipes_tags.rs`)**:
   - Replaces `ContentSurfaceDisposition::DeferredToStep24` with
     `ImplementedInStep24` and promotes all 9 Step 24 wire packets

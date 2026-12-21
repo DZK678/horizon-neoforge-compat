@@ -15,18 +15,19 @@ use horizon_neoforge_compat::{
     registry::Snapshot,
     registry_sync::RegistrySyncHost,
     resource_semantics::{
-        validate_resource_pack_url, CertifiedKnownPack, DatapackEntrySemanticValidator,
-        DatapackSemanticDomain, HostResourceSemanticsInventory, ImplementedDomainProof, KnownPack,
-        LocalPackRegistryEntry, PackFormatRange, PackKind, PackMetadata, PackOverlaySpec,
-        PublishedDatapackState, ResolvedDatapackEntrySource, ResourceAssetDomain,
-        ResourcePackAction, ResourcePackApplyOutcome, ResourcePackArchive, ResourcePackAsset,
-        ResourcePackAssetMounter, ResourcePackHash, ResourcePackOfferToken, ResourcePackPopPacket,
-        ResourcePackPushDecision, ResourcePackPushPacket, ResourcePackRejectionReason,
-        ResourcePackResponsePacket, ResourcePackSemanticValidator, ResourceSemanticsConsumer,
-        ResourceSemanticsEndpoint, ResourceSemanticsLimits, ResourceSemanticsSession,
-        ResourceSemanticsUnavailableReason, ResourceSessionState, SelectKnownPacksPacket,
-        Sha1Digest, Sha256Digest, VerifiedResourcePack, DATA_PACK_FORMAT_1_21_1,
-        MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES, RESOURCE_PACK_FORMAT_1_21_1,
+        validate_resource_pack_url, CertifiedKnownPack, ConsumerHandoffError,
+        DatapackEntrySemanticValidator, DatapackSemanticDomain, HostResourceSemanticsInventory,
+        ImplementedDomainProof, KnownPack, LocalPackRegistryEntry, MountedPackLease,
+        PackFormatRange, PackKind, PackMetadata, PackOverlaySpec, PublishedDatapackState,
+        ResolvedDatapackEntrySource, ResourceAssetDomain, ResourcePackAction,
+        ResourcePackApplyOutcome, ResourcePackArchive, ResourcePackAsset, ResourcePackAssetMounter,
+        ResourcePackHash, ResourcePackOfferToken, ResourcePackPopPacket, ResourcePackPushDecision,
+        ResourcePackPushPacket, ResourcePackRejectionReason, ResourcePackResponsePacket,
+        ResourcePackSemanticValidator, ResourceSemanticsConsumer, ResourceSemanticsEndpoint,
+        ResourceSemanticsLimits, ResourceSemanticsSession, ResourceSemanticsUnavailableReason,
+        ResourceSessionState, SelectKnownPacksPacket, Sha1Digest, Sha256Digest,
+        VerifiedResourcePack, DATA_PACK_FORMAT_1_21_1, MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES,
+        RESOURCE_PACK_FORMAT_1_21_1,
     },
     task_order::{ConfigurationTaskBundle, ConfigurationTaskRunner, TaskGraphPolicy},
     Error, Result, MINECRAFT, NEOFORGE, PROTOCOL,
@@ -356,7 +357,15 @@ struct MounterState {
     fail_mount: bool,
     leave_dirty_on_unmount: bool,
     unmount_calls: usize,
-    mounted: BTreeMap<[u8; 16], (u64, Sha256Digest)>,
+    mounted: BTreeMap<[u8; 16], (u64, Sha256Digest, MountedPackLease)>,
+}
+
+impl MounterState {
+    fn can_serve(&self, pack_id: [u8; 16], epoch: u64, lt: &ContentLifetime) -> bool {
+        self.mounted
+            .get(&pack_id)
+            .is_some_and(|(_, _, lease)| lease.is_live_for(epoch, lt))
+    }
 }
 
 struct RecordingAssetMounter {
@@ -369,12 +378,14 @@ impl ResourcePackAssetMounter for RecordingAssetMounter {
         epoch: u64,
         pack: &VerifiedResourcePack,
         _archive: &ResourcePackArchive,
+        lease: MountedPackLease,
     ) -> Result<()> {
         let mut st = self.state.borrow_mut();
         if st.fail_mount {
             return Err(Error::State("injected mount failure"));
         }
-        st.mounted.insert(pack.id, (epoch, pack.semantic_digest));
+        st.mounted
+            .insert(pack.id, (epoch, pack.semantic_digest, lease));
         Ok(())
     }
 
@@ -386,11 +397,11 @@ impl ResourcePackAssetMounter for RecordingAssetMounter {
         }
         match pack_id {
             Some(id) => {
-                if st.mounted.get(&id).map(|(e, _)| *e) == Some(epoch) {
+                if st.mounted.get(&id).map(|(e, _, _)| *e) == Some(epoch) {
                     st.mounted.remove(&id);
                 }
             }
-            None => st.mounted.retain(|_, (e, _)| *e != epoch),
+            None => st.mounted.retain(|_, (e, _, _)| *e != epoch),
         }
     }
 
@@ -3850,4 +3861,282 @@ fn aggregate_active_resource_pack_byte_budget_enforced_and_freed_on_pop() {
         ep.stage_resource_pack(1, &pack_b, &arch),
         Err(Error::Limit(_))
     ));
+
+    // Lowering the byte cap below currently staged bytes refuses without losing the staged pack.
+    assert!(matches!(
+        ep.set_max_total_archive_bytes(16),
+        Err(Error::Limit(_))
+    ));
+    ep.set_max_total_archive_bytes(20).unwrap();
+    ep.activate_resource_pack(1, pack_a.id).unwrap();
+
+    // Lowering the byte cap below currently active bytes also refuses (both mutating and consuming).
+    assert!(matches!(
+        ep.set_max_total_archive_bytes(16),
+        Err(Error::Limit(_))
+    ));
+    assert!(matches!(
+        ep.with_max_total_archive_bytes(16),
+        Err(Error::Limit(_))
+    ));
+}
+
+#[test]
+fn mounted_pack_lease_revokes_immediately_on_step19_revocation_and_prunes() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MountedPackLease>();
+
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (mut host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw = b"lease-bound-pack-bytes";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    // 1. Step 19 snapshot rotation immediately invalidates MountedPackLease before any Step 24 call.
+    let m_state = Rc::new(RefCell::new(MounterState::default()));
+    let mut sess = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+            state: m_state.clone(),
+        })),
+    )
+    .unwrap();
+    sess.bind_content_snapshot(snap.clone()).unwrap();
+    let p1 = pack_uuid(41);
+    let t1 = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(p1, "https://cdn.example.org/lease1.zip", &sha1, false, None),
+    );
+    let applied = match sess.verify_and_apply_resource_pack(t1, &arch).unwrap() {
+        ResourcePackApplyOutcome::Applied { pack, .. } => *pack,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    let lease = m_state.borrow().mounted.get(&p1).unwrap().2.clone();
+    assert_eq!(lease.epoch(), 1);
+    assert_eq!(lease.pack_id(), p1);
+    assert_eq!(lease.lifetime(), &lt);
+    assert_eq!(lease.semantic_digest(), applied.semantic_digest);
+    assert_eq!(lease.content_publication_id(), Some(snap.publication_id()));
+    assert!(lease.is_live());
+    assert!(lease.is_live_for(1, &lt));
+    assert!(m_state.borrow().can_serve(p1, 1, &lt));
+
+    // Rotate Step 19 host without calling any Step 24 method.
+    host.rotate_lifetime(lifetime(2));
+    assert!(!lease.is_live());
+    assert!(!lease.is_live_for(1, &lt));
+    assert!(!m_state.borrow().can_serve(p1, 1, &lt));
+
+    // poll_snapshot_liveness eagerly poisons the session and unmounts the backend.
+    assert!(matches!(
+        sess.poll_snapshot_liveness(),
+        Err(Error::State(_))
+    ));
+    assert_eq!(sess.state(), ResourceSessionState::Failed);
+    assert!(m_state.borrow().mounted.is_empty());
+    assert!(m_state.borrow().unmount_calls >= 1);
+
+    // 2. Direct endpoint prune_revoked_mounts removes & unmounts packs bound to revoked snapshots.
+    let (mut host2, snap2) = commit_step19_snapshot(1, lt.clone());
+    let m2 = Rc::new(RefCell::new(MounterState::default()));
+    let mut ep2 = ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+        state: m2.clone(),
+    }));
+    let mut pack2 = applied.clone();
+    pack2.id = pack_uuid(42);
+    pack2.content_publication_id = Some(snap2.publication_id());
+    pack2.content_snapshot = Some(snap2);
+    ep2.stage_resource_pack(1, &pack2, &arch).unwrap();
+    ep2.activate_resource_pack(1, pack2.id).unwrap();
+    let lease2 = m2.borrow().mounted.get(&pack2.id).unwrap().2.clone();
+    assert!(lease2.is_live());
+    host2.rotate_lifetime(lifetime(2));
+    assert!(!lease2.is_live());
+    assert_eq!(ep2.prune_revoked_mounts(), 1);
+    assert!(m2.borrow().mounted.is_empty());
+    assert!(ep2.verify_clean_state().is_ok());
+
+    // 3. Dropping an endpoint without explicit revoke flips its lease dead and invokes unmount_pack.
+    let (_host3, snap3) = commit_step19_snapshot(1, lt.clone());
+    let m3 = Rc::new(RefCell::new(MounterState::default()));
+    let mut ep3 = ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+        state: m3.clone(),
+    }));
+    let mut pack3 = applied;
+    pack3.id = pack_uuid(43);
+    pack3.content_publication_id = Some(snap3.publication_id());
+    pack3.content_snapshot = Some(snap3);
+    ep3.stage_resource_pack(1, &pack3, &arch).unwrap();
+    ep3.activate_resource_pack(1, pack3.id).unwrap();
+    let lease3 = m3.borrow().mounted.get(&pack3.id).unwrap().2.clone();
+    assert!(lease3.is_live());
+    drop(ep3);
+    assert!(!lease3.is_live());
+    assert!(m3.borrow().mounted.is_empty());
+    assert!(m3.borrow().unmount_calls >= 1);
+}
+
+#[test]
+fn failed_into_consumer_handoff_preserves_sole_owner_endpoint_for_retry_and_quarantine() {
+    struct SoleOwnerRetryMounter {
+        mounted: BTreeMap<[u8; 16], (u64, MountedPackLease)>,
+        fail_unmounts_remaining: usize,
+        observed_lease_tx: std::sync::mpsc::Sender<MountedPackLease>,
+    }
+
+    impl ResourcePackAssetMounter for SoleOwnerRetryMounter {
+        fn mount_verified_pack(
+            &mut self,
+            epoch: u64,
+            pack: &VerifiedResourcePack,
+            _archive: &ResourcePackArchive,
+            lease: MountedPackLease,
+        ) -> Result<()> {
+            let _ = self.observed_lease_tx.send(lease.clone());
+            self.mounted.insert(pack.id, (epoch, lease));
+            Ok(())
+        }
+
+        fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+            if self.fail_unmounts_remaining > 0 {
+                self.fail_unmounts_remaining -= 1;
+                return;
+            }
+            match pack_id {
+                Some(id) => {
+                    if self.mounted.get(&id).map(|(e, _)| *e) == Some(epoch) {
+                        self.mounted.remove(&id);
+                    }
+                }
+                None => self.mounted.retain(|_, (e, _)| *e != epoch),
+            }
+        }
+
+        fn verify_clean_state(&self) -> Result<()> {
+            if self.mounted.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::State("sole-owner mounter left dirty"))
+            }
+        }
+    }
+
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (_host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw = b"sole-owner-handoff-bytes";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+
+    // Case A: transient unmount failure returns dirty endpoint via ConsumerHandoffError;
+    // retrying unmount cleans it so epoch 2 can reuse it safely.
+    let (tx_a, rx_a) = std::sync::mpsc::channel();
+    let ep_a = ResourceSemanticsEndpoint::with_asset_mounter(Box::new(SoleOwnerRetryMounter {
+        mounted: BTreeMap::new(),
+        fail_unmounts_remaining: 1,
+        observed_lease_tx: tx_a,
+    }));
+    let mut sess1 =
+        ResourceSemanticsSession::new(1, default_resource_inventory(lt.clone(), limits), ep_a)
+            .unwrap();
+    sess1.bind_content_snapshot(snap).unwrap();
+    let tok1 = accept_push(
+        &mut sess1,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(51),
+            "https://cdn.example.org/so1.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        sess1.verify_and_apply_resource_pack(tok1, &arch).unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    let lease_a = rx_a.try_recv().unwrap();
+    assert!(lease_a.is_live());
+
+    let handoff_err: ConsumerHandoffError<ResourceSemanticsEndpoint> = sess1
+        .into_consumer()
+        .expect_err("dirty mounter must fail handoff");
+    assert!(matches!(handoff_err.error(), Error::State(_)));
+    assert!(!lease_a.is_live());
+    let mut dirty_ep = handoff_err
+        .into_consumer()
+        .expect("sole-owner endpoint preserved on failed handoff");
+    assert!(dirty_ep.verify_clean_state().is_err());
+
+    // Retry cleanup on the recovered endpoint, then reuse in epoch 2.
+    dirty_ep.retry_unmount_epoch(1).unwrap();
+    assert!(dirty_ep.verify_clean_state().is_ok());
+
+    let lt2 = lifetime(2);
+    let (_host2, snap2) = commit_step19_snapshot(2, lt2.clone());
+    let mut sess2 =
+        ResourceSemanticsSession::new(2, default_resource_inventory(lt2, limits), dirty_ep)
+            .unwrap();
+    sess2.bind_content_snapshot(snap2).unwrap();
+    let tok2 = accept_push(
+        &mut sess2,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(52),
+            "https://cdn.example.org/so2.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        sess2.verify_and_apply_resource_pack(tok2, &arch).unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    let recovered_clean = sess2.into_consumer().expect("clean retry handoff");
+    assert!(recovered_clean.verify_clean_state().is_ok());
+
+    // Case B: permanently stuck mounter can still be extracted for quarantine via into_asset_mounter.
+    let (tx_b, rx_b) = std::sync::mpsc::channel();
+    let ep_b = ResourceSemanticsEndpoint::with_asset_mounter(Box::new(SoleOwnerRetryMounter {
+        mounted: BTreeMap::new(),
+        fail_unmounts_remaining: usize::MAX,
+        observed_lease_tx: tx_b,
+    }));
+    let (_host_b, snap_b) = commit_step19_snapshot(1, lt.clone());
+    let mut sess_b =
+        ResourceSemanticsSession::new(1, default_resource_inventory(lt, limits), ep_b).unwrap();
+    sess_b.bind_content_snapshot(snap_b).unwrap();
+    let tok_b = accept_push(
+        &mut sess_b,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(53),
+            "https://cdn.example.org/so3.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        sess_b.verify_and_apply_resource_pack(tok_b, &arch).unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    let lease_b = rx_b.try_recv().unwrap();
+    let err_b = sess_b
+        .into_consumer()
+        .expect_err("stuck mounter must fail handoff");
+    let mut stuck_ep = err_b
+        .into_consumer()
+        .expect("sole-owner endpoint preserved for quarantine");
+    assert!(stuck_ep.asset_mounter().is_some());
+    assert!(stuck_ep.asset_mounter_mut().is_some());
+    let mounter = stuck_ep
+        .into_asset_mounter()
+        .expect("sole-owner mounter extracted");
+    assert!(!lease_b.is_live());
+    assert!(mounter.verify_clean_state().is_err());
 }
