@@ -20,12 +20,13 @@ use horizon_neoforge_compat::{
         LocalPackRegistryEntry, PackFormatRange, PackKind, PackMetadata, PackOverlaySpec,
         PublishedDatapackState, ResolvedDatapackEntrySource, ResourceAssetDomain,
         ResourcePackAction, ResourcePackApplyOutcome, ResourcePackArchive, ResourcePackAsset,
-        ResourcePackHash, ResourcePackOfferToken, ResourcePackPopPacket, ResourcePackPushDecision,
-        ResourcePackPushPacket, ResourcePackRejectionReason, ResourcePackResponsePacket,
-        ResourcePackSemanticValidator, ResourceSemanticsConsumer, ResourceSemanticsEndpoint,
-        ResourceSemanticsLimits, ResourceSemanticsSession, ResourceSemanticsUnavailableReason,
-        ResourceSessionState, SelectKnownPacksPacket, Sha1Digest, Sha256Digest,
-        VerifiedResourcePack, DATA_PACK_FORMAT_1_21_1, RESOURCE_PACK_FORMAT_1_21_1,
+        ResourcePackAssetMounter, ResourcePackHash, ResourcePackOfferToken, ResourcePackPopPacket,
+        ResourcePackPushDecision, ResourcePackPushPacket, ResourcePackRejectionReason,
+        ResourcePackResponsePacket, ResourcePackSemanticValidator, ResourceSemanticsConsumer,
+        ResourceSemanticsEndpoint, ResourceSemanticsLimits, ResourceSemanticsSession,
+        ResourceSemanticsUnavailableReason, ResourceSessionState, SelectKnownPacksPacket,
+        Sha1Digest, Sha256Digest, VerifiedResourcePack, DATA_PACK_FORMAT_1_21_1,
+        MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES, RESOURCE_PACK_FORMAT_1_21_1,
     },
     task_order::{ConfigurationTaskBundle, ConfigurationTaskRunner, TaskGraphPolicy},
     Error, Result, MINECRAFT, NEOFORGE, PROTOCOL,
@@ -350,6 +351,64 @@ struct FaultFlags {
     revokes: Vec<u64>,
 }
 
+#[derive(Default)]
+struct MounterState {
+    fail_mount: bool,
+    leave_dirty_on_unmount: bool,
+    unmount_calls: usize,
+    mounted: BTreeMap<[u8; 16], (u64, Sha256Digest)>,
+}
+
+struct RecordingAssetMounter {
+    state: Rc<RefCell<MounterState>>,
+}
+
+impl ResourcePackAssetMounter for RecordingAssetMounter {
+    fn mount_verified_pack(
+        &mut self,
+        epoch: u64,
+        pack: &VerifiedResourcePack,
+        _archive: &ResourcePackArchive,
+    ) -> Result<()> {
+        let mut st = self.state.borrow_mut();
+        if st.fail_mount {
+            return Err(Error::State("injected mount failure"));
+        }
+        st.mounted.insert(pack.id, (epoch, pack.semantic_digest));
+        Ok(())
+    }
+
+    fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
+        let mut st = self.state.borrow_mut();
+        st.unmount_calls += 1;
+        if st.leave_dirty_on_unmount {
+            return;
+        }
+        match pack_id {
+            Some(id) => {
+                if st.mounted.get(&id).map(|(e, _)| *e) == Some(epoch) {
+                    st.mounted.remove(&id);
+                }
+            }
+            None => st.mounted.retain(|_, (e, _)| *e != epoch),
+        }
+    }
+
+    fn verify_clean_state(&self) -> Result<()> {
+        if self.state.borrow().mounted.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::State("recording asset mounter left dirty"))
+        }
+    }
+}
+
+fn mounted_endpoint() -> ResourceSemanticsEndpoint {
+    ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+        state: Rc::new(RefCell::new(MounterState::default())),
+    }))
+}
+
 struct FaultConsumer {
     inner: ResourceSemanticsEndpoint,
     flags: Rc<RefCell<FaultFlags>>,
@@ -358,7 +417,7 @@ struct FaultConsumer {
 impl FaultConsumer {
     fn new(flags: Rc<RefCell<FaultFlags>>) -> Self {
         Self {
-            inner: ResourceSemanticsEndpoint::new(),
+            inner: mounted_endpoint(),
             flags,
         }
     }
@@ -1291,7 +1350,7 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap.clone()).unwrap();
@@ -1409,8 +1468,7 @@ fn resource_pack_matching_hash_and_format_still_fails_reload_on_unimplemented_do
         vec![],
     )
     .unwrap();
-    let mut s_no_ov =
-        ResourceSemanticsSession::new(1, no_ov_inv, ResourceSemanticsEndpoint::new()).unwrap();
+    let mut s_no_ov = ResourceSemanticsSession::new(1, no_ov_inv, mounted_endpoint()).unwrap();
     let p4 = pack_uuid(4);
     let t4 = accept_push(
         &mut s_no_ov,
@@ -1453,7 +1511,7 @@ fn resource_pack_inactive_overlay_ignored_and_builtin_neoforge_loader_supported(
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt, limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap).unwrap();
@@ -1519,7 +1577,7 @@ fn resource_pack_content_references_validator_and_hash_mismatch() {
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt, limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap).unwrap();
@@ -1638,7 +1696,7 @@ fn resource_pack_required_vs_optional_failure_policy_and_decline() {
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap.clone()).unwrap();
@@ -1755,7 +1813,7 @@ fn resource_pack_required_vs_optional_failure_policy_and_decline() {
     let mut s_strict = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt, strict_limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s_strict.bind_content_snapshot(snap).unwrap();
@@ -1811,7 +1869,7 @@ fn resource_pack_configuration_and_play_push_apply_pop_lifecycle() {
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap).unwrap();
@@ -1934,7 +1992,7 @@ fn full_step19_integration_and_revocation_cascades_immediately() {
     )
     .unwrap();
 
-    let mut sess = ResourceSemanticsSession::new(1, inv, ResourceSemanticsEndpoint::new()).unwrap();
+    let mut sess = ResourceSemanticsSession::new(1, inv, mounted_endpoint()).unwrap();
     sess.bind_content_snapshot(snap).unwrap();
 
     let offer = SelectKnownPacksPacket {
@@ -2221,7 +2279,7 @@ fn clean_reconnect_handoff_via_into_consumer_isolates_epochs() {
     let mut sess1 = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt1.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess1.bind_content_snapshot(s1_snap).unwrap();
@@ -2379,7 +2437,7 @@ fn unhashed_and_malformed_hash_resource_pack_policies() {
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap.clone()).unwrap();
@@ -2453,7 +2511,7 @@ fn unhashed_and_malformed_hash_resource_pack_policies() {
     let mut s2 = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt, opt_in),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s2.bind_content_snapshot(snap).unwrap();
@@ -2502,7 +2560,7 @@ fn direct_session_rotate_lifetime_revokes_consumer_and_poisons() {
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt1.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap).unwrap();
@@ -2564,7 +2622,7 @@ fn double_bind_backward_phase_and_oversized_archive_refuse() {
     let mut s1 = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s1.bind_content_snapshot(snap.clone()).unwrap();
@@ -2578,7 +2636,7 @@ fn double_bind_backward_phase_and_oversized_archive_refuse() {
     let mut s2 = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s2.bind_content_snapshot(snap.clone()).unwrap();
@@ -2604,7 +2662,7 @@ fn double_bind_backward_phase_and_oversized_archive_refuse() {
     let mut s3 = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s3.bind_content_snapshot(snap.clone()).unwrap();
@@ -2629,7 +2687,7 @@ fn double_bind_backward_phase_and_oversized_archive_refuse() {
     let mut s4 = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt, limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s4.bind_content_snapshot(snap).unwrap();
@@ -2788,7 +2846,7 @@ fn stale_canceled_resource_pack_offer_does_not_clobber_same_uuid_replacement() {
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap.clone()).unwrap();
@@ -2858,79 +2916,106 @@ fn stale_canceled_resource_pack_offer_does_not_clobber_same_uuid_replacement() {
     ));
     assert_eq!(sess.state(), ResourceSessionState::Failed);
 
-    // Stale prior-epoch offer token (epoch 1 < 2) is safely ignored on successor epoch 2
-    // without disturbing epoch 2's published datapack or active resource pack.
-    let (_h2, snap2) = commit_step19_snapshot(2, lt.clone());
-    let mut sess2 = ResourceSemanticsSession::new(
-        2,
+    // Stale prior-session offer token (even when the prior session used a higher caller epoch 99
+    // and the successor reconnect resets to epoch 1) is safely ignored without disturbing the
+    // successor's published datapack or active resource pack.
+    let (_h99, snap99) = commit_step19_snapshot(99, lt.clone());
+    let mut sess_hi = ResourceSemanticsSession::new(
+        99,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
-    sess2.bind_content_snapshot(snap2).unwrap();
+    sess_hi.bind_content_snapshot(snap99).unwrap();
+    let tok_ep99 = accept_push(
+        &mut sess_hi,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(76),
+            "https://cdn.example.org/ep99.zip",
+            &sha1_1,
+            false,
+            None,
+        ),
+    );
+    assert_eq!(tok_ep99.epoch(), 99);
+    assert_eq!(tok_ep99.session_id(), sess_hi.session_id());
+
+    let (_h_lo, snap_lo) = commit_step19_snapshot(1, lt.clone());
+    let mut sess_lo = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        mounted_endpoint(),
+    )
+    .unwrap();
+    assert!(tok_ep99.session_id() < sess_lo.session_id());
+    sess_lo.bind_content_snapshot(snap_lo).unwrap();
     let empty_offer = SelectKnownPacksPacket {
         known_packs: vec![],
     }
     .encode(limits)
     .unwrap();
-    sess2.handle_select_known_packs(&empty_offer).unwrap();
-    sess2.commit_datapack_state().unwrap();
-    let tok_ep2 = accept_push(
-        &mut sess2,
+    sess_lo.handle_select_known_packs(&empty_offer).unwrap();
+    sess_lo.commit_datapack_state().unwrap();
+    let tok_lo = accept_push(
+        &mut sess_lo,
         Phase::Play,
         &push_wire(
             pack_uuid(77),
-            "https://cdn.example.org/ep2.zip",
+            "https://cdn.example.org/ep1-reconnect.zip",
             &sha1_2,
             false,
             None,
         ),
     );
     assert!(matches!(
-        sess2
-            .verify_and_apply_resource_pack(tok_ep2, &arch2)
+        sess_lo
+            .verify_and_apply_resource_pack(tok_lo, &arch2)
             .unwrap(),
         ResourcePackApplyOutcome::Applied { .. }
     ));
 
-    assert!(matches!(
-        sess2.verify_and_apply_resource_pack(tok1, &arch1).unwrap(),
-        ResourcePackApplyOutcome::StaleOffer { offer } if offer == tok1
-    ));
-    assert_eq!(
-        sess2.report_resource_pack_download_failed(tok1).unwrap(),
-        None
-    );
-    assert_eq!(sess2.decline_optional_resource_pack(tok1).unwrap(), None);
-    assert_eq!(sess2.state(), ResourceSessionState::Active);
-    assert!(sess2
+    for stale_tok in [tok1, tok_ep99] {
+        assert!(matches!(
+            sess_lo
+                .verify_and_apply_resource_pack(stale_tok, &arch1)
+                .unwrap(),
+            ResourcePackApplyOutcome::StaleOffer { offer } if offer == stale_tok
+        ));
+        assert_eq!(
+            sess_lo
+                .report_resource_pack_download_failed(stale_tok)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            sess_lo.decline_optional_resource_pack(stale_tok).unwrap(),
+            None
+        );
+    }
+    assert_eq!(sess_lo.state(), ResourceSessionState::Active);
+    assert!(sess_lo
         .consumer()
         .unwrap()
-        .active_datapack_state(2, &lt)
+        .active_datapack_state(1, &lt)
         .is_some());
     assert_eq!(
-        sess2
+        sess_lo
             .consumer()
             .unwrap()
-            .active_resource_packs(2, &lt)
+            .active_resource_packs(1, &lt)
             .len(),
         1
     );
 
-    // Future-epoch offer token (epoch 2 > 1) delivered backwards fails closed and poisons.
-    let (_h1_b, snap1_b) = commit_step19_snapshot(1, lt.clone());
-    let mut sess1_b = ResourceSemanticsSession::new(
-        1,
-        default_resource_inventory(lt, limits),
-        ResourceSemanticsEndpoint::new(),
-    )
-    .unwrap();
-    sess1_b.bind_content_snapshot(snap1_b).unwrap();
+    // Future-session offer token (session_id > target.session_id) delivered backwards to an earlier
+    // live session fails closed and poisons.
+    assert!(tok_lo.session_id() > sess_hi.session_id());
     assert!(matches!(
-        sess1_b.verify_and_apply_resource_pack(tok_ep2, &arch2),
+        sess_hi.verify_and_apply_resource_pack(tok_lo, &arch2),
         Err(Error::State(_))
     ));
-    assert_eq!(sess1_b.state(), ResourceSessionState::Failed);
+    assert_eq!(sess_hi.state(), ResourceSessionState::Failed);
 }
 
 #[test]
@@ -2962,9 +3047,7 @@ fn late_bind_content_snapshot_after_selection_or_push_refuses_and_poisons() {
     };
 
     // After select_known_packs + commit_datapack_state.
-    let mut s1 =
-        ResourceSemanticsSession::new(1, mk_no_req_inv(), ResourceSemanticsEndpoint::new())
-            .unwrap();
+    let mut s1 = ResourceSemanticsSession::new(1, mk_no_req_inv(), mounted_endpoint()).unwrap();
     s1.handle_select_known_packs(&offer).unwrap();
     s1.commit_datapack_state().unwrap();
     assert!(matches!(
@@ -2979,9 +3062,7 @@ fn late_bind_content_snapshot_after_selection_or_push_refuses_and_poisons() {
         .is_none());
 
     // After handle_resource_pack_push (pending).
-    let mut s2 =
-        ResourceSemanticsSession::new(1, mk_no_req_inv(), ResourceSemanticsEndpoint::new())
-            .unwrap();
+    let mut s2 = ResourceSemanticsSession::new(1, mk_no_req_inv(), mounted_endpoint()).unwrap();
     accept_push(
         &mut s2,
         Phase::Configuration,
@@ -3000,9 +3081,7 @@ fn late_bind_content_snapshot_after_selection_or_push_refuses_and_poisons() {
     assert_eq!(s2.state(), ResourceSessionState::Failed);
 
     // After verify_and_apply_resource_pack (active).
-    let mut s3 =
-        ResourceSemanticsSession::new(1, mk_no_req_inv(), ResourceSemanticsEndpoint::new())
-            .unwrap();
+    let mut s3 = ResourceSemanticsSession::new(1, mk_no_req_inv(), mounted_endpoint()).unwrap();
     let tok = accept_push(
         &mut s3,
         Phase::Configuration,
@@ -3073,7 +3152,7 @@ fn panicking_validators_poison_session_and_block_readiness() {
     let mut s_req = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s_req.bind_content_snapshot(snap.clone()).unwrap();
@@ -3107,7 +3186,7 @@ fn panicking_validators_poison_session_and_block_readiness() {
     let mut s_opt = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s_opt.bind_content_snapshot(snap.clone()).unwrap();
@@ -3136,7 +3215,7 @@ fn panicking_validators_poison_session_and_block_readiness() {
     let mut s_dp = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt, limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     s_dp.bind_content_snapshot(snap).unwrap();
@@ -3244,7 +3323,7 @@ fn snapshot_revocation_during_commit_callbacks_rolls_back_and_poisons() {
         content_publication_id: Some(snap1.publication_id()),
         content_snapshot: Some(snap1),
     };
-    let mut ep = ResourceSemanticsEndpoint::new();
+    let mut ep = mounted_endpoint();
     assert!(matches!(
         ep.stage_datapack_state(1, &revoked_dp),
         Err(Error::State(_))
@@ -3395,7 +3474,7 @@ fn optional_pack_validator_err_after_snapshot_revocation_poisons_immediately() {
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap).unwrap();
@@ -3440,7 +3519,11 @@ fn endpoint_retains_verified_archive_and_rejects_mismatched_stage_archive() {
     let pid = pack_uuid(93);
     let arch = sample_archive(
         raw,
-        resource_meta(vec![]),
+        resource_meta(vec![PackOverlaySpec {
+            directory: "ov_34".into(),
+            formats: PackFormatRange::single(34).unwrap(),
+            is_neoforge_overlay: false,
+        }]),
         vec![sample_asset(
             "assets/minecraft/textures/block/stone.png",
             None,
@@ -3452,7 +3535,7 @@ fn endpoint_retains_verified_archive_and_rejects_mismatched_stage_archive() {
     let mut sess = ResourceSemanticsSession::new(
         1,
         default_resource_inventory(lt.clone(), limits),
-        ResourceSemanticsEndpoint::new(),
+        mounted_endpoint(),
     )
     .unwrap();
     sess.bind_content_snapshot(snap.clone()).unwrap();
@@ -3473,20 +3556,51 @@ fn endpoint_retains_verified_archive_and_rejects_mismatched_stage_archive() {
         .active_resource_pack_archive(1, &lifetime(2), pid)
         .is_none());
 
-    // Tampered archive rejected directly by ResourceSemanticsEndpoint::stage_resource_pack.
-    let mut standalone = ResourceSemanticsEndpoint::new();
+    // Tampered archive bytes, assets, and metadata (kind, supported_formats, overlays) are all
+    // rejected directly by ResourceSemanticsEndpoint::stage_resource_pack.
+    let mut standalone = mounted_endpoint();
     let tampered = sample_archive(
         b"different-archive-bytes",
-        resource_meta(vec![]),
+        arch.metadata.clone(),
         arch.assets.clone(),
     );
     assert!(matches!(
         standalone.stage_resource_pack(1, &applied_pack, &tampered),
         Err(Error::State(_))
     ));
-    let tampered_assets = sample_archive(raw, resource_meta(vec![]), vec![]);
+    let tampered_assets = sample_archive(raw, arch.metadata.clone(), vec![]);
     assert!(matches!(
         standalone.stage_resource_pack(1, &applied_pack, &tampered_assets),
+        Err(Error::State(_))
+    ));
+    let mut wrong_kind = arch.clone();
+    wrong_kind.metadata.kind = PackKind::DataPack;
+    assert!(matches!(
+        standalone.stage_resource_pack(1, &applied_pack, &wrong_kind),
+        Err(Error::State(_))
+    ));
+    let mut wrong_supported = arch.clone();
+    wrong_supported.metadata.supported_formats = Some(PackFormatRange {
+        min_inclusive: 33,
+        max_inclusive: 34,
+    });
+    assert!(matches!(
+        standalone.stage_resource_pack(1, &applied_pack, &wrong_supported),
+        Err(Error::State(_))
+    ));
+    let mut wrong_overlay_range = arch.clone();
+    wrong_overlay_range.metadata.overlays[0].formats = PackFormatRange {
+        min_inclusive: 33,
+        max_inclusive: 34,
+    };
+    assert!(matches!(
+        standalone.stage_resource_pack(1, &applied_pack, &wrong_overlay_range),
+        Err(Error::State(_))
+    ));
+    let mut wrong_overlay_flag = arch.clone();
+    wrong_overlay_flag.metadata.overlays[0].is_neoforge_overlay = true;
+    assert!(matches!(
+        standalone.stage_resource_pack(1, &applied_pack, &wrong_overlay_flag),
         Err(Error::State(_))
     ));
 
@@ -3521,4 +3635,219 @@ fn endpoint_retains_verified_archive_and_rejects_mismatched_stage_archive() {
         .unwrap()
         .active_resource_pack_archive(1, &lt, pid2)
         .is_none());
+}
+
+#[test]
+fn unmounted_endpoint_refuses_resource_pack_activation_and_mounter_controls_lifecycle() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (_host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw = b"mount-gated-pack";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let arch = sample_archive(raw, resource_meta(vec![]), vec![]);
+    let offer = SelectKnownPacksPacket {
+        known_packs: vec![],
+    }
+    .encode(limits)
+    .unwrap();
+
+    // 1. Bare ResourceSemanticsEndpoint::new() (no mounter) refuses pack apply and never emits
+    // SuccessfullyLoaded.
+    let mut s_unmounted = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    s_unmounted.bind_content_snapshot(snap.clone()).unwrap();
+    s_unmounted.handle_select_known_packs(&offer).unwrap();
+    s_unmounted.commit_datapack_state().unwrap();
+    let tok_u = accept_push(
+        &mut s_unmounted,
+        Phase::Configuration,
+        &push_wire(
+            pack_uuid(1),
+            "https://cdn.example.org/unmounted.zip",
+            &sha1,
+            true,
+            None,
+        ),
+    );
+    match s_unmounted
+        .verify_and_apply_resource_pack(tok_u, &arch)
+        .unwrap()
+    {
+        ResourcePackApplyOutcome::Rejected {
+            reason: ResourcePackRejectionReason::HostApplyFailed(_),
+            responses,
+            epoch_poisoned: true,
+            ..
+        } => {
+            assert_eq!(
+                responses.iter().map(|r| r.action).collect::<Vec<_>>(),
+                vec![
+                    ResourcePackAction::Downloaded,
+                    ResourcePackAction::FailedReload
+                ]
+            );
+        }
+        other => panic!("expected unmounted refusal, got {other:?}"),
+    }
+    assert_eq!(s_unmounted.state(), ResourceSessionState::Failed);
+    assert!(s_unmounted.verify_ready_for_play_evidence().is_err());
+
+    // 2. Failing mount_verified_pack rolls back, calls unmount_pack, and emits FailedReload.
+    let m_fail = Rc::new(RefCell::new(MounterState {
+        fail_mount: true,
+        ..Default::default()
+    }));
+    let mut s_fail = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+            state: m_fail.clone(),
+        })),
+    )
+    .unwrap();
+    s_fail.bind_content_snapshot(snap.clone()).unwrap();
+    let tok_f = accept_push(
+        &mut s_fail,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(2),
+            "https://cdn.example.org/mount-fail.zip",
+            &sha1,
+            true,
+            None,
+        ),
+    );
+    assert!(matches!(
+        s_fail.verify_and_apply_resource_pack(tok_f, &arch).unwrap(),
+        ResourcePackApplyOutcome::Rejected {
+            reason: ResourcePackRejectionReason::HostApplyFailed(_),
+            responses,
+            epoch_poisoned: true,
+            ..
+        } if responses.iter().map(|r| r.action).collect::<Vec<_>>()
+            == vec![ResourcePackAction::Downloaded, ResourcePackAction::FailedReload]
+    ));
+    assert_eq!(m_fail.borrow().mounted.len(), 0);
+    assert!(m_fail.borrow().unmount_calls >= 1);
+
+    // 3. Mounter leaving dirty state on unmount fails into_consumer().
+    let m_dirty = Rc::new(RefCell::new(MounterState {
+        leave_dirty_on_unmount: true,
+        ..Default::default()
+    }));
+    let mut s_dirty = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt, limits),
+        ResourceSemanticsEndpoint::with_asset_mounter(Box::new(RecordingAssetMounter {
+            state: m_dirty,
+        })),
+    )
+    .unwrap();
+    s_dirty.bind_content_snapshot(snap).unwrap();
+    let tok_d = accept_push(
+        &mut s_dirty,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(3),
+            "https://cdn.example.org/dirty-mount.zip",
+            &sha1,
+            false,
+            None,
+        ),
+    );
+    assert!(matches!(
+        s_dirty
+            .verify_and_apply_resource_pack(tok_d, &arch)
+            .unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    assert!(s_dirty.into_consumer().is_err());
+}
+
+#[test]
+fn aggregate_active_resource_pack_byte_budget_enforced_and_freed_on_pop() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits {
+        max_resource_pack_archive_bytes: 20,
+        max_active_resource_pack_total_bytes: 32,
+        ..Default::default()
+    };
+    assert!(limits.max_active_resource_pack_total_bytes <= MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES);
+    let (_host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw = vec![0x5a_u8; 20];
+    let sha1 = Sha1Digest::compute(&raw).to_hex();
+    let arch = sample_archive(&raw, resource_meta(vec![]), vec![]);
+
+    let mut sess = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        mounted_endpoint().with_max_total_archive_bytes(32).unwrap(),
+    )
+    .unwrap();
+    sess.bind_content_snapshot(snap).unwrap();
+
+    // First 20-byte pack fits within 32-byte budget.
+    let p1 = pack_uuid(1);
+    let t1 = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(p1, "https://cdn.example.org/b1.zip", &sha1, false, None),
+    );
+    let applied1 = match sess.verify_and_apply_resource_pack(t1, &arch).unwrap() {
+        ResourcePackApplyOutcome::Applied { pack, .. } => *pack,
+        other => panic!("expected first pack applied, got {other:?}"),
+    };
+
+    // Second 20-byte pack exceeds 32-byte aggregate budget (20 + 20 = 40 > 32).
+    let p2 = pack_uuid(2);
+    let t2 = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(p2, "https://cdn.example.org/b2.zip", &sha1, false, None),
+    );
+    assert!(matches!(
+        sess.verify_and_apply_resource_pack(t2, &arch).unwrap(),
+        ResourcePackApplyOutcome::Rejected {
+            reason: ResourcePackRejectionReason::HostApplyFailed(_),
+            responses,
+            epoch_poisoned: false,
+            ..
+        } if responses.iter().map(|r| r.action).collect::<Vec<_>>()
+            == vec![ResourcePackAction::Downloaded, ResourcePackAction::FailedReload]
+    ));
+    assert_eq!(sess.state(), ResourceSessionState::Active);
+    assert_eq!(
+        sess.consumer().unwrap().active_resource_packs(1, &lt).len(),
+        1
+    );
+
+    // Popping pack 1 frees 20 bytes so pack 3 succeeds.
+    sess.handle_resource_pack_pop(Phase::Play, &pop_wire(Some(p1)))
+        .unwrap();
+    let p3 = pack_uuid(3);
+    let t3 = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(p3, "https://cdn.example.org/b3.zip", &sha1, false, None),
+    );
+    assert!(matches!(
+        sess.verify_and_apply_resource_pack(t3, &arch).unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+
+    // Endpoint directly enforces its configured aggregate byte budget across staged + active packs.
+    let mut ep = mounted_endpoint().with_max_total_archive_bytes(32).unwrap();
+    let mut pack_a = applied1.clone();
+    pack_a.id = pack_uuid(10);
+    let mut pack_b = applied1;
+    pack_b.id = pack_uuid(11);
+    ep.stage_resource_pack(1, &pack_a, &arch).unwrap();
+    assert!(matches!(
+        ep.stage_resource_pack(1, &pack_b, &arch),
+        Err(Error::Limit(_))
+    ));
 }

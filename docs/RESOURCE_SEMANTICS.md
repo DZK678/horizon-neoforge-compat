@@ -49,7 +49,11 @@ configuration/play resource packs on top of
     malformed percent escapes.
   - `PackMetadata` enforces MC 1.21.1 `pack_format` `48` (datapacks) and `34`
     (resource packs), `supported_formats` containment, unique non-traversal
-    overlay directories, and active vs. inactive overlay filtering.
+    overlay directories, and active vs. inactive overlay filtering. Both
+    `CertifiedKnownPack::semantic_digest` and
+    `ResourcePackArchive::semantic_digest` bind the complete `PackMetadata`
+    (`kind`, `pack_format`, `supported_formats`, and every overlay's directory,
+    format range, and `is_neoforge_overlay` flag).
 - **Anti-forgery datapack & known-pack attestation (`CertifiedKnownPack`)**:
   - Every claimed known pack must carry a non-zero `archive_sha256`, non-empty
     `contained_domains`, full host attestation for all root domains AND all
@@ -71,24 +75,32 @@ configuration/play resource packs on top of
     the epoch on any missing, unclaimed, unsupported, out-of-order, panicking,
     or duplicate registry/entry.
 - **Anti-forgery resource-pack verification (`ResourcePackArchive`)**:
-  - Accepted `handle_resource_pack_push` decisions issue a monotonic per-epoch
-    `ResourcePackOfferToken` (`epoch`, `id`, `offer_seq`). `verify_and_apply_resource_pack`,
+  - Every `ResourceSemanticsSession` receives a unique process-monotonic
+    `session_id` (`u64`, starting at `1`). Accepted `handle_resource_pack_push`
+    decisions issue a `ResourcePackOfferToken` (`session_id`, `epoch`, `id`,
+    `offer_seq`). `verify_and_apply_resource_pack`,
     `report_resource_pack_download_failed`, and `decline_optional_resource_pack`
     require that offer token so late async completions for offers previously
-    canceled by `minecraft:resource_pack_pop` or originating from a prior epoch
-    (`0 < offer.epoch() < self.epoch()`) return `StaleOffer` / `Ok(None)`
-    without poisoning the epoch or clobbering a replacement offer or successor
-    session's state. Zero/future-epoch and unknown/replayed same-epoch tokens
+    canceled by `minecraft:resource_pack_pop` or originating from an earlier
+    session (`0 < offer.session_id() < self.session_id()`, even across
+    non-monotonic reconnect caller epochs such as `epoch 99 -> epoch 1`) return
+    `StaleOffer` / `Ok(None)` without poisoning the session or clobbering a
+    replacement offer or successor session's state. Zero `session_id`/epoch,
+    future-session, mismatched-epoch, and unknown/replayed same-session tokens
     fail closed and poison.
-  - `verify_and_apply_resource_pack` validates archive emptiness and
-    `max_resource_pack_archive_bytes` **before** computing SHA-1/SHA-256, then
-    checks digests, format `34`, `PackOverlays` capability whenever format-34
-    overlays exist, every root and active-overlay asset domain (including
-    `NeoForgeCustomModelLoader` IDs and `BUILTIN_NEOFORGE_MODEL_LOADERS`), every
-    `content_references` entry against the live unrevoked Step 19
-    `PublishedContentSnapshot`, and optional `ResourcePackSemanticValidator`
-    under `catch_unwind` (any validator panic poisons the epoch and revokes the
-    consumer so required packs are never skipped).
+  - `verify_and_apply_resource_pack` validates archive emptiness,
+    `max_resource_pack_archive_bytes`, and the aggregate active archive byte
+    budget `max_active_resource_pack_total_bytes` (default
+    `MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES = 64 MiB`, freed on
+    `minecraft:resource_pack_pop` and revoke) **before** computing
+    SHA-1/SHA-256, then checks digests, format `34`, `PackOverlays` capability
+    whenever format-34 overlays exist, every root and active-overlay asset
+    domain (including `NeoForgeCustomModelLoader` IDs and
+    `BUILTIN_NEOFORGE_MODEL_LOADERS`), every `content_references` entry against
+    the live unrevoked Step 19 `PublishedContentSnapshot`, and optional
+    `ResourcePackSemanticValidator` under `catch_unwind` (any validator panic
+    poisons the epoch and revokes the consumer so required packs are never
+    skipped).
   - Matching SHA-1 + SHA-256 + `pack_format == 34` still emits `Downloaded` +
     `FailedReload` (never `SuccessfullyLoaded`) on any semantic or apply
     failure. Hash mismatches emit `FailedDownload`.
@@ -111,11 +123,20 @@ configuration/play resource packs on top of
   - `ResourceSemanticsConsumer::stage_resource_pack(epoch, pack, archive)` hands
     the exact verified `ResourcePackArchive` to the consumer so live hosts can
     load and activate that exact payload before returning `Ok(())` and sending
-    `SuccessfullyLoaded` (no refetch/TOCTOU gap). `ResourceSemanticsEndpoint` is
-    an in-memory transactional store (not a renderer or asset mounter) that
-    verifies archive SHA-1/SHA-256/semantic digests on stage, retains the
-    verified archive alongside its descriptor, and exposes
-    `active_resource_pack_archive`.
+    `SuccessfullyLoaded` (no refetch/TOCTOU gap). `ResourceSemanticsEndpoint`
+    has no `Default`: bare `ResourceSemanticsEndpoint::new()` is datapack-only
+    and refuses resource-pack staging/activation with `Error::UnsupportedTask`
+    so `SuccessfullyLoaded` can never be acknowledged without a real asset
+    mounter. Hosts attach a `ResourcePackAssetMounter` via
+    `ResourceSemanticsEndpoint::with_asset_mounter(...)` and may tighten the
+    aggregate staged+active archive byte cap via
+    `with_max_total_archive_bytes(...)` (default `64 MiB`). On stage it
+    verifies archive SHA-1/SHA-256/`semantic_digest` (including full
+    `PackMetadata`) and enforces the aggregate byte budget; on activate it
+    calls `mount_verified_pack` before exposing the pack as active; on
+    rollback/pop/revoke it calls `unmount_pack`; and `verify_clean_state` checks
+    the mounter too. It retains each verified archive alongside its descriptor
+    and exposes `active_resource_pack_archive`.
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
     validate registry wire-order integrity, reject already-revoked snapshots,

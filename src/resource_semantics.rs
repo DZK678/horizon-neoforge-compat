@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 // ============================================================================
@@ -87,6 +88,8 @@ pub const MAX_RESOURCE_PACK_ASSETS: usize = 4_096;
 pub const MAX_RESOURCE_PACK_OVERLAYS: usize = 32;
 /// Hard ceiling on raw resource-pack archive bytes verified in memory (16 MiB).
 pub const MAX_RESOURCE_PACK_ARCHIVE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling on aggregate active resource-pack archive bytes retained in one epoch (64 MiB).
+pub const MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Hard ceiling on decoded/encoded Step 24 wire packet bytes (1 MiB).
 pub const MAX_PACKET_BYTES: usize = 1_048_576;
 /// Hard ceiling on byte length of host audit tags.
@@ -195,6 +198,7 @@ pub struct ResourceSemanticsLimits {
     pub max_resource_pack_assets: usize,
     pub max_resource_pack_overlays: usize,
     pub max_resource_pack_archive_bytes: usize,
+    pub max_active_resource_pack_total_bytes: usize,
     pub max_packet_bytes: usize,
     /// Fail closed by default: empty SHA-1 hash is refused unless explicitly opted in.
     pub allow_unhashed_resource_packs: bool,
@@ -221,6 +225,7 @@ impl Default for ResourceSemanticsLimits {
             max_resource_pack_assets: MAX_RESOURCE_PACK_ASSETS,
             max_resource_pack_overlays: MAX_RESOURCE_PACK_OVERLAYS,
             max_resource_pack_archive_bytes: MAX_RESOURCE_PACK_ARCHIVE_BYTES,
+            max_active_resource_pack_total_bytes: MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES,
             max_packet_bytes: MAX_PACKET_BYTES,
             allow_unhashed_resource_packs: false,
             allow_http_resource_pack_urls: false,
@@ -297,6 +302,11 @@ impl ResourceSemanticsLimits {
                 self.max_resource_pack_archive_bytes,
                 MAX_RESOURCE_PACK_ARCHIVE_BYTES,
                 "max_resource_pack_archive_bytes",
+            ),
+            (
+                self.max_active_resource_pack_total_bytes,
+                MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES,
+                "max_active_resource_pack_total_bytes",
             ),
             (self.max_packet_bytes, MAX_PACKET_BYTES, "max_packet_bytes"),
         ];
@@ -1407,6 +1417,29 @@ fn hash_item_nbt(hasher: &mut Sha256Hasher, nbt: &ItemNbt) {
     }
 }
 
+fn hash_pack_metadata(h: &mut Sha256Hasher, metadata: &PackMetadata) {
+    match metadata.kind {
+        PackKind::DataPack => h.update(&[0]),
+        PackKind::ResourcePack => h.update(&[1]),
+    }
+    h.update(&metadata.pack_format.to_be_bytes());
+    match metadata.supported_formats {
+        Some(r) => {
+            h.update(&[1]);
+            h.update(&r.min_inclusive.to_be_bytes());
+            h.update(&r.max_inclusive.to_be_bytes());
+        }
+        None => h.update(&[0]),
+    }
+    h.update(&(metadata.overlays.len() as u64).to_be_bytes());
+    for ov in &metadata.overlays {
+        hash_bytes_len_prefixed(h, ov.directory.as_bytes());
+        h.update(&ov.formats.min_inclusive.to_be_bytes());
+        h.update(&ov.formats.max_inclusive.to_be_bytes());
+        h.update(&[u8::from(ov.is_neoforge_overlay)]);
+    }
+}
+
 /// Host-certified known datapack backed by explicit semantic domains and
 /// non-zero archive digest provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1430,22 +1463,7 @@ impl CertifiedKnownPack {
         hash_bytes_len_prefixed(&mut h, self.known_pack.namespace.as_bytes());
         hash_bytes_len_prefixed(&mut h, self.known_pack.id.as_bytes());
         hash_bytes_len_prefixed(&mut h, self.known_pack.version.as_bytes());
-        h.update(&self.metadata.pack_format.to_be_bytes());
-        match self.metadata.supported_formats {
-            Some(r) => {
-                h.update(&[1]);
-                h.update(&r.min_inclusive.to_be_bytes());
-                h.update(&r.max_inclusive.to_be_bytes());
-            }
-            None => h.update(&[0]),
-        }
-        h.update(&(self.metadata.overlays.len() as u64).to_be_bytes());
-        for ov in &self.metadata.overlays {
-            hash_bytes_len_prefixed(&mut h, ov.directory.as_bytes());
-            h.update(&ov.formats.min_inclusive.to_be_bytes());
-            h.update(&ov.formats.max_inclusive.to_be_bytes());
-            h.update(&[u8::from(ov.is_neoforge_overlay)]);
-        }
+        hash_pack_metadata(&mut h, &self.metadata);
         h.update(self.archive_sha256.as_bytes());
         h.update(&(self.contained_domains.len() as u64).to_be_bytes());
         for domain in &self.contained_domains {
@@ -1809,7 +1827,7 @@ impl ResourcePackArchive {
         hash_bytes_len_prefixed(&mut h, b"horizon:verified_resource_pack:v1");
         h.update(sha1.as_bytes());
         h.update(sha256.as_bytes());
-        h.update(&self.metadata.pack_format.to_be_bytes());
+        hash_pack_metadata(&mut h, &self.metadata);
         let mut sorted_assets: Vec<&ResourcePackAsset> = self.assets.iter().collect();
         sorted_assets.sort_by(|a, b| {
             (a.overlay_dir.as_deref(), a.path.as_str())
@@ -2003,25 +2021,95 @@ pub trait ResourceSemanticsConsumer {
     fn verify_clean_state(&self) -> Result<()>;
 }
 
+/// Host-supplied asset mounter required by [`ResourceSemanticsEndpoint`]
+/// before a verified resource pack can stage, activate, and report
+/// `SuccessfullyLoaded`.
+///
+/// Unmount hooks MUST NOT panic (they run during rollback and revocation).
+pub trait ResourcePackAssetMounter {
+    fn mount_verified_pack(
+        &mut self,
+        epoch: u64,
+        pack: &VerifiedResourcePack,
+        archive: &ResourcePackArchive,
+    ) -> Result<()>;
+    fn unmount_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>);
+    fn verify_clean_state(&self) -> Result<()>;
+}
+
 /// Concrete in-memory transactional consumer for Step 24.
 ///
-/// Retains both the verified descriptor and the exact verified
-/// [`ResourcePackArchive`] so staging/activation never drops payload binding.
-/// This type is an in-memory store rather than a renderer or asset mounter;
-/// live hosts must mount/load the staged archive into their asset subsystems
-/// before reporting `SuccessfullyLoaded` to a server.
-#[derive(Debug, Default)]
+/// Deliberately has no `Default`. `new()` builds a datapack-only endpoint that
+/// refuses resource-pack staging/activation with [`Error::UnsupportedTask`] so
+/// a host can never acknowledge `SuccessfullyLoaded` without live asset
+/// mounting. Use [`Self::with_asset_mounter`] to attach a host
+/// [`ResourcePackAssetMounter`] that mounts the exact verified
+/// [`ResourcePackArchive`] before activation succeeds.
 pub struct ResourceSemanticsEndpoint {
     staged_datapack: Option<PublishedDatapackState>,
     active_datapack: Option<PublishedDatapackState>,
 
     staged_packs: BTreeMap<[u8; 16], (VerifiedResourcePack, ResourcePackArchive)>,
     active_packs: BTreeMap<[u8; 16], (VerifiedResourcePack, ResourcePackArchive)>,
+    max_total_archive_bytes: usize,
+    mounter: Option<Box<dyn ResourcePackAssetMounter>>,
+}
+
+impl fmt::Debug for ResourceSemanticsEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceSemanticsEndpoint")
+            .field("has_staged_datapack", &self.staged_datapack.is_some())
+            .field("has_active_datapack", &self.active_datapack.is_some())
+            .field("staged_pack_count", &self.staged_packs.len())
+            .field("active_pack_count", &self.active_packs.len())
+            .field("max_total_archive_bytes", &self.max_total_archive_bytes)
+            .field("has_asset_mounter", &self.mounter.is_some())
+            .finish()
+    }
 }
 
 impl ResourceSemanticsEndpoint {
+    /// Construct a datapack-only endpoint with no attached asset mounter.
+    ///
+    /// Resource-pack staging and activation fail closed with
+    /// [`Error::UnsupportedTask`] until a host attaches a
+    /// [`ResourcePackAssetMounter`] via [`Self::with_asset_mounter`].
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            staged_datapack: None,
+            active_datapack: None,
+            staged_packs: BTreeMap::new(),
+            active_packs: BTreeMap::new(),
+            max_total_archive_bytes: MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES,
+            mounter: None,
+        }
+    }
+
+    /// Construct an endpoint enforcing live asset mounting via `mounter`
+    /// before any resource pack can activate and report `SuccessfullyLoaded`.
+    pub fn with_asset_mounter(mounter: Box<dyn ResourcePackAssetMounter>) -> Self {
+        Self {
+            staged_datapack: None,
+            active_datapack: None,
+            staged_packs: BTreeMap::new(),
+            active_packs: BTreeMap::new(),
+            max_total_archive_bytes: MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES,
+            mounter: Some(mounter),
+        }
+    }
+
+    /// Override the aggregate staged + active archive byte cap retained by this
+    /// endpoint (must be within `1..=MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES`).
+    pub fn with_max_total_archive_bytes(mut self, max_bytes: usize) -> Result<Self> {
+        if max_bytes == 0 {
+            return Err(Error::Invalid("max_total_archive_bytes"));
+        }
+        if max_bytes > MAX_ACTIVE_RESOURCE_PACK_TOTAL_BYTES {
+            return Err(Error::Limit("max_total_archive_bytes"));
+        }
+        self.max_total_archive_bytes = max_bytes;
+        Ok(self)
     }
 
     /// Return the active datapack state only if `(epoch, lifetime)` matches and
@@ -2178,6 +2266,12 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         pack: &VerifiedResourcePack,
         archive: &ResourcePackArchive,
     ) -> Result<()> {
+        if self.mounter.is_none() {
+            return Err(Error::UnsupportedTask(
+                "no ResourcePackAssetMounter attached; refusing to acknowledge resource pack without live asset mount"
+                    .into(),
+            ));
+        }
         if epoch == 0 || pack.epoch != epoch {
             return Err(Error::State("staged resource pack epoch mismatch"));
         }
@@ -2189,6 +2283,21 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         if self.staged_packs.contains_key(&pack.id) {
             return Err(Error::State("resource pack stage already in progress"));
         }
+        if self.active_packs.contains_key(&pack.id) {
+            return Err(Error::State("resource pack already active"));
+        }
+        let current_bytes: usize = self
+            .staged_packs
+            .values()
+            .chain(self.active_packs.values())
+            .map(|(_, a)| a.raw_archive_bytes.len())
+            .sum();
+        bounded_add(
+            current_bytes,
+            archive.raw_archive_bytes.len(),
+            self.max_total_archive_bytes,
+            "endpoint active resource pack total bytes",
+        )?;
         let archive_sha1 = Sha1Digest::compute(&archive.raw_archive_bytes);
         let archive_sha256 = Sha256Digest::compute(&archive.raw_archive_bytes);
         if archive_sha1 != pack.sha1
@@ -2205,11 +2314,24 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
     }
 
     fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
+        let Some(mounter) = self.mounter.as_mut() else {
+            return Err(Error::UnsupportedTask(
+                "no ResourcePackAssetMounter attached; refusing to acknowledge resource pack without live asset mount"
+                    .into(),
+            ));
+        };
         match self.staged_packs.get(&pack_id) {
-            Some((p, _)) if p.epoch == epoch => {
+            Some((p, archive)) if p.epoch == epoch => {
                 if !p.is_valid_for(epoch, &p.lifetime) {
                     return Err(Error::State(
                         "staged resource pack content snapshot was revoked before activation",
+                    ));
+                }
+                mounter.mount_verified_pack(epoch, p, archive)?;
+                if !p.is_valid_for(epoch, &p.lifetime) {
+                    mounter.unmount_pack(epoch, Some(pack_id));
+                    return Err(Error::State(
+                        "staged resource pack content snapshot was revoked during mount",
                     ));
                 }
             }
@@ -2238,6 +2360,9 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         {
             self.active_packs.remove(&pack_id);
         }
+        if let Some(mounter) = self.mounter.as_mut() {
+            mounter.unmount_pack(epoch, Some(pack_id));
+        }
     }
 
     fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
@@ -2262,6 +2387,9 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
                 self.staged_packs.retain(|_, (p, _)| p.epoch != epoch);
                 self.active_packs.retain(|_, (p, _)| p.epoch != epoch);
             }
+        }
+        if let Some(mounter) = self.mounter.as_mut() {
+            mounter.unmount_pack(epoch, pack_id);
         }
     }
 
@@ -2292,6 +2420,9 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
             return Err(Error::State(
                 "resource semantics endpoint retains active or staged state",
             ));
+        }
+        if let Some(mounter) = self.mounter.as_ref() {
+            mounter.verify_clean_state()?;
         }
         Ok(())
     }
@@ -2327,17 +2458,22 @@ pub struct ResolvedRegistryDataSummary {
     pub inline_entries: usize,
 }
 
-/// Monotonic per-epoch offer token distinguishing repeated
-/// `minecraft:resource_pack_push` offers that reuse the same protocol UUID
-/// after `minecraft:resource_pack_pop`.
+/// Monotonic per-session offer token distinguishing repeated
+/// `minecraft:resource_pack_push` offers across both same-UUID re-pushes and
+/// reconnects (even if the caller reuses or lowers epoch numbers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourcePackOfferToken {
+    session_id: u64,
     epoch: u64,
     id: [u8; 16],
     offer_seq: u64,
 }
 
 impl ResourcePackOfferToken {
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -2385,8 +2521,9 @@ pub enum ResourcePackApplyOutcome {
         epoch_poisoned: bool,
     },
     /// The offer token was previously canceled by `minecraft:resource_pack_pop`
-    /// (for example before a same-UUID re-push) or originated from a prior
-    /// epoch (`0 < offer.epoch() < self.epoch()`). No live replacement offer or
+    /// (for example before a same-UUID re-push) or originated from an earlier
+    /// session (`0 < offer.session_id() < self.session_id()`, even if the
+    /// caller reused or lowered epoch numbers). No live replacement offer or
     /// successor session state was touched and the epoch was not poisoned.
     StaleOffer { offer: ResourcePackOfferToken },
 }
@@ -2515,7 +2652,7 @@ struct PopUnwindGuard<'a, C: ResourceSemanticsConsumer> {
     failure: &'a mut Option<Error>,
     revocation_failed: &'a mut bool,
     pending_packs: &'a mut BTreeMap<[u8; 16], PendingResourcePack>,
-    active_pack_ids: &'a mut BTreeSet<[u8; 16]>,
+    active_pack_bytes: &'a mut BTreeMap<[u8; 16], usize>,
     canceled_offers: &'a mut BTreeSet<ResourcePackOfferToken>,
     staged_registries: &'a mut BTreeMap<Id, ResolvedDynamicRegistry>,
     datapack_committed: &'a mut bool,
@@ -2530,7 +2667,7 @@ impl<C: ResourceSemanticsConsumer> Drop for PopUnwindGuard<'_, C> {
         self.failure
             .get_or_insert(Error::State("resource pack pop panicked"));
         self.pending_packs.clear();
-        self.active_pack_ids.clear();
+        self.active_pack_bytes.clear();
         self.canceled_offers.clear();
         self.staged_registries.clear();
         *self.datapack_committed = false;
@@ -2545,9 +2682,30 @@ impl<C: ResourceSemanticsConsumer> Drop for PopUnwindGuard<'_, C> {
     }
 }
 
+static NEXT_RESOURCE_SEMANTICS_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_session_id() -> Result<u64> {
+    let mut cur = NEXT_RESOURCE_SEMANTICS_SESSION_ID.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(1) else {
+            return Err(Error::Limit("resource semantics session id"));
+        };
+        match NEXT_RESOURCE_SEMANTICS_SESSION_ID.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(allocated) => return Ok(allocated),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 /// Epoch-scoped coordinator enforcing resource and datapack semantic parity.
 /// Deliberately has no `Default`.
 pub struct ResourceSemanticsSession<C: ResourceSemanticsConsumer> {
+    session_id: u64,
     epoch: u64,
     inventory_state: ResourceSemanticsInventoryState,
     current_lifetime: Option<ContentLifetime>,
@@ -2572,7 +2730,7 @@ pub struct ResourceSemanticsSession<C: ResourceSemanticsConsumer> {
     next_offer_seq: u64,
     pending_packs: BTreeMap<[u8; 16], PendingResourcePack>,
     canceled_offers: BTreeSet<ResourcePackOfferToken>,
-    active_pack_ids: BTreeSet<[u8; 16]>,
+    active_pack_bytes: BTreeMap<[u8; 16], usize>,
 }
 
 impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
@@ -2587,7 +2745,9 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             return Err(Error::Invalid("resource semantics epoch must be non-zero"));
         }
         consumer.verify_clean_state()?;
+        let session_id = allocate_session_id()?;
         Ok(Self {
+            session_id,
             epoch,
             inventory_state: ResourceSemanticsInventoryState::Unavailable(reason),
             current_lifetime: None,
@@ -2609,7 +2769,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             next_offer_seq: 0,
             pending_packs: BTreeMap::new(),
             canceled_offers: BTreeSet::new(),
-            active_pack_ids: BTreeSet::new(),
+            active_pack_bytes: BTreeMap::new(),
         })
     }
 
@@ -2619,8 +2779,10 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             return Err(Error::Invalid("resource semantics epoch must be non-zero"));
         }
         consumer.verify_clean_state()?;
+        let session_id = allocate_session_id()?;
         let lifetime = inventory.lifetime().clone();
         Ok(Self {
+            session_id,
             epoch,
             inventory_state: ResourceSemanticsInventoryState::Known(Box::new(inventory)),
             current_lifetime: Some(lifetime),
@@ -2642,8 +2804,14 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             next_offer_seq: 0,
             pending_packs: BTreeMap::new(),
             canceled_offers: BTreeSet::new(),
-            active_pack_ids: BTreeSet::new(),
+            active_pack_bytes: BTreeMap::new(),
         })
+    }
+
+    /// Monotonic process-local identity distinguishing this session instance
+    /// across reconnects regardless of caller epoch numbering.
+    pub fn session_id(&self) -> u64 {
+        self.session_id
     }
 
     pub fn epoch(&self) -> u64 {
@@ -2688,7 +2856,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         if self.select_known_packs_done
             || self.datapack_committed
             || !self.pending_packs.is_empty()
-            || !self.active_pack_ids.is_empty()
+            || !self.active_pack_bytes.is_empty()
             || self.resource_pack_events > 0
             || self.entered_play
         {
@@ -2781,7 +2949,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         }
         self.revoke_consumer();
         self.pending_packs.clear();
-        self.active_pack_ids.clear();
+        self.active_pack_bytes.clear();
         self.canceled_offers.clear();
         self.staged_registries.clear();
         self.datapack_committed = false;
@@ -3214,13 +3382,14 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             Ok(p) => p,
             Err(err) => return Err(self.poison(err)),
         };
-        if self.pending_packs.contains_key(&pkt.id) || self.active_pack_ids.contains(&pkt.id) {
+        if self.pending_packs.contains_key(&pkt.id) || self.active_pack_bytes.contains_key(&pkt.id)
+        {
             return Err(self.poison(Error::Duplicate("duplicate resource pack UUID".into())));
         }
         if self
             .pending_packs
             .len()
-            .saturating_add(self.active_pack_ids.len())
+            .saturating_add(self.active_pack_bytes.len())
             >= limits.max_active_resource_packs
         {
             return Err(self.poison(Error::Limit("active resource packs")));
@@ -3288,6 +3457,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         };
         self.next_offer_seq = offer_seq;
         let offer = ResourcePackOfferToken {
+            session_id: self.session_id,
             epoch: self.epoch,
             id: pkt.id,
             offer_seq,
@@ -3315,11 +3485,14 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
     }
 
     fn take_pending_offer(&mut self, offer: ResourcePackOfferToken) -> Result<PendingOfferLookup> {
-        if offer.epoch == 0 || offer.epoch > self.epoch {
-            return Err(self.poison(Error::State("resource pack offer token epoch mismatch")));
+        if offer.session_id == 0 || offer.epoch == 0 {
+            return Err(self.poison(Error::State("invalid resource pack offer token")));
         }
-        if offer.epoch < self.epoch {
+        if offer.session_id < self.session_id {
             return Ok(PendingOfferLookup::StaleCanceled);
+        }
+        if offer.session_id > self.session_id || offer.epoch != self.epoch {
+            return Err(self.poison(Error::State("resource pack offer token session mismatch")));
         }
         if self
             .pending_packs
@@ -3366,9 +3539,11 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
     ///
     /// Returns [`ResourcePackApplyOutcome::StaleOffer`] without disturbing any
     /// live replacement offer or poisoning the epoch if `offer` was previously
-    /// canceled by `minecraft:resource_pack_pop` or originated from a prior
-    /// epoch (`0 < offer.epoch() < self.epoch()`). Zero/future-epoch and
-    /// unknown/replayed same-epoch tokens fail closed and poison.
+    /// canceled by `minecraft:resource_pack_pop` or originated from an earlier
+    /// session (`0 < offer.session_id() < self.session_id()`, even if the
+    /// caller reused or lowered the epoch number). Future-session, invalid,
+    /// epoch-mismatched, or unknown/replayed same-session tokens fail closed
+    /// and poison.
     ///
     /// Emits `Downloaded` + `SuccessfullyLoaded` **only** when every check and
     /// atomic apply succeeds. Semantic/apply failures emit `Downloaded` +
@@ -3421,6 +3596,21 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
         }
         if archive.raw_archive_bytes.len() > limits.max_resource_pack_archive_bytes {
             let err = Error::Limit("resource pack archive bytes");
+            return Ok(self.reject_apply(
+                pending,
+                ResourcePackRejectionReason::HostApplyFailed(err.to_string()),
+                true,
+                limits.fail_epoch_on_optional_pack_semantic_rejection,
+                err,
+            ));
+        }
+        let current_active_bytes: usize = self.active_pack_bytes.values().copied().sum();
+        if let Err(err) = bounded_add(
+            current_active_bytes,
+            archive.raw_archive_bytes.len(),
+            limits.max_active_resource_pack_total_bytes,
+            "active resource pack total bytes",
+        ) {
             return Ok(self.reject_apply(
                 pending,
                 ResourcePackRejectionReason::HostApplyFailed(err.to_string()),
@@ -3650,7 +3840,8 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             ));
         }
 
-        self.active_pack_ids.insert(verified.id);
+        self.active_pack_bytes
+            .insert(verified.id, archive.raw_archive_bytes.len());
         let id = verified.id;
         Ok(ResourcePackApplyOutcome::Applied {
             pack: Box::new(verified),
@@ -3708,10 +3899,12 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
     /// Record a download failure for a pending resource pack offer.
     ///
     /// Returns `Ok(None)` without poisoning if the offer was previously
-    /// canceled by `minecraft:resource_pack_pop` or originated from a prior
-    /// epoch (`0 < offer.epoch() < self.epoch()`). Zero/future-epoch and
-    /// unknown/replayed same-epoch tokens fail closed and poison. Otherwise
-    /// emits `Some(FailedDownload)` and poisons the epoch if `required`.
+    /// canceled by `minecraft:resource_pack_pop` or originated from an earlier
+    /// session (`0 < offer.session_id() < self.session_id()`, even if the
+    /// caller reused or lowered the epoch number). Future-session, invalid,
+    /// epoch-mismatched, or unknown/replayed same-session tokens fail closed
+    /// and poison. Otherwise emits `Some(FailedDownload)` and poisons the
+    /// epoch if `required`.
     pub fn report_resource_pack_download_failed(
         &mut self,
         offer: ResourcePackOfferToken,
@@ -3733,10 +3926,11 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
     /// Decline an optional pending resource pack offer.
     ///
     /// Returns `Ok(None)` without poisoning if the offer was previously
-    /// canceled by `minecraft:resource_pack_pop` or originated from a prior
-    /// epoch (`0 < offer.epoch() < self.epoch()`). Zero/future-epoch and
-    /// unknown/replayed same-epoch tokens fail closed and poison. Fails closed
-    /// and poisons if the live offer is `required`.
+    /// canceled by `minecraft:resource_pack_pop` or originated from an earlier
+    /// session (`0 < offer.session_id() < self.session_id()`, even if the
+    /// caller reused or lowered the epoch number). Future-session, invalid,
+    /// epoch-mismatched, or unknown/replayed same-session tokens fail closed
+    /// and poison. Fails closed and poisons if the live offer is `required`.
     pub fn decline_optional_resource_pack(
         &mut self,
         offer: ResourcePackOfferToken,
@@ -3800,7 +3994,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                         action: ResourcePackAction::Discarded,
                     });
                 }
-                if self.active_pack_ids.remove(&id) {
+                if self.active_pack_bytes.remove(&id).is_some() {
                     popped_active.push(id);
                 }
             }
@@ -3818,8 +4012,8 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                         action: ResourcePackAction::Discarded,
                     });
                 }
-                let active_ids: Vec<[u8; 16]> = self.active_pack_ids.iter().copied().collect();
-                self.active_pack_ids.clear();
+                let active_ids: Vec<[u8; 16]> = self.active_pack_bytes.keys().copied().collect();
+                self.active_pack_bytes.clear();
                 popped_active.extend(active_ids);
             }
         }
@@ -3834,7 +4028,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                 failure: &mut self.failure,
                 revocation_failed: &mut self.revocation_failed,
                 pending_packs: &mut self.pending_packs,
-                active_pack_ids: &mut self.active_pack_ids,
+                active_pack_bytes: &mut self.active_pack_bytes,
                 canceled_offers: &mut self.canceled_offers,
                 staged_registries: &mut self.staged_registries,
                 datapack_committed: &mut self.datapack_committed,
@@ -3904,7 +4098,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
             claimed_known_packs: self.claimed_known_packs.clone(),
             committed_registry_count: self.staged_registries.len(),
             datapack_semantic_digest: digest,
-            active_resource_pack_ids: self.active_pack_ids.iter().copied().collect(),
+            active_resource_pack_ids: self.active_pack_bytes.keys().copied().collect(),
             content_publication_id: self
                 .content_snapshot
                 .as_ref()
@@ -3916,7 +4110,7 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
     pub fn close(&mut self) {
         self.revoke_consumer();
         self.pending_packs.clear();
-        self.active_pack_ids.clear();
+        self.active_pack_bytes.clear();
         self.canceled_offers.clear();
         self.staged_registries.clear();
         self.datapack_committed = false;
