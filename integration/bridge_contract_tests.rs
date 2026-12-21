@@ -1155,3 +1155,656 @@ mod actual_engine_outbound_transport {
         }
     }
 }
+
+#[test]
+fn launcher_profile_bridge_builds_production_profile_preserving_finish_refusal_and_transfer_policy() {
+    use horizon_neoforge_compat::{
+        codec::Id,
+        launcher::{LaunchProfile, ReconnectPolicy, ServerTarget, TransferPolicy},
+        task_order::TaskOrderDeadlines,
+    };
+    let launch = LaunchProfile::new(
+        "1.21.1",
+        767,
+        "21.1.248",
+        [0x33; 32],
+        vec![Id::parse("demo:sync").unwrap()],
+    )
+    .unwrap();
+    // Default opt-outs: split disabled, transfer refused.
+    assert_eq!(
+        super::build_engine_profile(&launch, Vec::new, Some(Arc::new(super::CompatSplitHandler)))
+            .err(),
+        Some(Failure("split_opt_in_mismatch"))
+    );
+    let engine = super::build_engine_profile(&launch, Vec::new, None).unwrap();
+    assert_eq!(engine.pack_sha256(), [0x33; 32]);
+    assert!(engine.adapters().contains("demo:sync"));
+    assert_eq!(
+        engine.task_timeout(),
+        Some(std::time::Duration::from_millis(15_000))
+    );
+    assert_eq!(engine.reconnect_max_attempts(), 5);
+    assert_eq!(
+        engine.allows_transfer("hub.example", 25566, 0),
+        Err(Failure("transfer_profile_reselection_required"))
+    );
+    let mut endpoint = engine.begin().unwrap();
+    endpoint.receive("neoforge:register", &[0]).unwrap();
+    endpoint.receive("neoforge:network", &[0]).unwrap();
+    assert_eq!(
+        endpoint.finish(),
+        Err(Failure("compatibility_tasks_or_content_incomplete"))
+    );
+
+    // Custom task timeout and zero-retry reconnect policy propagate cleanly.
+    let custom = launch
+        .clone()
+        .with_deadlines(TaskOrderDeadlines {
+            epoch_lifetime_ms: 10_000,
+            task_timeout_ms: 2_000,
+        })
+        .unwrap()
+        .with_reconnect_policy(ReconnectPolicy::new(0).unwrap())
+        .unwrap();
+    let engine_custom = super::build_engine_profile(&custom, Vec::new, None).unwrap();
+    assert_eq!(
+        engine_custom.task_timeout(),
+        Some(std::time::Duration::from_millis(2_000))
+    );
+    assert_eq!(engine_custom.reconnect_max_attempts(), 0);
+
+    // Explicit allowlist and hop cap propagate cleanly.
+    let hub = ServerTarget::new("hub.example", 25566).unwrap();
+    let with_transfer = launch
+        .with_transfer_policy(TransferPolicy::RetainExactProfile {
+            allowed_targets: std::collections::BTreeSet::from([hub]),
+            max_hops: 2,
+        })
+        .unwrap();
+    let engine_t = super::build_engine_profile(&with_transfer, Vec::new, None).unwrap();
+    assert!(engine_t.allows_transfer("HUB.EXAMPLE", 25566, 0).is_ok());
+    assert_eq!(
+        engine_t.allows_transfer("other.example", 25566, 0),
+        Err(Failure("unattested_transfer_target"))
+    );
+    assert_eq!(
+        engine_t.allows_transfer("hub.example", 25566, 2),
+        Err(Failure("transfer_hop_limit"))
+    );
+}
+
+#[test]
+fn launcher_profile_bridge_test_play_profile_finishes_stock_epoch_and_enforces_transfer_policy() {
+    use horizon_neoforge_compat::{
+        launcher::{LaunchProfile, ReconnectPolicy, ServerTarget, TransferPolicy},
+        task_order::TaskOrderDeadlines,
+    };
+    let hub = ServerTarget::new("hub.example", 25566).unwrap();
+    let launch = LaunchProfile::new("1.21.1", 767, "21.1.248", [0x55; 32], vec![])
+        .unwrap()
+        .with_transfer_policy(TransferPolicy::RetainExactProfile {
+            allowed_targets: std::collections::BTreeSet::from([hub]),
+            max_hops: 2,
+        })
+        .unwrap()
+        .with_split_opt_in(true);
+    assert_eq!(
+        super::build_test_play_engine_profile(&launch, None).err(),
+        Some(Failure("split_opt_in_mismatch"))
+    );
+    let profile =
+        super::build_test_play_engine_profile(&launch, Some(Arc::new(super::CompatSplitHandler)))
+            .unwrap();
+    assert_eq!(
+        profile.task_timeout(),
+        Some(std::time::Duration::from_millis(15_000))
+    );
+    assert_eq!(profile.reconnect_max_attempts(), 5);
+    assert!(profile.allows_transfer("hub.example", 25566, 0).is_ok());
+    assert_eq!(
+        profile.allows_transfer("hub.example", 25566, 2),
+        Err(Failure("transfer_hop_limit"))
+    );
+    assert_eq!(
+        profile.allows_transfer("evil.example", 25566, 0),
+        Err(Failure("unattested_transfer_target"))
+    );
+    let mut endpoint = profile.begin().unwrap();
+    stock_epoch(&mut endpoint, 4);
+    assert_eq!(endpoint.finish(), Ok(()));
+
+    let custom = launch
+        .with_deadlines(TaskOrderDeadlines {
+            epoch_lifetime_ms: 10_000,
+            task_timeout_ms: 2_500,
+        })
+        .unwrap()
+        .with_reconnect_policy(ReconnectPolicy::new(0).unwrap())
+        .unwrap();
+    let custom_profile =
+        super::build_test_play_engine_profile(&custom, Some(Arc::new(super::CompatSplitHandler)))
+            .unwrap();
+    assert_eq!(
+        custom_profile.task_timeout(),
+        Some(std::time::Duration::from_millis(2_500))
+    );
+    assert_eq!(custom_profile.reconnect_max_attempts(), 0);
+}
+
+#[allow(unexpected_cfgs)]
+mod actual_engine_launcher {
+    #[cfg(not(compat_isolated))]
+    mod tests {
+        use crate::net::{
+            Event,
+            launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession},
+        };
+        use horizon_neoforge_compat::launcher::LaunchProfile;
+        use horizon_protocol::{
+            connection::Connection,
+            packets::{Empty, configuration as cfg, handshake, login, play},
+            text::Language,
+        };
+        use std::{
+            net::TcpListener,
+            path::PathBuf,
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        struct TempRes {
+            root: PathBuf,
+            data: Arc<horizon_world::item_defaults::ItemData>,
+        }
+        impl TempRes {
+            fn new(tag: &str) -> Self {
+                use horizon_world::native_load_context::DataLoadOrigin;
+                let root = std::env::temp_dir()
+                    .join(format!("horizon-bridge-launcher-{tag}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::write(root.join("items.json"), "{}").unwrap();
+                let data =
+                    crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
+                Self { root, data }
+            }
+        }
+        impl Drop for TempRes {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        fn wire_login_finished_v1_21_1(uuid: u128, name: &str) -> Vec<u8> {
+            let mut w = horizon_protocol::buf::Writer::new();
+            w.varint(horizon_protocol::ids::login::clientbound::LOGIN_FINISHED);
+            w.uuid(uuid);
+            w.string(name);
+            w.varint(0);
+            w.bool(false);
+            w.data
+        }
+
+        fn wire_cfg(packet: &cfg::Clientbound) -> Vec<u8> {
+            let body = packet.encode();
+            let mut r = horizon_protocol::buf::Reader::new(&body);
+            let id = r.varint().unwrap();
+            let mapped = horizon_protocol::adapter::ServerVersion::V1_21_1
+                .clientbound_id_down(horizon_protocol::State::Configuration, id)
+                .unwrap();
+            let mut w = horizon_protocol::buf::Writer::new();
+            w.varint(mapped);
+            w.bytes(r.rest());
+            w.data
+        }
+
+        fn wire_play(packet: &play::Clientbound) -> Vec<u8> {
+            let body = packet.encode();
+            let mut r = horizon_protocol::buf::Reader::new(&body);
+            let id = r.varint().unwrap();
+            let mapped = horizon_protocol::adapter::ServerVersion::V1_21_1
+                .clientbound_id_down(horizon_protocol::State::Play, id)
+                .unwrap();
+            let mut w = horizon_protocol::buf::Writer::new();
+            w.varint(mapped);
+            w.bytes(r.rest());
+            w.data
+        }
+
+        fn accept(listener: &TcpListener) -> Connection {
+            let (stream, _) = listener.accept().unwrap();
+            let conn = Connection::from_stream(stream).unwrap();
+            conn.reader
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            conn
+        }
+
+        fn do_login(
+            peer: &mut Connection,
+            expected_intent: i32,
+            cookie_key: Option<&str>,
+        ) -> Option<Vec<u8>> {
+            let (id, bytes) = peer.recv().unwrap();
+            let handshake::Serverbound::Intention(intent) =
+                handshake::Serverbound::decode(id, &bytes).unwrap()
+            else {
+                panic!("expected handshake intention");
+            };
+            assert_eq!(intent.protocol, 767);
+            assert_eq!(intent.intent, expected_intent);
+            let (id, bytes) = peer.recv().unwrap();
+            assert!(matches!(
+                login::Serverbound::decode(id, &bytes).unwrap(),
+                login::Serverbound::Hello(_)
+            ));
+            let mut cookie = None;
+            if let Some(key) = cookie_key {
+                peer.send(
+                    &login::Clientbound::CookieRequest(login::CookieRequest { key: key.into() })
+                        .encode(),
+                )
+                .unwrap();
+                let (id, bytes) = peer.recv().unwrap();
+                let login::Serverbound::CookieResponse(resp) =
+                    login::Serverbound::decode(id, &bytes).unwrap()
+                else {
+                    panic!("expected cookie response");
+                };
+                assert_eq!(resp.key, key);
+                cookie = resp.payload;
+            }
+            peer.send(&wire_login_finished_v1_21_1(7, "BridgeTest"))
+                .unwrap();
+            let (id, bytes) = peer.recv().unwrap();
+            assert!(matches!(
+                login::Serverbound::decode(id, &bytes).unwrap(),
+                login::Serverbound::LoginAcknowledged(_)
+            ));
+            let (id, bytes) = peer.recv().unwrap();
+            assert_eq!(
+                id,
+                horizon_protocol::ids::configuration::serverbound::CLIENT_INFORMATION
+            );
+            assert!(!bytes.is_empty());
+            cookie
+        }
+
+        fn run_stock_configuration(peer: &mut Connection) {
+            use super::super::super::stock_script::*;
+            for (channel, body) in opening() {
+                peer.send(&wire_cfg(&cfg::Clientbound::CustomPayload(
+                    cfg::CustomPayload {
+                        channel: channel.into(),
+                        data: body,
+                    },
+                )))
+                .unwrap();
+            }
+            let (id, bytes) = peer.recv().unwrap();
+            let cfg::Serverbound::CustomPayload(query) =
+                cfg::Serverbound::decode(id, &bytes).unwrap()
+            else {
+                panic!("expected neoforge:register query");
+            };
+            assert_eq!(query.channel, QUERY);
+            let (setup, listening) = setup_with(&query.data, &[]).unwrap();
+            peer.send(&wire_cfg(&cfg::Clientbound::CustomPayload(
+                cfg::CustomPayload {
+                    channel: SETUP.into(),
+                    data: setup,
+                },
+            )))
+            .unwrap();
+            let (id, bytes) = peer.recv().unwrap();
+            let cfg::Serverbound::CustomPayload(reg) =
+                cfg::Serverbound::decode(id, &bytes).unwrap()
+            else {
+                panic!("expected minecraft:register reply");
+            };
+            assert_eq!(reg.channel, "minecraft:register");
+            peer.send(&wire_cfg(&cfg::Clientbound::CustomPayload(
+                cfg::CustomPayload {
+                    channel: "minecraft:register".into(),
+                    data: listening,
+                },
+            )))
+            .unwrap();
+            for (channel, body, reply_channel) in tasks() {
+                peer.send(&wire_cfg(&cfg::Clientbound::CustomPayload(
+                    cfg::CustomPayload {
+                        channel: channel.into(),
+                        data: body,
+                    },
+                )))
+                .unwrap();
+                let (id, bytes) = peer.recv().unwrap();
+                let cfg::Serverbound::CustomPayload(reply) =
+                    cfg::Serverbound::decode(id, &bytes).unwrap()
+                else {
+                    panic!("expected task reply on {reply_channel}");
+                };
+                assert_eq!(reply.channel, reply_channel);
+            }
+            peer.send(&wire_cfg(&cfg::Clientbound::FinishConfiguration(Empty)))
+                .unwrap();
+            let (id, bytes) = peer.recv().unwrap();
+            assert!(matches!(
+                cfg::Serverbound::decode(id, &bytes).unwrap(),
+                cfg::Serverbound::FinishConfiguration(_)
+            ));
+        }
+
+        fn poll_until<F>(managed: &mut ManagedSession, mut pred: F) -> Vec<ManagedEvent>
+        where
+            F: FnMut(&ManagedEvent) -> bool,
+        {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut out = Vec::new();
+            while Instant::now() < deadline {
+                for ev in managed.poll(Instant::now()) {
+                    let hit = pred(&ev);
+                    out.push(ev);
+                    if hit {
+                        return out;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for ManagedEvent");
+        }
+
+        #[test]
+        fn launcher_bridge_kv_production_profile_refuses_finish_without_play_or_retry() {
+            let res = TempRes::new("prod");
+            let kv = concat!(
+                "minecraft=1.21.1\n",
+                "protocol=767\n",
+                "neoforge=21.1.248\n",
+                "pack_sha256=3333333333333333333333333333333333333333333333333333333333333333\n",
+                "transfer_policy=refuse\n",
+                "split_opt_in=false\n",
+            );
+            let launch = LaunchProfile::parse_kv(kv).unwrap();
+            let profile =
+                super::super::super::build_engine_profile(&launch, Vec::new, None).unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let mut peer = accept(&listener);
+                do_login(&mut peer, handshake::LOGIN, None);
+                peer.send(&wire_cfg(&cfg::Clientbound::CustomPayload(
+                    cfg::CustomPayload {
+                        channel: "neoforge:register".into(),
+                        data: vec![0],
+                    },
+                )))
+                .unwrap();
+                let (id, bytes) = peer.recv().unwrap();
+                let cfg::Serverbound::CustomPayload(reply) =
+                    cfg::Serverbound::decode(id, &bytes).unwrap()
+                else {
+                    panic!("expected register reply");
+                };
+                assert_eq!(reply.channel, "neoforge:register");
+                peer.send(&wire_cfg(&cfg::Clientbound::FinishConfiguration(Empty)))
+                    .unwrap();
+                assert!(peer.recv().is_err(), "production profile must not ack finish");
+            });
+            let mut managed = ManagedSession::launch(
+                LaunchConfig::new(
+                    format!("127.0.0.1:{port}"),
+                    "BridgeTest",
+                    cfg::ClientInformation::new(8),
+                    Arc::new(Language::new()),
+                    res.data.clone(),
+                    profile,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Ended { .. }));
+            assert!(!events.iter().any(|ev| matches!(
+                ev,
+                ManagedEvent::SessionEvent(Event::Joined { .. })
+            )));
+            assert!(events.iter().any(|ev| matches!(
+                ev,
+                ManagedEvent::Ended { reason, .. }
+                    if reason.contains("compatibility_tasks_or_content_incomplete")
+            )));
+            assert!(managed.pending_retry().is_none());
+            managed.close();
+            server.join().unwrap();
+        }
+
+        #[test]
+        fn launcher_bridge_kv_test_play_profile_survives_reconfiguration_transfer_and_reconnect() {
+            let res = TempRes::new("test-play");
+            let listener_a = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port_a = listener_a.local_addr().unwrap().port();
+            let listener_b = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port_b = listener_b.local_addr().unwrap().port();
+            let kv = format!(
+                "minecraft=1.21.1\n\
+                 protocol=767\n\
+                 neoforge=21.1.248\n\
+                 pack_sha256=5555555555555555555555555555555555555555555555555555555555555555\n\
+                 transfer_policy=retain\n\
+                 transfer_max_hops=2\n\
+                 transfer_target=127.0.0.1:{port_b}\n\
+                 split_opt_in=true\n"
+            );
+            let launch = LaunchProfile::parse_kv(&kv).unwrap();
+            let profile = super::super::super::build_test_play_engine_profile(
+                &launch,
+                Some(Arc::new(super::super::super::CompatSplitHandler)),
+            )
+            .unwrap();
+
+            let server_a = std::thread::spawn(move || {
+                let mut peer = accept(&listener_a);
+                do_login(&mut peer, handshake::LOGIN, None);
+                run_stock_configuration(&mut peer);
+                // Reconfigure once.
+                peer.send(&wire_play(&play::Clientbound::StartConfiguration(Empty)))
+                    .unwrap();
+                let (id, bytes) = peer.recv().unwrap();
+                let ack_wire_id = horizon_protocol::adapter::ServerVersion::V1_21_1
+                    .serverbound_id(
+                        horizon_protocol::State::Play,
+                        horizon_protocol::ids::play::serverbound::CONFIGURATION_ACKNOWLEDGED,
+                    )
+                    .unwrap();
+                assert_eq!(id, ack_wire_id);
+                assert!(bytes.is_empty());
+                run_stock_configuration(&mut peer);
+                // Store cookie and transfer to allowlisted server B.
+                peer.send(&wire_play(&play::Clientbound::StoreCookie(
+                    cfg::StoreCookie {
+                        key: "proxy:state".into(),
+                        payload: vec![1, 3, 5, 7],
+                    },
+                )))
+                .unwrap();
+                peer.send(&wire_play(&play::Clientbound::Transfer(cfg::Transfer {
+                    host: "127.0.0.1".into(),
+                    port: i32::from(port_b),
+                })))
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            });
+
+            let server_b = std::thread::spawn(move || {
+                // Accept transfer with cookie.
+                let mut peer = accept(&listener_b);
+                let cookie = do_login(&mut peer, handshake::TRANSFER, Some("proxy:state"));
+                assert_eq!(cookie, Some(vec![1, 3, 5, 7]));
+                run_stock_configuration(&mut peer);
+                peer.send(&wire_play(&play::Clientbound::Disconnect(
+                    cfg::Disconnect {
+                        reason: horizon_protocol::text::translatable(
+                            "multiplayer.disconnect.server_shutdown",
+                            &[],
+                        ),
+                    },
+                )))
+                .unwrap();
+                drop(peer);
+                // Accept reconnect with LOGIN and wiped cookies.
+                let mut peer = accept(&listener_b);
+                let cookie = do_login(&mut peer, handshake::LOGIN, Some("proxy:state"));
+                assert_eq!(cookie, None);
+                run_stock_configuration(&mut peer);
+                std::thread::sleep(Duration::from_millis(50));
+            });
+
+            let mut managed = ManagedSession::launch(
+                LaunchConfig::new(
+                    format!("127.0.0.1:{port_a}"),
+                    "BridgeTest",
+                    cfg::ClientInformation::new(8),
+                    Arc::new(Language::new()),
+                    res.data.clone(),
+                    profile.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let ev1 = poll_until(&mut managed, |ev| {
+                matches!(ev, ManagedEvent::Transferred { .. })
+            });
+            assert!(ev1.iter().any(|ev| matches!(
+                ev,
+                ManagedEvent::SessionEvent(Event::Reconfigured(_))
+            )));
+            let ev2 = poll_until(&mut managed, |ev| {
+                matches!(ev, ManagedEvent::Reconnecting { .. })
+            });
+            let retry_at = ev2
+                .iter()
+                .find_map(|ev| match ev {
+                    ManagedEvent::Reconnecting { attempt: 1, at, .. } => Some(*at),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(matches!(
+                managed.poll_reconnect(retry_at),
+                Some(ManagedEvent::Reconnected { attempt: 1, .. })
+            ));
+            poll_until(&mut managed, |ev| {
+                matches!(ev, ManagedEvent::SessionEvent(Event::Joined { .. }))
+            });
+            assert!(managed.profile().matches_identity(&profile));
+            managed.close();
+            server_a.join().unwrap();
+            server_b.join().unwrap();
+        }
+
+        #[test]
+        fn launcher_bridge_kv_enforces_task_timeout_and_zero_reconnect_budget() {
+            // Sub-case A: task_timeout_ms fires well before epoch_lifetime_ms on a
+            // stalled configuration epoch parsed from KV text.
+            let res_a = TempRes::new("task-timeout");
+            let kv_a = concat!(
+                "minecraft=1.21.1\n",
+                "protocol=767\n",
+                "neoforge=21.1.248\n",
+                "pack_sha256=3333333333333333333333333333333333333333333333333333333333333333\n",
+                "transfer_policy=refuse\n",
+                "reconnect_max_attempts=5\n",
+                "epoch_lifetime_ms=5000\n",
+                "task_timeout_ms=200\n",
+                "split_opt_in=false\n",
+            );
+            let launch_a = LaunchProfile::parse_kv(kv_a).unwrap();
+            let profile_a =
+                super::super::super::build_engine_profile(&launch_a, Vec::new, None).unwrap();
+            let listener_a = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port_a = listener_a.local_addr().unwrap().port();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let server_a = std::thread::spawn(move || {
+                let mut peer = accept(&listener_a);
+                do_login(&mut peer, handshake::LOGIN, None);
+                let _ = done_rx.recv_timeout(Duration::from_secs(3));
+            });
+            let mut managed_a = ManagedSession::launch(
+                LaunchConfig::new(
+                    format!("127.0.0.1:{port_a}"),
+                    "BridgeTest",
+                    cfg::ClientInformation::new(8),
+                    Arc::new(Language::new()),
+                    res_a.data.clone(),
+                    profile_a,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let events_a = poll_until(&mut managed_a, |ev| matches!(ev, ManagedEvent::Ended { .. }));
+            assert!(events_a.iter().any(|ev| matches!(
+                ev,
+                ManagedEvent::Ended { reason, .. }
+                    if reason.contains("configuration_task_timeout")
+            )));
+            assert!(managed_a.pending_retry().is_none());
+            managed_a.close();
+            let _ = done_tx.send(());
+            server_a.join().unwrap();
+
+            // Sub-case B: reconnect_max_attempts=0 suppresses automatic retries
+            // even if a caller sets with_auto_reconnect(true).
+            let res_b = TempRes::new("zero-reconnect");
+            let kv_b = concat!(
+                "minecraft=1.21.1\n",
+                "protocol=767\n",
+                "neoforge=21.1.248\n",
+                "pack_sha256=5555555555555555555555555555555555555555555555555555555555555555\n",
+                "transfer_policy=refuse\n",
+                "reconnect_max_attempts=0\n",
+                "split_opt_in=true\n",
+            );
+            let launch_b = LaunchProfile::parse_kv(kv_b).unwrap();
+            let profile_b = super::super::super::build_test_play_engine_profile(
+                &launch_b,
+                Some(Arc::new(super::super::super::CompatSplitHandler)),
+            )
+            .unwrap();
+            let listener_b = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port_b = listener_b.local_addr().unwrap().port();
+            let server_b = std::thread::spawn(move || {
+                let mut peer = accept(&listener_b);
+                do_login(&mut peer, handshake::LOGIN, None);
+                run_stock_configuration(&mut peer);
+                peer.send(&wire_play(&play::Clientbound::Disconnect(
+                    cfg::Disconnect {
+                        reason: horizon_protocol::text::translatable(
+                            "multiplayer.disconnect.server_shutdown",
+                            &[],
+                        ),
+                    },
+                )))
+                .unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            });
+            let cfg_b = LaunchConfig::new(
+                format!("127.0.0.1:{port_b}"),
+                "BridgeTest",
+                cfg::ClientInformation::new(8),
+                Arc::new(Language::new()),
+                res_b.data.clone(),
+                profile_b,
+            )
+            .unwrap();
+            assert!(!cfg_b.auto_reconnect);
+            let mut managed_b = ManagedSession::launch(cfg_b.with_auto_reconnect(true)).unwrap();
+            let events_b = poll_until(&mut managed_b, |ev| matches!(ev, ManagedEvent::Ended { .. }));
+            assert!(!events_b
+                .iter()
+                .any(|ev| matches!(ev, ManagedEvent::Reconnecting { .. })));
+            assert!(managed_b.pending_retry().is_none());
+            managed_b.close();
+            server_b.join().unwrap();
+        }
+    }
+}

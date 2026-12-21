@@ -13,5 +13,6 @@
   "crates/horizon-client/src/net/known_packs.rs": "a94d898f50438751d1807215e683398e7cbe16f3095320f0952792a5e6d83c0b",
   "crates/horizon-client/src/net/queued_writer.rs": "d0cad2382a80d0fb1600b937facc45b813d80089dba83634f2e37ea4b778410e",
   "crates/horizon-protocol/src/buf.rs": "a96f3e0b59b0d7e1a468fd0f7e8be0d37d842e35767336cb58527d71212c2179",
-  "crates/horizon-protocol/src/packets/mod.rs": "8e2aeb0e7602b432267dbc2f126f82241692f0845c783919774769d89ccd39dc"
+  "crates/horizon-protocol/src/packets/mod.rs": "8e2aeb0e7602b432267dbc2f126f82241692f0845c783919774769d89ccd39dc",
+  "crates/horizon-client/src/reconnect.rs": "3baaef0093c322997900991a425324aea886b06f0336deeacc1645f4ed4e29b2"
 }

@@ -1,7 +1,7 @@
 diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 --- a/crates/horizon-client/src/net.rs
 +++ b/crates/horizon-client/src/net.rs
-@@ -7,8 +7,16 @@
+@@ -7,8 +7,20 @@
  //! (crate::auth): the login joins the server through the session service and
  //! encrypts the connection (ClientHandshakePacketListenerImpl.handleHello).
  use crate::auth::AuthSession;
@@ -11,6 +11,10 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +mod early_configuration_net_tests;
  pub mod ingress;
  mod known_packs;
++pub mod launcher_runtime;
++#[cfg(test)]
++#[path = "net/launcher_runtime_tests.rs"]
++mod launcher_runtime_tests;
 +pub mod ordered_owner;
 +#[cfg(test)]
 +#[path = "net/ordered_owner_tests.rs"]
@@ -18,7 +22,20 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  use known_packs::{fill_known_entries, select_known_packs};
  #[cfg(test)]
  #[path = "net/mod_packet_tests.rs"]
-@@ -278,6 +286,9 @@
+@@ -250,6 +262,12 @@
+     serial: u64,
+     /// How far the connection got ([`Reached`]), set by its network thread.
+     reached: Arc<AtomicU8>,
++    /// Exact explicit NeoForge profile selected for this session, if any.
++    early_profile: Option<early_configuration::Profile>,
++    /// Current chained transfer hop count for an explicit NeoForge session.
++    transfer_hops: u8,
++    /// Validated transfer handoff recorded before returning `disconnect.transfer`.
++    neoforge_transfer: Arc<Mutex<Option<early_configuration::PendingTransfer>>>,
+ }
+
+ /// How far a connection got before it ended; the disconnect screen's title says which
+@@ -278,6 +296,9 @@
  fn next_serial() -> u64 {
      NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
  }
@@ -28,11 +45,10 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  use std::path::PathBuf;
 
  impl Session {
-@@ -318,6 +329,30 @@
-     ) -> Self {
+@@ -319,6 +340,103 @@
          Self::start(
              address, name, auth, info, lang, None, None, resources, false,
-+        )
+         )
 +    }
 +    /// Explicit early NeoForge endpoint. This bootstrap milestone intentionally
 +    /// refuses finish: it does not supply modded play/content conversion.
@@ -56,18 +72,103 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +            resources,
 +            false,
 +            Some(profile),
-         )
++            0,
++        )
++    }
++    /// Explicit early NeoForge endpoint for a LAN-discovered entry.
++    pub fn connect_neoforge_lan(
++        address: &str,
++        name: &str,
++        auth: Option<Arc<AuthSession>>,
++        info: cfg::ClientInformation,
++        lang: Arc<Language>,
++        resources: Arc<ItemData>,
++        profile: early_configuration::Profile,
++    ) -> Self {
++        Self::start_with_profile(
++            address,
++            name,
++            auth,
++            info,
++            lang,
++            None,
++            None,
++            resources,
++            true,
++            Some(profile),
++            0,
++        )
++    }
++    /// Explicit early NeoForge endpoint for an allowlisted transfer, carrying
++    /// stored cookies, the exact [`early_configuration::Profile`], and the new
++    /// chained `transfer_hops` count (>= 1).
++    #[allow(clippy::too_many_arguments)]
++    pub fn connect_neoforge_transferred(
++        address: &str,
++        name: &str,
++        auth: Option<Arc<AuthSession>>,
++        info: cfg::ClientInformation,
++        lang: Arc<Language>,
++        cookies: Cookies,
++        resources: Arc<ItemData>,
++        profile: early_configuration::Profile,
++        transfer_hops: u8,
++    ) -> Self {
++        Self::start_with_profile(
++            address,
++            name,
++            auth,
++            info,
++            lang,
++            None,
++            Some(cookies),
++            resources,
++            false,
++            Some(profile),
++            transfer_hops,
++        )
++    }
++    /// Exact explicit NeoForge profile selected for this session, if any.
++    pub fn neoforge_profile(&self) -> Option<&early_configuration::Profile> {
++        self.early_profile.as_ref()
++    }
++    /// Whether this session opted into an explicit NeoForge profile.
++    pub fn is_explicit_neoforge(&self) -> bool {
++        self.early_profile.is_some()
++    }
++    /// Current chained transfer hop count on this session.
++    pub fn transfer_hops(&self) -> u8 {
++        self.transfer_hops
++    }
++    /// Take the validated transfer handoff recorded before `disconnect.transfer`.
++    pub fn take_neoforge_transfer(&self) -> Option<early_configuration::PendingTransfer> {
++        self.neoforge_transfer
++            .lock()
++            .unwrap_or_else(|poison| poison.into_inner())
++            .take()
      }
      /// `ClientHandshakePacketListenerImpl.handleHello`: LAN entries can continue
-@@ -412,6 +447,22 @@
+     /// after session authentication fails; the server still decides whether to admit them.
+@@ -400,6 +518,9 @@
+             serial: next_serial(),
+             // A recording plays from its world: what ends it ends a world, not a login.
+             reached: Arc::new(AtomicU8::new(Reached::LoggedIn as u8)),
++            early_profile: None,
++            transfer_hops: 0,
++            neoforge_transfer: Arc::new(Mutex::new(None)),
+         }
+     }
+     fn start(
+@@ -412,6 +533,24 @@
          cookies: Option<Cookies>,
          resources: Arc<ItemData>,
          lan: bool,
 +    ) -> Self {
 +        Self::start_with_profile(
-+            address, name, auth, info, lang, local, cookies, resources, lan, None,
++            address, name, auth, info, lang, local, cookies, resources, lan, None, 0,
 +        )
 +    }
++    #[allow(clippy::too_many_arguments)]
 +    fn start_with_profile(
 +        address: &str,
 +        name: &str,
@@ -79,26 +180,191 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +        resources: Arc<ItemData>,
 +        lan: bool,
 +        early_profile: Option<early_configuration::Profile>,
++        transfer_hops: u8,
      ) -> Self {
          let (send, events) = event_channel();
          let payload_events = send.clone();
-@@ -462,6 +513,7 @@
+@@ -438,12 +577,15 @@
+         let thread_recorder = recorder.clone();
+         let reached = Arc::new(AtomicU8::new(Reached::Connecting as u8));
+         let thread_reached = reached.clone();
++        let neoforge_transfer = Arc::new(Mutex::new(None));
++        let thread_neoforge_transfer = neoforge_transfer.clone();
++        let session_profile = early_profile.clone();
+         let (address_owned, name_owned) = (address.to_owned(), name.to_owned());
+         // Payload handlers of wasm mods run on this thread (the client's network root).
+         let thread = horizon_guest_stack::spawn("horizon-net".into(), move || {
+             horizon_threads::favour_current();
+             let result = captured_payloads.map_err(Reason::plain).and_then(|_| {
+-                run(
++                run_with_transfer(
+                     local,
+                     &address_owned,
+                     &name_owned,
+@@ -462,6 +604,9 @@
                      &thread_recorder,
                      &thread_payloads,
                      &thread_reached,
 +                    early_profile.as_ref(),
++                    transfer_hops,
++                    Some(&thread_neoforge_transfer),
                  )
              });
              thread_payloads.close();
-@@ -1084,6 +1136,7 @@
+@@ -499,6 +644,9 @@
+             recorder,
+             serial: next_serial(),
+             reached,
++            early_profile: session_profile,
++            transfer_hops,
++            neoforge_transfer,
+         }
+     }
+     /// Validate an untrusted mod packet once, reserve its physical writer credit,
+@@ -762,6 +910,10 @@
+     /// the server dropped the connection, many seconds later.
+     pub fn disconnect(&mut self) {
+         self.payloads.close();
++        *self
++            .neoforge_transfer
++            .lock()
++            .unwrap_or_else(|poison| poison.into_inner()) = None;
+         if let Some(w) = self.writer.lock().unwrap().take() {
+             w.shutdown();
+         }
+@@ -1062,9 +1214,32 @@
+     }
+ }
+
++const MAX_EXPLICIT_COOKIES: usize = 64;
++const MAX_EXPLICIT_COOKIE_BYTES: usize = 5_120;
++
++fn store_explicit_cookie(
++    cookies: &Cookies,
++    key: String,
++    payload: Vec<u8>,
++) -> Result<(), &'static str> {
++    if !early_configuration::valid_id(&key) {
++        return Err("invalid_cookie_key");
++    }
++    if payload.len() > MAX_EXPLICIT_COOKIE_BYTES {
++        return Err("cookie_size_limit");
++    }
++    let mut map = cookies.lock().unwrap();
++    if !map.contains_key(&key) && map.len() >= MAX_EXPLICIT_COOKIES {
++        return Err("cookie_count_limit");
++    }
++    map.insert(key, payload);
++    Ok(())
++}
++
+ /// `ClientHandshakePacketListenerImpl.handleHello`: the whole connection.
+ /// Ok: why it ended for good (the server's reason, or
+ /// a refusal no retry fixes); Err: the connection failed.
++#[allow(clippy::too_many_arguments)]
+ fn run(
+     local: Option<horizon_protocol::connection::Pipe>,
+     address: &str,
+@@ -1084,14 +1259,96 @@
      recorder: &RecorderSlot,
      payloads: &Arc<crate::raw_payloads::Transport>,
      reached: &AtomicU8,
 +    early_profile: Option<&early_configuration::Profile>,
++) -> Result<Reason, Reason> {
++    run_with_transfer(
++        local,
++        address,
++        name,
++        auth,
++        info,
++        lang,
++        send,
++        shared_writer,
++        configuring,
++        shared_counters,
++        cookies,
++        far,
++        transferred,
++        resources,
++        lan,
++        recorder,
++        payloads,
++        reached,
++        early_profile,
++        0,
++        None,
++    )
++}
++
++#[allow(clippy::too_many_arguments)]
++fn run_with_transfer(
++    local: Option<horizon_protocol::connection::Pipe>,
++    address: &str,
++    name: &str,
++    auth: Option<&AuthSession>,
++    info: cfg::ClientInformation,
++    lang: &Language,
++    send: &ingress::Producer<Event>,
++    shared_writer: &Arc<Mutex<Option<QueuedWriter>>>,
++    configuring: &Arc<AtomicBool>,
++    shared_counters: &Mutex<Option<Arc<Counters>>>,
++    cookies: &Cookies,
++    far: &crate::lod_net::Inbox,
++    transferred: bool,
++    resources: &ItemData,
++    lan: bool,
++    recorder: &RecorderSlot,
++    payloads: &Arc<crate::raw_payloads::Transport>,
++    reached: &AtomicU8,
++    early_profile: Option<&early_configuration::Profile>,
++    transfer_hops: u8,
++    neoforge_transfer: Option<&Arc<Mutex<Option<early_configuration::PendingTransfer>>>>,
  ) -> Result<Reason, Reason> {
      let (host, port, mut c) = if let Some(pipe) = local {
          (address.to_owned(), 0, Connection::local(pipe))
-@@ -1129,7 +1182,11 @@
+     } else {
+         let (host, port, token) = match address.strip_prefix(FRIEND) {
+-            Some(code) => join_friend(code, lang, send)?,
++            Some(code) => {
++                if early_profile.is_some() {
++                    return Err(Reason::plain(
++                        "connection/profile: friend invite addresses are not permitted on explicit NeoForge profiles",
++                    ));
++                }
++                join_friend(code, lang, send)?
++            }
+             None => {
+-                let target = if lan {
++                let target = if let Some(profile) = early_profile.filter(|_| transferred) {
++                    if lan {
++                        return Err(Reason::plain(
++                            "connection/transfer: LAN transfer is not permitted on explicit NeoForge profiles",
++                        ));
++                    }
++                    if transfer_hops == 0 {
++                        return Err(Reason::plain(
++                            "connection/transfer: explicit NeoForge transfer requires hop >= 1",
++                        ));
++                    }
++                    let parsed =
++                        early_configuration::TransferTarget::parse(address).map_err(|_| {
++                            Reason::plain("connection/transfer: invalid_transfer_target")
++                        })?;
++                    let validated = profile
++                        .allows_transfer(
++                            parsed.host(),
++                            i32::from(parsed.port()),
++                            transfer_hops - 1,
++                        )
++                        .map_err(|error| {
++                            Reason::plain(format!("connection/transfer: {}", error.0))
++                        })?;
++                    Some((validated.host().to_owned(), validated.port()))
++                } else if lan {
+                     lan_target(address)
+                 } else {
+                     parse_address(address)
+@@ -1129,7 +1386,11 @@
                  .write_raw(&token)
                  .map_err(|e| Reason::plain(e.to_string()))?;
          }
@@ -111,14 +377,22 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              && let Some(version) = older_server(address)
          {
              log::info!("Joining {address} as a {} server", version.name());
-@@ -1137,6 +1194,14 @@
+@@ -1137,6 +1398,22 @@
          }
          (host, port, c)
      };
 +    // One connection-wide ledger for this explicit connection, created before its
 +    // handshake: login ingress and EVERY configuration epoch (play re-entries
 +    // included) charge it, and its login deadline is absolute.
-+    let explicit = early_profile.map(ordered_owner::ExplicitConnection::new);
++    let explicit = match (
++        early_profile.map(ordered_owner::ExplicitConnection::new),
++        neoforge_transfer,
++    ) {
++        (Some(explicit), Some(slot)) => {
++            Some(explicit.with_transfer_state(transfer_hops, slot.clone()))
++        }
++        (explicit, _) => explicit,
++    };
 +    if let Some(explicit) = &explicit {
 +        c.reader
 +            .set_read_deadline(Some(explicit.ledger.login_deadline()));
@@ -126,7 +400,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
      // ConnectScreen's connect thread hands the open connection to
      // ClientHandshakePacketListenerImpl: an end from here on is a failed login.
      reached.store(Reached::Login as u8, Ordering::Release);
-@@ -1167,11 +1232,61 @@
+@@ -1167,11 +1444,61 @@
      )
      .map_err(e)?;
      let profile = loop {
@@ -189,7 +463,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  reached.store(Reached::LoggedIn as u8, Ordering::Release);
                  c.send(&login::Serverbound::LoginAcknowledged(Empty).encode())
                      .map_err(e)?;
-@@ -1241,21 +1356,29 @@
+@@ -1241,21 +1568,29 @@
      status(send, &tr(lang, "connect.joining"));
      // ClientHandshakePacketListenerImpl.handleLoginFinished: the brand, then
      // the client information.
@@ -231,7 +505,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
          &mut reader,
          shared_writer,
          configuring,
-@@ -1265,6 +1388,7 @@
+@@ -1265,6 +1600,7 @@
          resources,
          payloads,
          true,
@@ -239,7 +513,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
      )?;
      deliver(
          send,
-@@ -1275,7 +1399,9 @@
+@@ -1275,7 +1611,9 @@
              name: profile.name,
          },
      )?;
@@ -250,7 +524,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
          &mut reader,
          shared_writer,
          configuring,
-@@ -1286,6 +1412,7 @@
+@@ -1286,6 +1624,7 @@
          resources,
          recorder,
          payloads,
@@ -258,7 +532,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
      )
  }
 
-@@ -1351,6 +1478,8 @@
+@@ -1351,6 +1690,8 @@
          .map_err(bundle_refusal)
  }
 
@@ -267,7 +541,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  fn receive_play(
      reader: &mut ConnReader,
      shared_writer: &Arc<Mutex<Option<QueuedWriter>>>,
-@@ -1363,6 +1492,50 @@
+@@ -1363,6 +1704,50 @@
      recorder: &RecorderSlot,
      payloads: &Arc<crate::raw_payloads::Transport>,
  ) -> Result<Reason, Reason> {
@@ -318,7 +592,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
      // PacketBundlePacker.decode / BundlerInfo.startPacketBundling: a delimiter
      // opens a bundle, and the closing one hands every packet between them on
      // together. Vanilla holds at most 4096 sub-packets. While a bundle is open
-@@ -1374,13 +1547,158 @@
+@@ -1374,13 +1759,158 @@
      let mut bundle_bytes = 0usize;
      let mut batch: Option<Vec<Event>> = None;
      let mut batch_left = 0usize;
@@ -480,7 +754,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              if id == EXPORT_FENCE && reader.is_memory() && payload.len() == size_of::<u64>() {
                  deliver(
                      send,
-@@ -1448,13 +1766,49 @@
+@@ -1448,13 +1978,49 @@
          {
              rec.received(&packet, id, &payload);
          }
@@ -532,7 +806,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              play::Clientbound::ResourcePackPush(p) => {
                  let _ = emit(send, &mut batch, Event::PackPush(p));
              }
-@@ -1462,8 +1816,24 @@
+@@ -1462,8 +2028,24 @@
                  let _ = emit(send, &mut batch, Event::PackPop(p.id));
              }
              play::Clientbound::StartConfiguration(_) => {
@@ -558,7 +832,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                      // The game encodes its answers by `configuring`, read under this
                      // lock: it turns only once the acknowledgement is queued, or an
                      // answer could reach the server as configuration while it still
-@@ -1479,13 +1849,31 @@
+@@ -1479,13 +2061,31 @@
                          .map_err(|error| Reason::plain(connection_lost(error, lang)))?;
                      }
                      configuring.store(true, Ordering::Release);
@@ -591,7 +865,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                      reader,
                      shared_writer,
                      configuring,
-@@ -1495,7 +1883,12 @@
+@@ -1495,7 +2095,12 @@
                      resources,
                      payloads,
                      false,
@@ -604,7 +878,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  deliver(send, lang, Event::Reconfigured(Arc::new(registries)))?;
              }
              // ClientCommonPacketListenerImpl.handleRequestCookie: the stored
-@@ -1505,7 +1898,7 @@
+@@ -1505,10 +2110,17 @@
                  reply(play::Serverbound::CookieResponse(cfg::CookieResponse {
                      key: q.key,
                      payload,
@@ -612,23 +886,69 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +                }))?;
              }
              play::Clientbound::StoreCookie(p) => {
-                 cookies.lock().unwrap().insert(p.key, p.payload);
-@@ -1516,6 +1909,14 @@
+-                cookies.lock().unwrap().insert(p.key, p.payload);
++                if let Some(explicit) = explicit {
++                    if let Err(error) = store_explicit_cookie(cookies, p.key, p.payload) {
++                        explicit.ledger.fail();
++                        return Err(Reason::plain(format!("play/policy: {error}")));
++                    }
++                } else {
++                    cookies.lock().unwrap().insert(p.key, p.payload);
++                }
+             }
+             play::Clientbound::ServerLinks(p) => {
+                 let _ = emit(send, &mut batch, Event::ServerLinks(p.links));
+@@ -1516,6 +2128,49 @@
              // ClientCommonPacketListenerImpl.handleTransfer: the connection
              // ends and the game connects to the other address.
              play::Clientbound::Transfer(p) => {
 +                if explicit.is_some() {
-+                    // Event::Transfer reconnects through the ordinary profile-less
-+                    // entry. Refuse before publishing anything rather than hand the
-+                    // game a target it would join as vanilla, as configuration does.
-+                    return Err(Reason::plain(
-+                        "play/transfer: explicit NeoForge profile must be reselected",
-+                    ));
++                    let explicit = explicit.expect("checked");
++                    if play_reassembler.pending() {
++                        explicit.ledger.fail();
++                        return Err(Reason::plain(
++                            "play/split: incomplete_split_at_transfer",
++                        ));
++                    }
++                    let target = match explicit.profile.allows_transfer(
++                        &p.host,
++                        p.port,
++                        explicit.transfer_hops(),
++                    ) {
++                        Ok(target) => target,
++                        Err(early_configuration::Failure(
++                            "transfer_profile_reselection_required",
++                        )) => {
++                            explicit.ledger.fail();
++                            return Err(Reason::plain(
++                                "play/transfer: explicit NeoForge profile must be reselected",
++                            ));
++                        }
++                        Err(error) => {
++                            explicit.ledger.fail();
++                            return Err(Reason::plain(format!("play/transfer: {}", error.0)));
++                        }
++                    };
++                    if let Some(events) = batch.take() {
++                        if !events.is_empty() {
++                            // Publish staged bundle events without Event::Transfer so an
++                            // explicit session never falls back to vanilla transfer.
++                            publish_bundle(send, events)?;
++                        }
++                    }
++                    play_reassembler.reset();
++                    explicit.set_play_split_grant(early_configuration::SplitGrant::None);
++                    explicit.record_transfer(early_configuration::PendingTransfer {
++                        target,
++                        profile: explicit.profile.clone(),
++                        next_hop: explicit.transfer_hops().saturating_add(1),
++                    });
++                    return Ok(Reason::keyed("disconnect.transfer", lang));
 +                }
                  // The transfer is the last event the game sees on this
                  // connection. A closed bundle's events are still staged on
                  // `batch` until its final packet is handled, so publish them
-@@ -1570,9 +1971,161 @@
+@@ -1570,9 +2225,161 @@
                      receive_brand(&p, send);
                  }
              }
@@ -790,7 +1110,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              }
              play::Clientbound::CustomPayload(payload) => {
                  let endpoint = crate::raw_payloads::Endpoint::client(
-@@ -1639,6 +2192,263 @@
+@@ -1639,6 +2446,263 @@
  /// while a world's first view streams in no longer ends the connection (#18380).
  /// Events main already dropped under pressure keep `send`, so keepalives are still
  /// answered behind them.
@@ -1054,7 +1374,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  fn deliver(send: &ingress::Producer<Event>, lang: &Language, event: Event) -> Result<(), Reason> {
      send.send_waiting(event)
          .map_err(|refused| refusal(refused, lang))
-@@ -1737,7 +2547,9 @@
+@@ -1737,7 +2801,9 @@
  }
 
  /// The configuration phase: registries, tags and known packs until the
@@ -1065,7 +1385,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  fn configure(
      reader: &mut ConnReader,
      writer: &Arc<Mutex<Option<QueuedWriter>>>,
-@@ -1750,18 +2562,153 @@
+@@ -1750,18 +2816,153 @@
      // The connection's first configuration, not a reconfiguration from play.
      initial: bool,
  ) -> Result<Dynamic, Reason> {
@@ -1223,7 +1543,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              None => Err(Reason::plain("Disconnected")),
          }
      };
-@@ -1793,19 +2740,179 @@
+@@ -1793,19 +2994,179 @@
      };
      // With only engine declarations the client waits for the server's query, so a vanilla
      // server is sent nothing new.
@@ -1410,22 +1730,63 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              cfg::Clientbound::CustomPayload(p) if p.channel == crate::build_mismatch::CHANNEL => {
                  server_build = crate::build_mismatch::decode(&p.data);
              }
-@@ -1945,6 +3052,14 @@
+@@ -1939,12 +3300,54 @@
+                 }))?
+             }
+             cfg::Clientbound::StoreCookie(p) => {
+-                cookies.lock().unwrap().insert(p.key, p.payload);
++                if owner.is_some() {
++                    if let Err(error) = store_explicit_cookie(cookies, p.key, p.payload) {
++                        return Err(Reason::plain(format!("configuration/policy: {error}")));
++                    }
++                } else {
++                    cookies.lock().unwrap().insert(p.key, p.payload);
++                }
+             }
+             cfg::Clientbound::ServerLinks(p) => {
                  let _ = send.send(Event::ServerLinks(p.links));
              }
              cfg::Clientbound::Transfer(p) => {
-+                if owner.is_some() {
-+                    // Event::Transfer currently reconnects through the ordinary
-+                    // profile-less wrapper. Refuse rather than silently downgrading
-+                    // an explicit NeoForge connection to vanilla at a new host.
-+                    return Err(Reason::plain(
-+                        "configuration/transfer: explicit NeoForge profile must be reselected",
-+                    ));
++                if let (Some(owner), Some(explicit)) = (owner.as_ref(), explicit) {
++                    if owner.has_pending_split() {
++                        explicit.ledger.fail();
++                        return Err(Reason::plain(
++                            "configuration/split: incomplete_split_at_transfer",
++                        ));
++                    }
++                    let target = match explicit.profile.allows_transfer(
++                        &p.host,
++                        p.port,
++                        explicit.transfer_hops(),
++                    ) {
++                        Ok(target) => target,
++                        Err(early_configuration::Failure(
++                            "transfer_profile_reselection_required",
++                        )) => {
++                            explicit.ledger.fail();
++                            return Err(Reason::plain(
++                                "configuration/transfer: explicit NeoForge profile must be reselected",
++                            ));
++                        }
++                        Err(error) => {
++                            explicit.ledger.fail();
++                            return Err(Reason::plain(format!(
++                                "configuration/transfer: {}",
++                                error.0
++                            )));
++                        }
++                    };
++                    explicit.record_transfer(early_configuration::PendingTransfer {
++                        target,
++                        profile: explicit.profile.clone(),
++                        next_hop: explicit.transfer_hops().saturating_add(1),
++                    });
++                    return Err(Reason::keyed("disconnect.transfer", lang));
 +                }
                  let _ = send.send(Event::Transfer {
                      host: p.host,
                      port: p.port,
-@@ -1953,6 +3068,22 @@
+@@ -1953,6 +3356,22 @@
              }
              cfg::Clientbound::Disconnect(d) => return Err(Reason::tag(&d.reason, lang)),
              cfg::Clientbound::FinishConfiguration(_) => {
@@ -1448,7 +1809,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  // A Horizon server that never sent on horizon:payloads predates the
                  // negotiation: play on with nothing negotiated, as on a vanilla server.
                  // Only on the first configuration: a server that goes silent when it
-@@ -1994,7 +3125,37 @@
+@@ -1994,7 +3413,37 @@
                          Ok(())
                      })
                      .map_err(Reason::plain)?;
@@ -1486,11 +1847,51 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              }
              _ => {}
          }
+@@ -3504,6 +4953,9 @@
+                 recorder: Arc::new(Mutex::new(None)),
+                 serial: next_serial(),
+                 reached: Arc::default(),
++                early_profile: None,
++                transfer_hops: 0,
++                neoforge_transfer: Arc::new(Mutex::new(None)),
+             };
+             let started = std::time::Instant::now();
+             if explicit_disconnect {
+@@ -3918,6 +5370,9 @@
+             recorder: Arc::new(Mutex::new(None)),
+             serial: next_serial(),
+             reached: Arc::default(),
++            early_profile: None,
++            transfer_hops: 0,
++            neoforge_transfer: Arc::new(Mutex::new(None)),
+         };
+         let mut server = Connection::local(server);
+         let payload = |size| {
+@@ -3963,6 +5418,9 @@
+             recorder: Arc::new(Mutex::new(None)),
+             serial: next_serial(),
+             reached: Arc::default(),
++            early_profile: None,
++            transfer_hops: 0,
++            neoforge_transfer: Arc::new(Mutex::new(None)),
+         };
+         let (thread_writer, thread_configuring, thread_recorder) = (
+             session.writer.clone(),
+@@ -4266,6 +5724,9 @@
+             recorder: Arc::new(Mutex::new(None)),
+             serial: next_serial(),
+             reached: Arc::default(),
++            early_profile: None,
++            transfer_hops: 0,
++            neoforge_transfer: Arc::new(Mutex::new(None)),
+         };
+         let recorder = TestRecorder::default();
+         session.start_recording(recorder.clone(), |_| {});
 diff --git a/crates/horizon-client/src/net/early_configuration.rs b/crates/horizon-client/src/net/early_configuration.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/early_configuration.rs
-@@ -0,0 +1,800 @@
+@@ -0,0 +1,1070 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine-owned, explicitly selected configuration endpoint. No global registration,
 +//! Horizon negotiation, play delivery, or implicit permission from channel lists.
@@ -1514,6 +1915,165 @@ new file mode 100644
 +/// Retained completed host-work byte ceiling per epoch across out-of-order
 +/// tickets waiting behind an unfinished head ticket.
 +pub(crate) const MAX_HOST_PENDING_BYTES: usize = 2 * MAX_SPLIT_REPLY_BYTES;
++/// Maximum chained transfer hops allowed on one explicit NeoForge session.
++pub const MAX_TRANSFER_HOPS: u8 = 8;
++/// Default maximum automatic reconnect attempts on an explicit NeoForge profile.
++pub const DEFAULT_RECONNECT_ATTEMPTS: u8 = 5;
++/// Hard ceiling on automatic reconnect attempts on an explicit NeoForge profile.
++pub const MAX_RECONNECT_ATTEMPTS: u8 = 16;
++const MAX_TRANSFER_TARGETS: usize = 64;
++const MAX_HOST_BYTES: usize = 255;
++const DEFAULT_MINECRAFT_PORT: u16 = 25565;
++
++/// Canonicalized server endpoint `(host, port)` for explicit transfer policies.
++#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
++pub struct TransferTarget {
++    host: String,
++    port: u16,
++}
++impl TransferTarget {
++    /// Validate and canonicalize a transfer target from wire `(host, port)`.
++    pub fn new(host: &str, port: i32) -> Result<Self> {
++        let port = u16::try_from(port).map_err(|_| Failure("invalid_transfer_target"))?;
++        if port == 0 {
++            return Err(Failure("invalid_transfer_target"));
++        }
++        let host = canonicalize_transfer_host(host)?;
++        Ok(Self { host, port })
++    }
++    /// Parse `host`, `host:port`, `[ipv6]`, or `[ipv6]:port`.
++    pub fn parse(addr: &str) -> Result<Self> {
++        if addr.is_empty()
++            || addr.bytes().any(|b| b <= 0x20 || b == 0x7f)
++            || addr.starts_with("friend:")
++        {
++            return Err(Failure("invalid_transfer_target"));
++        }
++        if let Some(rest) = addr.strip_prefix('[') {
++            let (inner, after) = rest
++                .split_once(']')
++                .ok_or(Failure("invalid_transfer_target"))?;
++            if !inner.contains(':') {
++                return Err(Failure("invalid_transfer_target"));
++            }
++            let port = if after.is_empty() {
++                DEFAULT_MINECRAFT_PORT
++            } else if let Some(port_str) = after.strip_prefix(':') {
++                parse_transfer_port(port_str)?
++            } else {
++                return Err(Failure("invalid_transfer_target"));
++            };
++            let host = canonicalize_transfer_host(inner)?;
++            return Ok(Self { host, port });
++        }
++        if addr.contains('[') || addr.contains(']') {
++            return Err(Failure("invalid_transfer_target"));
++        }
++        if let Some((host_part, port_part)) = addr.rsplit_once(':') {
++            if host_part.contains(':') {
++                return Err(Failure("invalid_transfer_target"));
++            }
++            let port = parse_transfer_port(port_part)?;
++            let host = canonicalize_transfer_host(host_part)?;
++            Ok(Self { host, port })
++        } else {
++            let host = canonicalize_transfer_host(addr)?;
++            Ok(Self {
++                host,
++                port: DEFAULT_MINECRAFT_PORT,
++            })
++        }
++    }
++    pub fn host(&self) -> &str {
++        &self.host
++    }
++    pub fn port(&self) -> u16 {
++        self.port
++    }
++    /// Format as `host:port` (or `[ipv6]:port` for IPv6 hosts).
++    pub fn address(&self) -> String {
++        if self.host.contains(':') {
++            format!("[{}]:{}", self.host, self.port)
++        } else {
++            format!("{}:{}", self.host, self.port)
++        }
++    }
++}
++fn parse_transfer_port(port_str: &str) -> Result<u16> {
++    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
++        return Err(Failure("invalid_transfer_target"));
++    }
++    let port: u16 = port_str
++        .parse()
++        .map_err(|_| Failure("invalid_transfer_target"))?;
++    if port == 0 {
++        return Err(Failure("invalid_transfer_target"));
++    }
++    Ok(port)
++}
++fn canonicalize_transfer_host(raw: &str) -> Result<String> {
++    let trimmed = if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
++        if !inner.contains(':') {
++            return Err(Failure("invalid_transfer_target"));
++        }
++        inner
++    } else if raw.contains('[') || raw.contains(']') {
++        return Err(Failure("invalid_transfer_target"));
++    } else {
++        raw
++    };
++    if trimmed.is_empty()
++        || trimmed.len() > MAX_HOST_BYTES
++        || trimmed.starts_with("friend:")
++        || !trimmed.is_ascii()
++    {
++        return Err(Failure("invalid_transfer_target"));
++    }
++    if trimmed
++        .bytes()
++        .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#'))
++    {
++        return Err(Failure("invalid_transfer_target"));
++    }
++    let lower = trimmed.to_ascii_lowercase();
++    if lower.contains(':') {
++        let addr: std::net::Ipv6Addr = lower
++            .parse()
++            .map_err(|_| Failure("invalid_transfer_target"))?;
++        Ok(addr.to_string())
++    } else {
++        if !lower
++            .bytes()
++            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
++        {
++            return Err(Failure("invalid_transfer_target"));
++        }
++        Ok(lower)
++    }
++}
++
++/// Transfer policy for explicit NeoForge connections. Defaults to [`Self::Refuse`].
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub enum TransferPolicy {
++    /// Refuse every server-initiated transfer; caller must reselect explicitly.
++    #[default]
++    Refuse,
++    /// Allow transfers only to canonical allowlisted targets within `max_hops`,
++    /// keeping the exact [`Profile`].
++    RetainProfile {
++        allowed_targets: BTreeSet<TransferTarget>,
++        max_hops: u8,
++    },
++}
++
++/// Validated transfer handoff recorded on an explicit NeoForge session before
++/// returning `disconnect.transfer`.
++#[derive(Clone)]
++pub struct PendingTransfer {
++    pub target: TransferTarget,
++    pub profile: Profile,
++    pub next_hop: u8,
++}
 +
 +/// Stable diagnostic code; the engine adds phase/channel context when displaying it.
 +#[derive(Clone, Debug, PartialEq, Eq)]
@@ -1890,6 +2450,10 @@ new file mode 100644
 +    /// Opt-in inbound split handler; `None` (the default) keeps split disabled
 +    /// even when a bridge reports a negotiated grant.
 +    split: Option<Arc<dyn SplitHandler>>,
++    /// Opt-in transfer policy; `TransferPolicy::Refuse` by default.
++    transfer_policy: TransferPolicy,
++    /// Bounded automatic reconnect attempts for explicit sessions.
++    reconnect_max_attempts: u8,
 +    /// GOAL.md step 3, unit-test builds ONLY: lets a successful bridge finish
 +    /// reach the engine's play route. The field, its setter and the branch that
 +    /// reads it do not exist outside `cfg(test)`, so a shipped client always
@@ -1905,11 +2469,12 @@ new file mode 100644
 +/// allocations remain independently bounded by the real writer and ingress
 +/// queues. Login and the cross-epoch total are bounded by [`ConnectionLimits`],
 +/// including play traffic observed by the network loop.
-+#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
 +pub(crate) struct ConfigurationLimits {
 +    pub(crate) packets: usize,
 +    pub(crate) bytes: usize,
 +    pub(crate) lifetime: Duration,
++    pub(crate) task_timeout: Option<Duration>,
 +}
 +impl Default for ConfigurationLimits {
 +    fn default() -> Self {
@@ -1917,6 +2482,7 @@ new file mode 100644
 +            packets: 16_384,
 +            bytes: 64 * 1_048_576,
 +            lifetime: Duration::from_secs(120),
++            task_timeout: None,
 +        }
 +    }
 +}
@@ -1928,7 +2494,7 @@ new file mode 100644
 +/// ingress is bounded by packet count and an absolute lifetime. Play ingress,
 +/// engine replies and test-only plug replies charge the same allowance; retained
 +/// play allocations remain independently bounded by the ordinary ingress queue.
-+#[derive(Clone, Copy)]
++#[derive(Clone, Copy, PartialEq, Eq)]
 +pub(crate) struct ConnectionLimits {
 +    /// Configuration epochs one connection may begin, the initial one included.
 +    pub(crate) configurations: usize,
@@ -1986,6 +2552,8 @@ new file mode 100644
 +            limits: ConfigurationLimits::default(),
 +            connection: ConnectionLimits::default(),
 +            split: None,
++            transfer_policy: TransferPolicy::Refuse,
++            reconnect_max_attempts: DEFAULT_RECONNECT_ATTEMPTS,
 +            #[cfg(test)]
 +            test_play: false,
 +            #[cfg(test)]
@@ -2042,6 +2610,7 @@ new file mode 100644
 +            || bytes > defaults.bytes
 +            || lifetime.is_zero()
 +            || lifetime > defaults.lifetime
++            || defaults.task_timeout.is_some_and(|t| t > lifetime)
 +        {
 +            return Err(Failure("invalid_configuration_limits"));
 +        }
@@ -2049,8 +2618,36 @@ new file mode 100644
 +            packets,
 +            bytes,
 +            lifetime,
++            task_timeout: defaults.task_timeout,
 +        };
 +        Ok(self)
++    }
++    /// Tighten the per-step configuration task inactivity timeout. Must be
++    /// positive, at most the epoch lifetime, and no looser than any previously
++    /// configured task timeout.
++    pub fn with_task_timeout(mut self, timeout: Duration) -> Result<Self> {
++        if timeout.is_zero()
++            || timeout > self.limits.lifetime
++            || self.limits.task_timeout.is_some_and(|cur| timeout > cur)
++        {
++            return Err(Failure("invalid_configuration_limits"));
++        }
++        self.limits.task_timeout = Some(timeout);
++        Ok(self)
++    }
++    pub fn task_timeout(&self) -> Option<Duration> {
++        self.limits.task_timeout
++    }
++    /// Set the bounded automatic reconnect attempt cap (0 disables auto-reconnect).
++    pub fn with_reconnect_max_attempts(mut self, max_attempts: u8) -> Result<Self> {
++        if max_attempts > MAX_RECONNECT_ATTEMPTS {
++            return Err(Failure("invalid_reconnect_policy"));
++        }
++        self.reconnect_max_attempts = max_attempts;
++        Ok(self)
++    }
++    pub fn reconnect_max_attempts(&self) -> u8 {
++        self.reconnect_max_attempts
 +    }
 +    /// Install the host's inbound split handler. This alone authorizes nothing:
 +    /// a reassembler exists only while the epoch's bridge reports a negotiated
@@ -2058,6 +2655,80 @@ new file mode 100644
 +    pub fn with_split_handler(mut self, handler: Arc<dyn SplitHandler>) -> Self {
 +        self.split = Some(handler);
 +        self
++    }
++    /// Allow server-initiated transfers ONLY to canonical allowlisted targets
++    /// within `max_hops`, keeping this exact [`Profile`].
++    pub fn with_transfer_targets(
++        mut self,
++        targets: Vec<TransferTarget>,
++        max_hops: u8,
++    ) -> Result<Self> {
++        if targets.is_empty()
++            || targets.len() > MAX_TRANSFER_TARGETS
++            || max_hops == 0
++            || max_hops > MAX_TRANSFER_HOPS
++        {
++            return Err(Failure("invalid_transfer_policy"));
++        }
++        let mut allowed_targets = BTreeSet::new();
++        for target in targets {
++            if !allowed_targets.insert(target) {
++                return Err(Failure("invalid_transfer_policy"));
++            }
++        }
++        self.transfer_policy = TransferPolicy::RetainProfile {
++            allowed_targets,
++            max_hops,
++        };
++        Ok(self)
++    }
++    /// Validate a transfer packet `(host, port)` against this profile's
++    /// transfer policy and `current_hops`.
++    pub fn allows_transfer(&self, host: &str, port: i32, current_hops: u8) -> Result<TransferTarget> {
++        match &self.transfer_policy {
++            TransferPolicy::Refuse => Err(Failure("transfer_profile_reselection_required")),
++            TransferPolicy::RetainProfile {
++                allowed_targets,
++                max_hops,
++            } => {
++                let target = TransferTarget::new(host, port)
++                    .map_err(|_| Failure("invalid_transfer_target"))?;
++                if current_hops >= *max_hops {
++                    return Err(Failure("transfer_hop_limit"));
++                }
++                if !allowed_targets.contains(&target) {
++                    return Err(Failure("unattested_transfer_target"));
++                }
++                Ok(target)
++            }
++        }
++    }
++    pub fn pack_sha256(&self) -> [u8; 32] {
++        self.pack_sha256
++    }
++    pub fn adapters(&self) -> &BTreeSet<String> {
++        &self.adapters
++    }
++    pub fn transfer_policy(&self) -> &TransferPolicy {
++        &self.transfer_policy
++    }
++    /// Whether `other` carries the exact same pack fingerprint, adapter set,
++    /// transfer policy, reconnect cap, limits, factory instance, and split
++    /// handler instance.
++    pub fn matches_identity(&self, other: &Self) -> bool {
++        let same_split = match (&self.split, &other.split) {
++            (None, None) => true,
++            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
++            _ => false,
++        };
++        self.pack_sha256 == other.pack_sha256
++            && self.adapters == other.adapters
++            && self.transfer_policy == other.transfer_policy
++            && self.reconnect_max_attempts == other.reconnect_max_attempts
++            && self.limits == other.limits
++            && self.connection == other.connection
++            && Arc::ptr_eq(&self.factory, &other.factory)
++            && same_split
 +    }
 +    /// Unit-test builds ONLY (GOAL.md step 3): after the bridge's own finish
 +    /// succeeds, acknowledge the configuration finish instead of latching.
@@ -2295,7 +2966,7 @@ diff --git a/crates/horizon-client/src/net/early_configuration_tests.rs b/crates
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/early_configuration_tests.rs
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,624 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +use super::*;
 +use std::sync::{
@@ -2730,6 +3401,196 @@ new file mode 100644
 +        Some(Failure("host_pending_budget_exceeded"))
 +    );
 +}
++
++#[test]
++fn transfer_target_canonicalizes_and_rejects_malformed_inputs() {
++    let v4 = TransferTarget::parse("HUB.Example.COM").unwrap();
++    assert_eq!(v4.host(), "hub.example.com");
++    assert_eq!(v4.port(), 25565);
++    assert_eq!(v4.address(), "hub.example.com:25565");
++
++    let v6 = TransferTarget::parse("[2001:0DB8::0001]:25570").unwrap();
++    assert_eq!(v6.host(), "2001:db8::1");
++    assert_eq!(v6.port(), 25570);
++    assert_eq!(v6.address(), "[2001:db8::1]:25570");
++    assert_eq!(v6, TransferTarget::new("2001:DB8::1", 25570).unwrap());
++
++    for bad in [
++        "",
++        "friend:ABCD-EFGH",
++        "hub.example:0",
++        "hub.example:65536",
++        "hub.example:abc",
++        "hub example:25565",
++        "hub/path:25565",
++        "user@hub.example:25565",
++        "2001:db8::1",
++        "[hub.example]:25565",
++        "[2001:db8::1",
++        "hub].example:25565",
++    ] {
++        assert_eq!(
++            TransferTarget::parse(bad),
++            Err(Failure("invalid_transfer_target")),
++            "{bad:?}"
++        );
++    }
++    assert_eq!(
++        TransferTarget::new("hub.example", 0),
++        Err(Failure("invalid_transfer_target"))
++    );
++    assert_eq!(
++        TransferTarget::new("hub.example", 70_000),
++        Err(Failure("invalid_transfer_target"))
++    );
++}
++
++#[test]
++fn profile_transfer_policy_defaults_to_refuse_and_enforces_allowlist_and_hops() {
++    let observed = Arc::new(Observed::default());
++    let default_profile = profile(&observed);
++    assert_eq!(default_profile.transfer_policy(), &TransferPolicy::Refuse);
++    assert_eq!(
++        default_profile.allows_transfer("hub.example", 25566, 0),
++        Err(Failure("transfer_profile_reselection_required"))
++    );
++
++    let hub = TransferTarget::new("hub.example", 25566).unwrap();
++    assert_eq!(
++        profile(&observed).with_transfer_targets(vec![], 1).err(),
++        Some(Failure("invalid_transfer_policy"))
++    );
++    assert_eq!(
++        profile(&observed)
++            .with_transfer_targets(vec![hub.clone(), hub.clone()], 2)
++            .err(),
++        Some(Failure("invalid_transfer_policy"))
++    );
++    assert_eq!(
++        profile(&observed)
++            .with_transfer_targets(vec![hub.clone()], 0)
++            .err(),
++        Some(Failure("invalid_transfer_policy"))
++    );
++    assert_eq!(
++        profile(&observed)
++            .with_transfer_targets(vec![hub.clone()], MAX_TRANSFER_HOPS + 1)
++            .err(),
++        Some(Failure("invalid_transfer_policy"))
++    );
++    let too_many: Vec<TransferTarget> = (0..65)
++        .map(|i| TransferTarget::new(&format!("h{i}.example"), 25565).unwrap())
++        .collect();
++    assert_eq!(
++        profile(&observed).with_transfer_targets(too_many, 1).err(),
++        Some(Failure("invalid_transfer_policy"))
++    );
++
++    let allowed = profile(&observed)
++        .with_transfer_targets(vec![hub.clone()], 2)
++        .unwrap();
++    assert_eq!(allowed.allows_transfer("HUB.EXAMPLE", 25566, 0), Ok(hub.clone()));
++    assert_eq!(allowed.allows_transfer("hub.example", 25566, 1), Ok(hub));
++    assert_eq!(
++        allowed.allows_transfer("hub.example", 25566, 2),
++        Err(Failure("transfer_hop_limit"))
++    );
++    assert_eq!(
++        allowed.allows_transfer("other.example", 25566, 0),
++        Err(Failure("unattested_transfer_target"))
++    );
++    assert_eq!(
++        allowed.allows_transfer("hub.example", 0, 0),
++        Err(Failure("invalid_transfer_target"))
++    );
++}
++
++#[test]
++fn profile_matches_identity_checks_inventory_policy_and_instances() {
++    let observed_a = Arc::new(Observed::default());
++    let observed_b = Arc::new(Observed::default());
++    let p1 = profile(&observed_a);
++    let p2 = p1.clone();
++    assert!(p1.matches_identity(&p2));
++    assert_eq!(p1.pack_sha256(), [7; 32]);
++    assert!(p1.adapters().contains("demo:task"));
++
++    let different_factory = profile(&observed_b);
++    assert!(!p1.matches_identity(&different_factory));
++
++    let hub = TransferTarget::new("hub.example", 25566).unwrap();
++    let with_transfer = p1
++        .clone()
++        .with_transfer_targets(vec![hub], 1)
++        .unwrap();
++    assert!(!p1.matches_identity(&with_transfer));
++
++    let tightened = p1
++        .clone()
++        .with_configuration_limits(10, 1024, Duration::from_secs(5))
++        .unwrap();
++    assert!(!p1.matches_identity(&tightened));
++}
++
++#[test]
++fn profile_task_timeout_and_reconnect_policy_validate_and_participate_in_identity() {
++    let observed = Arc::new(Observed::default());
++    let default_profile = profile(&observed);
++    assert_eq!(default_profile.task_timeout(), None);
++    assert_eq!(
++        default_profile.reconnect_max_attempts(),
++        DEFAULT_RECONNECT_ATTEMPTS
++    );
++
++    assert_eq!(
++        profile(&observed).with_task_timeout(Duration::ZERO).err(),
++        Some(Failure("invalid_configuration_limits"))
++    );
++    assert_eq!(
++        profile(&observed)
++            .with_task_timeout(Duration::from_secs(121))
++            .err(),
++        Some(Failure("invalid_configuration_limits"))
++    );
++    let with_timeout = profile(&observed)
++        .with_task_timeout(Duration::from_secs(10))
++        .unwrap();
++    assert_eq!(with_timeout.task_timeout(), Some(Duration::from_secs(10)));
++    assert!(!default_profile.matches_identity(&with_timeout));
++    assert_eq!(
++        with_timeout
++            .clone()
++            .with_task_timeout(Duration::from_secs(11))
++            .err(),
++        Some(Failure("invalid_configuration_limits"))
++    );
++    assert_eq!(
++        with_timeout
++            .clone()
++            .with_configuration_limits(100, 1024, Duration::from_secs(5))
++            .err(),
++        Some(Failure("invalid_configuration_limits"))
++    );
++    let tighter_both = with_timeout
++        .clone()
++        .with_configuration_limits(100, 1024, Duration::from_secs(10))
++        .unwrap();
++    assert_eq!(tighter_both.task_timeout(), Some(Duration::from_secs(10)));
++
++    assert_eq!(
++        profile(&observed)
++            .with_reconnect_max_attempts(MAX_RECONNECT_ATTEMPTS + 1)
++            .err(),
++        Some(Failure("invalid_reconnect_policy"))
++    );
++    let zero_retry = profile(&observed).with_reconnect_max_attempts(0).unwrap();
++    assert_eq!(zero_retry.reconnect_max_attempts(), 0);
++    assert!(!default_profile.matches_identity(&zero_retry));
++    let max_retry = profile(&observed)
++        .with_reconnect_max_attempts(MAX_RECONNECT_ATTEMPTS)
++        .unwrap();
++    assert_eq!(max_retry.reconnect_max_attempts(), MAX_RECONNECT_ATTEMPTS);
++}
 diff --git a/crates/horizon-client/src/net/early_configuration_net_tests.rs b/crates/horizon-client/src/net/early_configuration_net_tests.rs
 new file mode 100644
 --- /dev/null
@@ -2918,7 +3779,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner.rs b/crates/horizon-cli
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner.rs
-@@ -0,0 +1,983 @@
+@@ -0,0 +1,1039 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Partial ordered early-configuration owner, not a connection-wide actor.
 +//!
@@ -3176,6 +4037,10 @@ new file mode 100644
 +    /// Owner creation instant, the base for the monotonic millisecond clock the
 +    /// reassembler's absolute idle deadline is measured against.
 +    base: Instant,
++    /// Optional per-step configuration task inactivity timeout from the profile.
++    task_timeout: Option<Duration>,
++    /// Last monotonic instant a non-control configuration step succeeded.
++    last_task_progress: Instant,
 +    terminated: bool,
 +}
 +
@@ -3188,6 +4053,7 @@ new file mode 100644
 +        profile: &'a Profile,
 +        reassembly: Option<Box<dyn Reassembly>>,
 +    ) -> horizon_protocol::Result<Self> {
++        let base = Instant::now();
 +        Ok(Self {
 +            epoch,
 +            endpoint: Some(
@@ -3210,7 +4076,9 @@ new file mode 100644
 +            play_outbound_revoked: false,
 +            committed_play_split: super::early_configuration::SplitGrant::None,
 +            fence: None,
-+            base: Instant::now(),
++            base,
++            task_timeout: profile.limits.task_timeout,
++            last_task_progress: base,
 +            terminated: false,
 +        })
 +    }
@@ -3322,6 +4190,9 @@ new file mode 100644
 +            .expect("live endpoint")
 +            .receive(channel, body);
 +        let replies = result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))?;
++        if !matches!(channel, "minecraft:register" | "minecraft:unregister") {
++            self.last_task_progress = Instant::now();
++        }
 +        self.sync_split_grant()?;
 +        Ok(Step::Replies(replies))
 +    }
@@ -3457,8 +4328,20 @@ new file mode 100644
 +            .expect("live endpoint")
 +            .receive(channel, body);
 +        let replies = result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))?;
++        if !matches!(channel, "minecraft:register" | "minecraft:unregister") {
++            self.last_task_progress = Instant::now();
++        }
 +        self.sync_split_grant()?;
 +        Ok(replies)
++    }
++
++    fn check_task_timeout(&mut self) -> horizon_protocol::Result<()> {
++        if let Some(timeout) = self.task_timeout {
++            if self.last_task_progress.elapsed() >= timeout {
++                return Err(self.fail(Error::new("configuration_task_timeout")));
++            }
++        }
++        Ok(())
 +    }
 +
 +    /// Drive the idle deadline for a partial split assembly. The caller invokes
@@ -3468,6 +4351,9 @@ new file mode 100644
 +    pub(crate) fn poll_idle(&mut self) -> horizon_protocol::Result<()> {
 +        if self.terminated {
 +            return Err(Error::new("terminated owner epoch"));
++        }
++        if self.fence.as_ref().is_none_or(|fence| fence.is_current()) {
++            self.check_task_timeout()?;
 +        }
 +        // Nothing to expire without a reassembler. The adapter leaves the
 +        // incarnation as soon as it TRANSLATES a wire finish, while generated
@@ -3508,7 +4394,11 @@ new file mode 100644
 +            .as_mut()
 +            .expect("live endpoint")
 +            .take_host_completions();
-+        result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))
++        let batches = result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))?;
++        if !batches.is_empty() {
++            self.last_task_progress = Instant::now();
++        }
++        Ok(batches)
 +    }
 +
 +    /// The finish barrier. Still a hard refusal at this milestone: the owner has
@@ -3525,6 +4415,7 @@ new file mode 100644
 +        {
 +            return Err(self.fail(Error::new("incomplete_split_at_finish")));
 +        }
++        self.check_task_timeout()?;
 +        self.sync_split_grant()?;
 +        let endpoint = self.endpoint.as_mut().expect("live endpoint");
 +        let pre_finish_play_split = endpoint.play_split_grant();
@@ -3551,6 +4442,10 @@ new file mode 100644
 +        } else {
 +            self.committed_play_split
 +        }
++    }
++
++    pub(crate) fn has_pending_split(&self) -> bool {
++        self.reassembly.as_ref().is_some_and(|r| r.pending())
 +    }
 +
 +    /// Terminal teardown: poison the epoch, drop partial assembly and reset the
@@ -3586,6 +4481,9 @@ new file mode 100644
 +    pub(crate) profile: &'a Profile,
 +    pub(crate) ledger: ConnectionLedger,
 +    play_split_grant: Cell<SplitGrant>,
++    transfer_hops: u8,
++    pending_transfer:
++        Option<Arc<Mutex<Option<super::early_configuration::PendingTransfer>>>>,
 +}
 +impl<'a> ExplicitConnection<'a> {
 +    pub(crate) fn new(profile: &'a Profile) -> Self {
@@ -3593,6 +4491,25 @@ new file mode 100644
 +            profile,
 +            ledger: ConnectionLedger::new(profile.connection),
 +            play_split_grant: Cell::new(SplitGrant::None),
++            transfer_hops: 0,
++            pending_transfer: None,
++        }
++    }
++    pub(crate) fn with_transfer_state(
++        mut self,
++        transfer_hops: u8,
++        pending_transfer: Arc<Mutex<Option<super::early_configuration::PendingTransfer>>>,
++    ) -> Self {
++        self.transfer_hops = transfer_hops;
++        self.pending_transfer = Some(pending_transfer);
++        self
++    }
++    pub(crate) fn transfer_hops(&self) -> u8 {
++        self.transfer_hops
++    }
++    pub(crate) fn record_transfer(&self, pending: super::early_configuration::PendingTransfer) {
++        if let Some(slot) = &self.pending_transfer {
++            *slot.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(pending);
 +        }
 +    }
 +    pub(crate) fn play_split_grant(&self) -> SplitGrant {
@@ -3906,7 +4823,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner_tests.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,9054 @@
+@@ -0,0 +1,9056 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -5657,6 +6574,7 @@ new file mode 100644
 +        packets: 3,
 +        bytes: 8,
 +        lifetime: Duration::from_secs(2),
++        task_timeout: None,
 +    };
 +    let budget = ConfigurationBudget::new(limits);
 +    budget.charge(1, 3).unwrap();
@@ -6463,6 +7381,7 @@ new file mode 100644
 +        packets: 3,
 +        bytes: 100,
 +        lifetime: Duration::from_secs(5),
++        task_timeout: None,
 +    };
 +    let connection = ConnectionLimits {
 +        configurations: 2,
@@ -13731,6 +14650,1889 @@ diff --git a/crates/horizon-client/src/net/queued_writer.rs b/crates/horizon-cli
          Ok(PreparedPayload {
              permit,
              job,
+diff --git a/crates/horizon-client/src/net/launcher_runtime.rs b/crates/horizon-client/src/net/launcher_runtime.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/horizon-client/src/net/launcher_runtime.rs
+@@ -0,0 +1,476 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++//! Opt-in launcher/runtime session coordinator (`GOAL.md` Step 25, `launcher`).
++//!
++//! Keeps the exact caller-selected [`early_configuration::Profile`] across
++//! reconnect, allowlisted transfer, and reconfiguration. Never routes through
++//! vanilla profile-less connection helpers.
++use super::{Cookies, Event, FRIEND, ItemData, Session, early_configuration};
++use crate::{auth::AuthSession, reconnect};
++use horizon_protocol::{packets::configuration as cfg, text::Language};
++use std::{
++    collections::HashMap,
++    sync::{Arc, Mutex},
++    time::Instant,
++};
++
++/// Explicit launch parameters for a profile-pinned NeoForge 21.1.248 session.
++#[derive(Clone)]
++pub struct LaunchConfig {
++    pub address: String,
++    pub name: String,
++    pub auth: Option<Arc<AuthSession>>,
++    pub info: cfg::ClientInformation,
++    pub lang: Arc<Language>,
++    pub resources: Arc<ItemData>,
++    pub lan: bool,
++    pub profile: early_configuration::Profile,
++    pub auto_reconnect: bool,
++}
++
++impl LaunchConfig {
++    /// Construct a launch configuration with `lan = false` and
++    /// `auto_reconnect = profile.reconnect_max_attempts() > 0`.
++    pub fn new(
++        address: impl Into<String>,
++        name: impl Into<String>,
++        info: cfg::ClientInformation,
++        lang: Arc<Language>,
++        resources: Arc<ItemData>,
++        profile: early_configuration::Profile,
++    ) -> Result<Self, &'static str> {
++        let address = address.into();
++        if address.starts_with(FRIEND) {
++            return Err(
++                "connection/profile: friend invite addresses are not permitted on explicit NeoForge profiles",
++            );
++        }
++        let target = early_configuration::TransferTarget::parse(&address)
++            .map_err(|_| "connection/profile: invalid server address")?;
++        let auto_reconnect = profile.reconnect_max_attempts() > 0;
++        Ok(Self {
++            address: target.address(),
++            name: name.into(),
++            auth: None,
++            info,
++            lang,
++            resources,
++            lan: false,
++            profile,
++            auto_reconnect,
++        })
++    }
++
++    pub fn with_lan(mut self, lan: bool) -> Self {
++        self.lan = lan;
++        self
++    }
++
++    pub fn with_auth(mut self, auth: Option<Arc<AuthSession>>) -> Self {
++        self.auth = auth;
++        self
++    }
++
++    pub fn with_auto_reconnect(mut self, enabled: bool) -> Self {
++        self.auto_reconnect = enabled;
++        self
++    }
++
++    fn validate(&self) -> Result<String, &'static str> {
++        if self.address.starts_with(FRIEND) {
++            return Err(
++                "connection/profile: friend invite addresses are not permitted on explicit NeoForge profiles",
++            );
++        }
++        let target = early_configuration::TransferTarget::parse(&self.address)
++            .map_err(|_| "connection/profile: invalid server address")?;
++        Ok(target.address())
++    }
++}
++
++/// Event surfaced by [`ManagedSession::poll`] and [`ManagedSession::poll_reconnect`].
++pub enum ManagedEvent {
++    SessionEvent(Event),
++    Transferred {
++        target: early_configuration::TransferTarget,
++        next_hop: u8,
++        session_serial: u64,
++    },
++    Reconnecting {
++        target: String,
++        attempt: usize,
++        at: Instant,
++    },
++    Reconnected {
++        target: String,
++        attempt: usize,
++        session_serial: u64,
++    },
++    Ended {
++        reason: String,
++        key: Option<String>,
++        from_server: bool,
++    },
++    Closed,
++}
++
++/// Lifecycle owner for an explicit NeoForge [`Session`].
++///
++/// Always carries the exact [`early_configuration::Profile`] into every
++/// initial join, LAN join, allowlisted transfer, automatic reconnect, and
++/// manual reconnect.
++pub struct ManagedSession {
++    config: LaunchConfig,
++    session: Option<Session>,
++    tracker: reconnect::Tracker,
++    pending_retry: Option<reconnect::Retry>,
++    closed: bool,
++}
++
++impl ManagedSession {
++    /// Validate `config` and start the initial explicit NeoForge session.
++    pub fn launch(mut config: LaunchConfig) -> Result<Self, &'static str> {
++        config.address = config.validate()?;
++        let session = open_initial(&config, &config.address, config.lan);
++        let mut tracker = reconnect::Tracker::default();
++        tracker.connecting_neoforge(
++            &config.address,
++            &config.name,
++            config.lan,
++            config.profile.clone(),
++        );
++        Ok(Self {
++            config,
++            session: Some(session),
++            tracker,
++            pending_retry: None,
++            closed: false,
++        })
++    }
++
++    pub fn session(&self) -> Option<&Session> {
++        self.session.as_ref()
++    }
++
++    pub fn session_mut(&mut self) -> Option<&mut Session> {
++        self.session.as_mut()
++    }
++
++    pub fn profile(&self) -> &early_configuration::Profile {
++        &self.config.profile
++    }
++
++    pub fn address(&self) -> &str {
++        &self.config.address
++    }
++
++    pub fn lan(&self) -> bool {
++        self.config.lan
++    }
++
++    pub fn max_reconnect_attempts(&self) -> u8 {
++        if self.config.auto_reconnect {
++            self.config.profile.reconnect_max_attempts()
++        } else {
++            0
++        }
++    }
++
++    pub fn transfer_hops(&self) -> u8 {
++        self.session.as_ref().map_or(0, Session::transfer_hops)
++    }
++
++    pub fn is_closed(&self) -> bool {
++        self.closed
++    }
++
++    pub fn pending_retry(&self) -> Option<&reconnect::Retry> {
++        self.pending_retry.as_ref()
++    }
++
++    /// Poll the active session's ingress events and drive allowlisted transfers
++    /// or retry scheduling while keeping the exact [`early_configuration::Profile`].
++    pub fn poll(&mut self, now: Instant) -> Vec<ManagedEvent> {
++        if self.closed {
++            return Vec::new();
++        }
++        let Some(active) = self.session.as_ref() else {
++            return Vec::new();
++        };
++        let events: Vec<Event> = active
++            .poll()
++            .into_iter()
++            .map(|receipt| receipt.into_parts().0)
++            .collect();
++        let mut out = Vec::with_capacity(events.len());
++        for event in events {
++            match event {
++                Event::Joined { .. } | Event::Reconfigured(_) => {
++                    self.tracker.joined(now);
++                    out.push(ManagedEvent::SessionEvent(event));
++                }
++                Event::Transfer { .. } => {
++                    // Explicit NeoForge sessions must never honor Event::Transfer.
++                    self.disconnect();
++                    out.push(ManagedEvent::Ended {
++                        reason: "play/transfer: explicit NeoForge profile must be reselected"
++                            .to_owned(),
++                        key: None,
++                        from_server: false,
++                    });
++                    break;
++                }
++                Event::Disconnected {
++                    reason,
++                    key,
++                    from_server,
++                } => {
++                    self.handle_disconnect(reason, key, from_server, now, &mut out);
++                    break;
++                }
++                other => out.push(ManagedEvent::SessionEvent(other)),
++            }
++        }
++        out
++    }
++
++    fn handle_disconnect(
++        &mut self,
++        reason: String,
++        key: Option<String>,
++        from_server: bool,
++        now: Instant,
++        out: &mut Vec<ManagedEvent>,
++    ) {
++        let Some(mut old) = self.session.take() else {
++            return;
++        };
++        let handoff = old.take_neoforge_transfer();
++        let carried_cookies = clone_bounded_cookies(&old.cookies);
++        old.disconnect();
++
++        if key.as_deref() == Some("disconnect.transfer")
++            && let Some(handoff) = handoff
++        {
++            if self.config.lan {
++                self.pending_retry = None;
++                self.tracker.reset();
++                out.push(ManagedEvent::Ended {
++                    reason: "connection/transfer: LAN transfer is not permitted".to_owned(),
++                    key: None,
++                    from_server: false,
++                });
++                return;
++            }
++            if !handoff.profile.matches_identity(&self.config.profile) {
++                self.pending_retry = None;
++                self.tracker.reset();
++                out.push(ManagedEvent::Ended {
++                    reason: "connection/transfer: profile identity mismatch".to_owned(),
++                    key: None,
++                    from_server: false,
++                });
++                return;
++            }
++            if handoff.next_hop == 0 || handoff.next_hop > early_configuration::MAX_TRANSFER_HOPS {
++                self.pending_retry = None;
++                self.tracker.reset();
++                out.push(ManagedEvent::Ended {
++                    reason: "connection/transfer: transfer_hop_limit".to_owned(),
++                    key: None,
++                    from_server: false,
++                });
++                return;
++            }
++            let Ok(cookies) = carried_cookies else {
++                self.pending_retry = None;
++                self.tracker.reset();
++                out.push(ManagedEvent::Ended {
++                    reason: "connection/transfer: cookie policy exceeded".to_owned(),
++                    key: None,
++                    from_server: false,
++                });
++                return;
++            };
++            let next_address = handoff.target.address();
++            self.config.address = next_address.clone();
++            self.pending_retry = None;
++            let session = Session::connect_neoforge_transferred(
++                &next_address,
++                &self.config.name,
++                self.config.auth.clone(),
++                self.config.info.clone(),
++                self.config.lang.clone(),
++                cookies,
++                self.config.resources.clone(),
++                self.config.profile.clone(),
++                handoff.next_hop,
++            );
++            let serial = session.serial();
++            self.tracker.connecting_neoforge(
++                &next_address,
++                &self.config.name,
++                false,
++                self.config.profile.clone(),
++            );
++            self.session = Some(session);
++            out.push(ManagedEvent::Transferred {
++                target: handoff.target,
++                next_hop: handoff.next_hop,
++                session_serial: serial,
++            });
++            return;
++        }
++
++        self.pending_retry = None;
++        if self.config.auto_reconnect
++            && self.config.profile.reconnect_max_attempts() > 0
++            && let Some(retry) = self.tracker.ended(&reason, key.as_deref(), from_server, now)
++        {
++            if retry
++                .neoforge_profile()
++                .is_some_and(|p| p.matches_identity(&self.config.profile))
++            {
++                out.push(ManagedEvent::Reconnecting {
++                    target: retry.address.clone(),
++                    attempt: retry.attempt,
++                    at: retry.at,
++                });
++                self.pending_retry = Some(retry);
++                return;
++            }
++            self.tracker.reset();
++        } else {
++            self.tracker.reset();
++        }
++        out.push(ManagedEvent::Ended {
++            reason,
++            key,
++            from_server,
++        });
++    }
++
++    /// Execute a scheduled automatic reconnect once its backoff expires.
++    /// Cookies are never carried across reconnects.
++    pub fn poll_reconnect(&mut self, now: Instant) -> Option<ManagedEvent> {
++        if self.closed || self.session.is_some() {
++            return None;
++        }
++        if !self.pending_retry.as_ref()?.due(now) {
++            return None;
++        }
++        let retry = self.pending_retry.take()?;
++        let valid_profile = retry
++            .neoforge_profile()
++            .is_some_and(|p| p.matches_identity(&self.config.profile));
++        if !valid_profile {
++            self.tracker.reset();
++            return Some(ManagedEvent::Ended {
++                reason: "launcher/reconnect: profile identity mismatch".to_owned(),
++                key: None,
++                from_server: false,
++            });
++        }
++        let session = open_initial(&self.config, &retry.address, retry.lan);
++        let serial = session.serial();
++        self.config.address = retry.address.clone();
++        self.config.lan = retry.lan;
++        self.tracker.connecting_neoforge(
++            &retry.address,
++            &retry.name,
++            retry.lan,
++            self.config.profile.clone(),
++        );
++        self.session = Some(session);
++        Some(ManagedEvent::Reconnected {
++            target: retry.address,
++            attempt: retry.attempt,
++            session_serial: serial,
++        })
++    }
++
++    /// Manually reconnect to the current target using the exact
++    /// [`early_configuration::Profile`] and empty cookies.
++    pub fn reconnect_now(&mut self) -> Result<u64, &'static str> {
++        if self.closed {
++            return Err("launcher/closed");
++        }
++        let address = self.config.validate()?;
++        self.config.address = address.clone();
++        if let Some(mut old) = self.session.take() {
++            old.disconnect();
++        }
++        self.pending_retry = None;
++        let session = open_initial(&self.config, &address, self.config.lan);
++        let serial = session.serial();
++        self.tracker.connecting_neoforge(
++            &address,
++            &self.config.name,
++            self.config.lan,
++            self.config.profile.clone(),
++        );
++        self.session = Some(session);
++        Ok(serial)
++    }
++
++    /// Disconnect any live session and clear pending retry state.
++    pub fn disconnect(&mut self) {
++        if let Some(mut old) = self.session.take() {
++            old.disconnect();
++        }
++        self.pending_retry = None;
++        self.tracker.reset();
++    }
++
++    /// Terminal teardown: disconnect, clear retry state, and poison future reconnects.
++    pub fn close(&mut self) {
++        self.disconnect();
++        self.closed = true;
++    }
++}
++
++impl Drop for ManagedSession {
++    fn drop(&mut self) {
++        self.close();
++    }
++}
++
++fn open_initial(config: &LaunchConfig, address: &str, lan: bool) -> Session {
++    if lan {
++        Session::connect_neoforge_lan(
++            address,
++            &config.name,
++            config.auth.clone(),
++            config.info.clone(),
++            config.lang.clone(),
++            config.resources.clone(),
++            config.profile.clone(),
++        )
++    } else {
++        Session::connect_neoforge(
++            address,
++            &config.name,
++            config.auth.clone(),
++            config.info.clone(),
++            config.lang.clone(),
++            config.resources.clone(),
++            config.profile.clone(),
++        )
++    }
++}
++
++fn clone_bounded_cookies(source: &Cookies) -> Result<Cookies, &'static str> {
++    let map = source
++        .lock()
++        .unwrap_or_else(|poison| poison.into_inner());
++    if map.len() > super::MAX_EXPLICIT_COOKIES {
++        return Err("cookie_count_limit");
++    }
++    let mut copy = HashMap::with_capacity(map.len());
++    for (key, payload) in map.iter() {
++        if !early_configuration::valid_id(key) || payload.len() > super::MAX_EXPLICIT_COOKIE_BYTES {
++            return Err("invalid_cookie");
++        }
++        copy.insert(key.clone(), payload.clone());
++    }
++    Ok(Arc::new(Mutex::new(copy)))
++}
+diff --git a/crates/horizon-client/src/net/launcher_runtime_tests.rs b/crates/horizon-client/src/net/launcher_runtime_tests.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/horizon-client/src/net/launcher_runtime_tests.rs
+@@ -0,0 +1,1043 @@
++// SPDX-License-Identifier: LGPL-3.0-or-later
++//! Real loopback TCP tests for `launcher_runtime::ManagedSession`, verifying
++//! exact profile preservation across reconfiguration, allowlisted transfer,
++//! cookies, reconnects, LAN mode, default refusals, and teardown.
++use super::*;
++use early_configuration::{
++    Bridge, Factory, Failure, Profile, Reassembly, Reply, SplitGrant, SplitHandler, TransferTarget,
++};
++use launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++use std::{
++    net::TcpListener,
++    sync::atomic::{AtomicBool, AtomicUsize},
++    time::Instant,
++};
++
++struct TempResources {
++    root: PathBuf,
++    data: Arc<ItemData>,
++}
++impl TempResources {
++    fn new(tag: &str) -> Self {
++        use horizon_world::native_load_context::DataLoadOrigin;
++        let root = std::env::temp_dir().join(format!("horizon-launcher-{tag}-{}", next_serial()));
++        std::fs::create_dir_all(&root).unwrap();
++        std::fs::write(root.join("items.json"), "{}").unwrap();
++        let data = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++        Self { root, data }
++    }
++}
++impl Drop for TempResources {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.root);
++    }
++}
++
++#[derive(Default)]
++struct Observed {
++    starts: AtomicUsize,
++    resets: AtomicUsize,
++    finishes: AtomicUsize,
++    committed: AtomicUsize,
++    wrong_inventory: AtomicUsize,
++    finish_ok: AtomicBool,
++    play_inbound_split: AtomicBool,
++}
++impl Observed {
++    fn new(finish_ok: bool) -> Arc<Self> {
++        Arc::new(Self {
++            finish_ok: AtomicBool::new(finish_ok),
++            ..Self::default()
++        })
++    }
++}
++struct TestBridge {
++    observed: Arc<Observed>,
++}
++impl Bridge for TestBridge {
++    fn receive(&mut self, channel: &str, body: &[u8]) -> early_configuration::Result<Vec<Reply>> {
++        if channel == "c:version" && body == [1, 1] {
++            return Ok(vec![Reply {
++                channel: channel.into(),
++                body: vec![1, 1],
++            }]);
++        }
++        if matches!(channel, "minecraft:register" | "minecraft:unregister") {
++            return Ok(Vec::new());
++        }
++        Err(Failure("unsupported_test_task"))
++    }
++    fn play_split_grant(&self) -> SplitGrant {
++        if self.observed.play_inbound_split.load(Ordering::Acquire) {
++            SplitGrant::Clientbound
++        } else {
++            SplitGrant::None
++        }
++    }
++    fn finish(&mut self) -> early_configuration::Result<()> {
++        self.observed.finishes.fetch_add(1, Ordering::Relaxed);
++        if self.observed.finish_ok.load(Ordering::Acquire) {
++            Ok(())
++        } else {
++            Err(Failure("required_tasks_pending"))
++        }
++    }
++    fn play_committed(&mut self) {
++        self.observed.committed.fetch_add(1, Ordering::Relaxed);
++    }
++    fn reset(&mut self) {
++        self.observed.resets.fetch_add(1, Ordering::Relaxed);
++    }
++}
++impl Factory for Arc<Observed> {
++    fn create(&self, pack_sha256: [u8; 32]) -> early_configuration::Result<Box<dyn Bridge>> {
++        if pack_sha256 != [0x42; 32] {
++            self.wrong_inventory.fetch_add(1, Ordering::Relaxed);
++            return Err(Failure("inventory_mismatch"));
++        }
++        self.starts.fetch_add(1, Ordering::Relaxed);
++        Ok(Box::new(TestBridge {
++            observed: self.clone(),
++        }))
++    }
++}
++
++struct PartialReassembly {
++    pending: bool,
++}
++impl Reassembly for PartialReassembly {
++    fn receive(&mut self, _body: &[u8], _now_ms: u64) -> Result<Option<Vec<u8>>, String> {
++        self.pending = true;
++        Ok(None)
++    }
++    fn check_deadline(&mut self, _now_ms: u64) -> Result<(), String> {
++        Ok(())
++    }
++    fn close(&mut self) {
++        self.pending = false;
++    }
++    fn pending(&self) -> bool {
++        self.pending
++    }
++}
++struct PartialSplitHandler;
++impl SplitHandler for PartialSplitHandler {
++    fn play_reassembler(&self) -> Option<Box<dyn Reassembly>> {
++        Some(Box::new(PartialReassembly { pending: false }))
++    }
++}
++
++fn base_profile(observed: &Arc<Observed>, test_play: bool) -> Profile {
++    let profile = Profile::neoforge(
++        "1.21.1",
++        767,
++        "21.1.248",
++        [0x42; 32],
++        vec!["demo:sync".into()],
++        Arc::new(observed.clone()),
++    )
++    .unwrap();
++    if test_play {
++        profile.with_test_only_play()
++    } else {
++        profile
++    }
++}
++
++fn bind_listener() -> (TcpListener, u16) {
++    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++    let port = listener.local_addr().unwrap().port();
++    (listener, port)
++}
++
++fn accept_conn(listener: &TcpListener) -> Connection {
++    let (stream, _) = listener.accept().unwrap();
++    let conn = Connection::from_stream(stream).unwrap();
++    conn.reader
++        .set_read_timeout(Some(Duration::from_secs(5)))
++        .unwrap();
++    conn
++}
++
++fn wire_login_finished_v1_21_1(uuid: u128, name: &str) -> Vec<u8> {
++    let mut w = horizon_protocol::buf::Writer::new();
++    w.varint(horizon_protocol::ids::login::clientbound::LOGIN_FINISHED);
++    w.uuid(uuid);
++    w.string(name);
++    w.varint(0); // 0 properties
++    w.bool(false); // 1.21.1 strictErrorHandling
++    w.data
++}
++
++fn wire_cfg_v1_21_1(packet: &cfg::Clientbound) -> Vec<u8> {
++    let body = packet.encode();
++    let mut r = horizon_protocol::buf::Reader::new(&body);
++    let id = r.varint().expect("pinned cfg id");
++    let mapped = horizon_protocol::adapter::ServerVersion::V1_21_1
++        .clientbound_id_down(horizon_protocol::State::Configuration, id)
++        .expect("1.21.1 cfg packet id");
++    let mut w = horizon_protocol::buf::Writer::new();
++    w.varint(mapped);
++    w.bytes(r.rest());
++    w.data
++}
++
++fn wire_play_v1_21_1(packet: &play::Clientbound) -> Vec<u8> {
++    let body = packet.encode();
++    let mut r = horizon_protocol::buf::Reader::new(&body);
++    let id = r.varint().expect("pinned play id");
++    let mapped = horizon_protocol::adapter::ServerVersion::V1_21_1
++        .clientbound_id_down(horizon_protocol::State::Play, id)
++        .expect("1.21.1 play packet id");
++    let mut w = horizon_protocol::buf::Writer::new();
++    w.varint(mapped);
++    w.bytes(r.rest());
++    w.data
++}
++
++fn server_login(
++    peer: &mut Connection,
++    expected_intent: i32,
++    cookie_key: Option<&str>,
++) -> Option<Vec<u8>> {
++    let (id, bytes) = peer.recv().unwrap();
++    let handshake::Serverbound::Intention(intent) =
++        handshake::Serverbound::decode(id, &bytes).unwrap()
++    else {
++        panic!("expected handshake intention");
++    };
++    assert_eq!(intent.protocol, 767);
++    assert_eq!(intent.intent, expected_intent);
++    let (id, bytes) = peer.recv().unwrap();
++    assert!(matches!(
++        login::Serverbound::decode(id, &bytes).unwrap(),
++        login::Serverbound::Hello(_)
++    ));
++    let mut seen_cookie = None;
++    if let Some(key) = cookie_key {
++        peer.send(
++            &login::Clientbound::CookieRequest(login::CookieRequest { key: key.into() }).encode(),
++        )
++        .unwrap();
++        let (id, bytes) = peer.recv().unwrap();
++        let login::Serverbound::CookieResponse(resp) =
++            login::Serverbound::decode(id, &bytes).unwrap()
++        else {
++            panic!("expected login cookie response");
++        };
++        assert_eq!(resp.key, key);
++        seen_cookie = resp.payload;
++    }
++    peer.send(&wire_login_finished_v1_21_1(1, "Tester"))
++        .unwrap();
++    let (id, bytes) = peer.recv().unwrap();
++    assert!(matches!(
++        login::Serverbound::decode(id, &bytes).unwrap(),
++        login::Serverbound::LoginAcknowledged(_)
++    ));
++    // Explicit NeoForge profiles suppress minecraft:brand and start with ClientInformation (id 0).
++    let (id, bytes) = peer.recv().unwrap();
++    assert_eq!(
++        id,
++        horizon_protocol::ids::configuration::serverbound::CLIENT_INFORMATION,
++        "expected ClientInformation without minecraft:brand"
++    );
++    assert!(!bytes.is_empty());
++    seen_cookie
++}
++
++fn server_run_config_c_version(peer: &mut Connection, finish: bool) {
++    peer.send(&wire_cfg_v1_21_1(&cfg::Clientbound::CustomPayload(
++        cfg::CustomPayload {
++            channel: "c:version".into(),
++            data: vec![1, 1],
++        },
++    )))
++    .unwrap();
++    let (id, bytes) = peer.recv().unwrap();
++    let cfg::Serverbound::CustomPayload(reply) = cfg::Serverbound::decode(id, &bytes).unwrap()
++    else {
++        panic!("expected c:version reply");
++    };
++    assert_eq!(reply.channel, "c:version");
++    assert_eq!(reply.data, vec![1, 1]);
++    if finish {
++        peer.send(&wire_cfg_v1_21_1(&cfg::Clientbound::FinishConfiguration(
++            Empty,
++        )))
++        .unwrap();
++    }
++}
++
++fn server_expect_finish_ack(peer: &mut Connection) {
++    let (id, bytes) = peer.recv().unwrap();
++    assert!(matches!(
++        cfg::Serverbound::decode(id, &bytes).unwrap(),
++        cfg::Serverbound::FinishConfiguration(_)
++    ));
++}
++
++fn poll_until<F>(managed: &mut ManagedSession, mut pred: F) -> Vec<ManagedEvent>
++where
++    F: FnMut(&ManagedEvent) -> bool,
++{
++    let deadline = Instant::now() + Duration::from_secs(5);
++    let mut collected = Vec::new();
++    while Instant::now() < deadline {
++        for ev in managed.poll(Instant::now()) {
++            let matched = pred(&ev);
++            collected.push(ev);
++            if matched {
++                return collected;
++            }
++        }
++        std::thread::sleep(Duration::from_millis(5));
++    }
++    panic!("timed out waiting for expected ManagedEvent (collected {})", collected.len());
++}
++
++fn launch_cfg(addr: String, profile: Profile) -> LaunchConfig {
++    let res = TempResources::new("cfg");
++    LaunchConfig::new(
++        addr,
++        "Tester",
++        cfg::ClientInformation::new(8),
++        Arc::new(Language::new()),
++        res.data.clone(),
++        profile,
++    )
++    .unwrap()
++}
++
++#[test]
++fn launcher_full_lifecycle_reconfig_transfer_cookies_and_reconnect_preserve_profile() {
++    let res = TempResources::new("full-lifecycle");
++    let (listener_a, port_a) = bind_listener();
++    let (listener_b, port_b) = bind_listener();
++    let observed = Observed::new(true);
++    let hub = TransferTarget::new("127.0.0.1", i32::from(port_b)).unwrap();
++    let profile = base_profile(&observed, true)
++        .with_transfer_targets(vec![hub.clone()], 2)
++        .unwrap();
++
++    let server_a = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_a);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        // Trigger play reconfiguration.
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::StartConfiguration(
++            Empty,
++        )))
++        .unwrap();
++        let (id, bytes) = peer.recv().unwrap();
++        let ack_wire_id = horizon_protocol::adapter::ServerVersion::V1_21_1
++            .serverbound_id(
++                horizon_protocol::State::Play,
++                horizon_protocol::ids::play::serverbound::CONFIGURATION_ACKNOWLEDGED,
++            )
++            .unwrap();
++        assert_eq!(id, ack_wire_id);
++        assert!(bytes.is_empty());
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        // Store cookie and transfer inside a bundle with a ping.
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::StoreCookie(
++            cfg::StoreCookie {
++                key: "proxy:token".into(),
++                payload: vec![9, 8, 7],
++            },
++        )))
++        .unwrap();
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::BundleDelimiter(
++            Empty,
++        )))
++        .unwrap();
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Ping(cfg::Ping {
++            id: 42,
++        })))
++        .unwrap();
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Transfer(
++            cfg::Transfer {
++                host: "127.0.0.1".into(),
++                port: i32::from(port_b),
++            },
++        )))
++        .unwrap();
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::BundleDelimiter(
++            Empty,
++        )))
++        .unwrap();
++        std::thread::sleep(Duration::from_millis(50));
++    });
++
++    let server_b = std::thread::spawn(move || {
++        // First accept: allowlisted transfer with cookie.
++        let mut peer = accept_conn(&listener_b);
++        let cookie = server_login(&mut peer, handshake::TRANSFER, Some("proxy:token"));
++        assert_eq!(cookie, Some(vec![9, 8, 7]));
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Disconnect(
++            cfg::Disconnect {
++                reason: horizon_protocol::text::translatable(
++                    "multiplayer.disconnect.server_shutdown",
++                    &[],
++                ),
++            },
++        )))
++        .unwrap();
++        drop(peer);
++
++        // Second accept: automatic reconnect must use LOGIN with wiped cookies.
++        let mut peer = accept_conn(&listener_b);
++        let cookie = server_login(&mut peer, handshake::LOGIN, Some("proxy:token"));
++        assert_eq!(cookie, None, "cookies must be wiped on reconnect");
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        std::thread::sleep(Duration::from_millis(50));
++    });
++
++    let config = LaunchConfig::new(
++        format!("127.0.0.1:{port_a}"),
++        "Tester",
++        cfg::ClientInformation::new(8),
++        Arc::new(Language::new()),
++        res.data.clone(),
++        profile.clone(),
++    )
++    .unwrap();
++    let mut managed = ManagedSession::launch(config).unwrap();
++    let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Transferred { .. }));
++    assert!(events.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::SessionEvent(Event::Joined { .. })
++    )));
++    assert!(events.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::SessionEvent(Event::Reconfigured(_))
++    )));
++    assert!(
++        !events.iter().any(|ev| match ev {
++            ManagedEvent::SessionEvent(Event::Transfer { .. }) => true,
++            ManagedEvent::SessionEvent(Event::Bundle(items)) => items
++                .iter()
++                .any(|item| matches!(item, Event::Transfer { .. })),
++            _ => false,
++        }),
++        "explicit session must never emit Event::Transfer"
++    );
++    assert!(events.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::Transferred { target, next_hop: 1, .. } if *target == hub
++    )));
++    assert_eq!(managed.transfer_hops(), 1);
++    assert!(managed.profile().matches_identity(&profile));
++
++    let retry_events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Reconnecting { .. }));
++    let retry_at = retry_events
++        .iter()
++        .find_map(|ev| match ev {
++            ManagedEvent::Reconnecting { attempt: 1, at, .. } => Some(*at),
++            _ => None,
++        })
++        .expect("expected Reconnecting attempt 1");
++    assert!(matches!(
++        managed.poll_reconnect(retry_at),
++        Some(ManagedEvent::Reconnected { attempt: 1, .. })
++    ));
++    assert_eq!(managed.transfer_hops(), 0);
++    assert!(managed.profile().matches_identity(&profile));
++    poll_until(&mut managed, |ev| {
++        matches!(ev, ManagedEvent::SessionEvent(Event::Joined { .. }))
++    });
++    managed.close();
++    server_a.join().unwrap();
++    server_b.join().unwrap();
++    assert_eq!(observed.starts.load(Ordering::Relaxed), 4);
++    assert_eq!(observed.committed.load(Ordering::Relaxed), 4);
++    assert!(observed.resets.load(Ordering::Relaxed) >= 4);
++    assert_eq!(observed.wrong_inventory.load(Ordering::Relaxed), 0);
++}
++
++#[test]
++fn launcher_configuration_transfer_preserves_profile_and_cookies() {
++    let res = TempResources::new("cfg-transfer");
++    let (listener_a, port_a) = bind_listener();
++    let (listener_b, port_b) = bind_listener();
++    let observed = Observed::new(true);
++    let hub = TransferTarget::new("127.0.0.1", i32::from(port_b)).unwrap();
++    let profile = base_profile(&observed, true)
++        .with_transfer_targets(vec![hub.clone()], 2)
++        .unwrap();
++
++    let server_a = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_a);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, false);
++        peer.send(&wire_cfg_v1_21_1(&cfg::Clientbound::StoreCookie(
++            cfg::StoreCookie {
++                key: "cfg:tok".into(),
++                payload: vec![4, 2],
++            },
++        )))
++        .unwrap();
++        peer.send(&wire_cfg_v1_21_1(&cfg::Clientbound::Transfer(
++            cfg::Transfer {
++                host: "127.0.0.1".into(),
++                port: i32::from(port_b),
++            },
++        )))
++        .unwrap();
++        std::thread::sleep(Duration::from_millis(50));
++    });
++
++    let server_b = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_b);
++        let cookie = server_login(&mut peer, handshake::TRANSFER, Some("cfg:tok"));
++        assert_eq!(cookie, Some(vec![4, 2]));
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        std::thread::sleep(Duration::from_millis(50));
++    });
++
++    let config = LaunchConfig::new(
++        format!("127.0.0.1:{port_a}"),
++        "Tester",
++        cfg::ClientInformation::new(8),
++        Arc::new(Language::new()),
++        res.data.clone(),
++        profile.clone(),
++    )
++    .unwrap();
++    let mut managed = ManagedSession::launch(config).unwrap();
++    let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Transferred { .. }));
++    assert!(events.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::Transferred { target, next_hop: 1, .. } if *target == hub
++    )));
++    assert!(managed.profile().matches_identity(&profile));
++    poll_until(&mut managed, |ev| {
++        matches!(ev, ManagedEvent::SessionEvent(Event::Joined { .. }))
++    });
++    managed.close();
++    server_a.join().unwrap();
++    server_b.join().unwrap();
++    assert_eq!(observed.starts.load(Ordering::Relaxed), 2);
++    assert!(observed.resets.load(Ordering::Relaxed) >= 2);
++}
++
++#[test]
++fn launcher_transfer_hop_limit_and_unattested_target_refuse_without_vanilla_fallback() {
++    let res = TempResources::new("transfer-refuse");
++    // Case 1: unattested target.
++    let (listener_a, port_a) = bind_listener();
++    let (listener_allowed, port_allowed) = bind_listener();
++    let (listener_evil, port_evil) = bind_listener();
++    listener_evil.set_nonblocking(true).unwrap();
++    let observed = Observed::new(true);
++    let allowed = TransferTarget::new("127.0.0.1", i32::from(port_allowed)).unwrap();
++    let profile = base_profile(&observed, true)
++        .with_transfer_targets(vec![allowed], 1)
++        .unwrap();
++
++    let server_a = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_a);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Transfer(
++            cfg::Transfer {
++                host: "127.0.0.1".into(),
++                port: i32::from(port_evil),
++            },
++        )))
++        .unwrap();
++        std::thread::sleep(Duration::from_millis(50));
++    });
++    let mut managed = ManagedSession::launch(
++        LaunchConfig::new(
++            format!("127.0.0.1:{port_a}"),
++            "Tester",
++            cfg::ClientInformation::new(8),
++            Arc::new(Language::new()),
++            res.data.clone(),
++            profile,
++        )
++        .unwrap(),
++    )
++    .unwrap();
++    let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(events.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::Ended { reason, .. } if reason.contains("unattested_transfer_target")
++    )));
++    assert!(managed.pending_retry().is_none());
++    assert!(listener_evil.accept().is_err(), "unattested listener must never be contacted");
++    managed.close();
++    server_a.join().unwrap();
++    drop(listener_allowed);
++
++    // Case 2: hop limit exceeded (max_hops = 1).
++    let (listener_1, port_1) = bind_listener();
++    let (listener_2, port_2) = bind_listener();
++    let observed2 = Observed::new(true);
++    let t1 = TransferTarget::new("127.0.0.1", i32::from(port_1)).unwrap();
++    let t2 = TransferTarget::new("127.0.0.1", i32::from(port_2)).unwrap();
++    let profile2 = base_profile(&observed2, true)
++        .with_transfer_targets(vec![t1, t2], 1)
++        .unwrap();
++
++    let srv1 = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_1);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Transfer(
++            cfg::Transfer {
++                host: "127.0.0.1".into(),
++                port: i32::from(port_2),
++            },
++        )))
++        .unwrap();
++        std::thread::sleep(Duration::from_millis(50));
++    });
++    let srv2 = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_2);
++        server_login(&mut peer, handshake::TRANSFER, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Transfer(
++            cfg::Transfer {
++                host: "127.0.0.1".into(),
++                port: i32::from(port_1),
++            },
++        )))
++        .unwrap();
++        std::thread::sleep(Duration::from_millis(50));
++    });
++    let mut managed = ManagedSession::launch(
++        LaunchConfig::new(
++            format!("127.0.0.1:{port_1}"),
++            "Tester",
++            cfg::ClientInformation::new(8),
++            Arc::new(Language::new()),
++            res.data.clone(),
++            profile2,
++        )
++        .unwrap(),
++    )
++    .unwrap();
++    poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Transferred { next_hop: 1, .. }));
++    let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(events.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::Ended { reason, .. } if reason.contains("transfer_hop_limit")
++    )));
++    assert!(managed.pending_retry().is_none());
++    managed.close();
++    srv1.join().unwrap();
++    srv2.join().unwrap();
++}
++
++#[test]
++fn launcher_default_refuse_transfer_and_partial_split_transfer_refuse() {
++    let res = TempResources::new("split-refuse");
++    // Case 1: default TransferPolicy::Refuse.
++    let (listener_a, port_a) = bind_listener();
++    let observed = Observed::new(true);
++    let profile = base_profile(&observed, true);
++    let server_a = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_a);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Transfer(
++            cfg::Transfer {
++                host: "127.0.0.1".into(),
++                port: 25566,
++            },
++        )))
++        .unwrap();
++        std::thread::sleep(Duration::from_millis(50));
++    });
++    let mut managed = ManagedSession::launch(
++        LaunchConfig::new(
++            format!("127.0.0.1:{port_a}"),
++            "Tester",
++            cfg::ClientInformation::new(8),
++            Arc::new(Language::new()),
++            res.data.clone(),
++            profile,
++        )
++        .unwrap(),
++    )
++    .unwrap();
++    let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(events.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::Ended { reason, .. }
++            if reason.contains("explicit NeoForge profile must be reselected")
++    )));
++    assert!(managed.pending_retry().is_none());
++    managed.close();
++    server_a.join().unwrap();
++
++    // Case 2: incomplete play split assembly at transfer.
++    let (listener_c, port_c) = bind_listener();
++    let (listener_d, port_d) = bind_listener();
++    listener_d.set_nonblocking(true).unwrap();
++    let observed_split = Observed::new(true);
++    observed_split
++        .play_inbound_split
++        .store(true, Ordering::Release);
++    let target_d = TransferTarget::new("127.0.0.1", i32::from(port_d)).unwrap();
++    let profile_split = base_profile(&observed_split, true)
++        .with_split_handler(Arc::new(PartialSplitHandler))
++        .with_transfer_targets(vec![target_d], 1)
++        .unwrap();
++
++    let server_c = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_c);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::CustomPayload(
++            cfg::CustomPayload {
++                channel: "neoforge:split".into(),
++                data: vec![2, 1, 10],
++            },
++        )))
++        .unwrap();
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Transfer(
++            cfg::Transfer {
++                host: "127.0.0.1".into(),
++                port: i32::from(port_d),
++            },
++        )))
++        .unwrap();
++        std::thread::sleep(Duration::from_millis(50));
++    });
++    let mut managed = ManagedSession::launch(
++        LaunchConfig::new(
++            format!("127.0.0.1:{port_c}"),
++            "Tester",
++            cfg::ClientInformation::new(8),
++            Arc::new(Language::new()),
++            res.data.clone(),
++            profile_split,
++        )
++        .unwrap(),
++    )
++    .unwrap();
++    let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(events.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::Ended { reason, .. } if reason.contains("incomplete_split_at_transfer")
++    )));
++    assert!(managed.pending_retry().is_none());
++    assert!(listener_d.accept().is_err(), "partial split transfer must not connect");
++    managed.close();
++    server_c.join().unwrap();
++}
++
++#[test]
++fn launcher_production_finish_refusal_never_enters_play_or_auto_reconnects() {
++    let res = TempResources::new("prod-refusal");
++    for (bridge_ok, expected) in [
++        (true, "modded_play_boundary_not_implemented"),
++        (false, "required_tasks_pending"),
++    ] {
++        let (listener, port) = bind_listener();
++        let observed = Observed::new(bridge_ok);
++        let profile = base_profile(&observed, false);
++        let server = std::thread::spawn(move || {
++            let mut peer = accept_conn(&listener);
++            server_login(&mut peer, handshake::LOGIN, None);
++            server_run_config_c_version(&mut peer, true);
++            assert!(peer.recv().is_err(), "server must never receive finish ack");
++        });
++        let mut managed = ManagedSession::launch(
++            LaunchConfig::new(
++                format!("127.0.0.1:{port}"),
++                "Tester",
++                cfg::ClientInformation::new(8),
++                Arc::new(Language::new()),
++                res.data.clone(),
++                profile,
++            )
++            .unwrap(),
++        )
++        .unwrap();
++        let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++        assert!(!events.iter().any(|ev| matches!(
++            ev,
++            ManagedEvent::SessionEvent(Event::Joined { .. })
++        )));
++        assert!(events.iter().any(|ev| matches!(
++            ev,
++            ManagedEvent::Ended { reason, .. } if reason.contains(expected)
++        )));
++        assert!(managed.pending_retry().is_none());
++        managed.close();
++        server.join().unwrap();
++        assert!(observed.resets.load(Ordering::Relaxed) >= 1);
++    }
++}
++
++#[test]
++fn launcher_lan_reconnect_manual_reconnect_and_drop_cleanup() {
++    let res = TempResources::new("lan-manual");
++    let observed = Observed::new(true);
++    let profile = base_profile(&observed, true);
++    let err = LaunchConfig::new(
++        "friend:ABCD-EFGH",
++        "Tester",
++        cfg::ClientInformation::new(8),
++        Arc::new(Language::new()),
++        res.data.clone(),
++        profile.clone(),
++    )
++    .err()
++    .unwrap();
++    assert!(err.starts_with("connection/profile:"));
++
++    let (listener, port) = bind_listener();
++    let server = std::thread::spawn(move || {
++        // 1: initial LAN connect, server shuts down -> auto-reconnect.
++        let mut peer = accept_conn(&listener);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Disconnect(
++            cfg::Disconnect {
++                reason: horizon_protocol::text::translatable(
++                    "multiplayer.disconnect.server_shutdown",
++                    &[],
++                ),
++            },
++        )))
++        .unwrap();
++        drop(peer);
++        // 2: auto-reconnect in LAN mode.
++        let mut peer = accept_conn(&listener);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        // 3: manual reconnect_now().
++        let mut peer = accept_conn(&listener);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        // 4: fresh session dropped directly without close().
++        let mut peer = accept_conn(&listener);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++    });
++
++    let cfg = LaunchConfig::new(
++        format!("127.0.0.1:{port}"),
++        "Tester",
++        cfg::ClientInformation::new(8),
++        Arc::new(Language::new()),
++        res.data.clone(),
++        profile.clone(),
++    )
++    .unwrap()
++    .with_lan(true);
++    let mut managed = ManagedSession::launch(cfg).unwrap();
++    assert!(managed.lan());
++    let events = poll_until(&mut managed, |ev| matches!(ev, ManagedEvent::Reconnecting { .. }));
++    let retry_at = events
++        .iter()
++        .find_map(|ev| match ev {
++            ManagedEvent::Reconnecting { at, .. } => Some(*at),
++            _ => None,
++        })
++        .unwrap();
++    let pending = managed.pending_retry().unwrap();
++    assert!(pending.lan);
++    assert!(pending.neoforge_profile().unwrap().matches_identity(&profile));
++    let Some(ManagedEvent::Reconnected {
++        session_serial: s1, ..
++    }) = managed.poll_reconnect(retry_at)
++    else {
++        panic!("expected LAN reconnect");
++    };
++    assert!(managed.lan());
++    poll_until(&mut managed, |ev| {
++        matches!(ev, ManagedEvent::SessionEvent(Event::Joined { .. }))
++    });
++    let s2 = managed.reconnect_now().unwrap();
++    assert!(s2 > s1);
++    assert!(managed.profile().matches_identity(&profile));
++    poll_until(&mut managed, |ev| {
++        matches!(ev, ManagedEvent::SessionEvent(Event::Joined { .. }))
++    });
++    managed.close();
++    assert!(managed.is_closed());
++    assert_eq!(managed.reconnect_now(), Err("launcher/closed"));
++    assert!(managed.poll(Instant::now()).is_empty());
++
++    // Drop cleanup on an active session.
++    let mut ephemeral = ManagedSession::launch(launch_cfg(format!("127.0.0.1:{port}"), profile))
++        .unwrap();
++    poll_until(&mut ephemeral, |ev| {
++        matches!(ev, ManagedEvent::SessionEvent(Event::Joined { .. }))
++    });
++    drop(ephemeral);
++    server.join().unwrap();
++}
++
++#[test]
++fn launcher_enforces_task_timeout_and_reconnect_max_attempts_budget() {
++    let res = TempResources::new("timeout-retry-budget");
++
++    // 1. task_timeout fires even when control packets (minecraft:register) arrive.
++    let (listener_t, port_t) = bind_listener();
++    let observed_t = Observed::new(true);
++    let profile_t = base_profile(&observed_t, true)
++        .with_task_timeout(Duration::from_millis(200))
++        .unwrap();
++    let server_t = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_t);
++        server_login(&mut peer, handshake::LOGIN, None);
++        for _ in 0..5 {
++            std::thread::sleep(Duration::from_millis(75));
++            let _ = peer.send(&wire_cfg_v1_21_1(&cfg::Clientbound::CustomPayload(
++                cfg::CustomPayload {
++                    channel: "minecraft:register".into(),
++                    data: b"demo:sync".to_vec(),
++                },
++            )));
++        }
++    });
++    let mut managed_t = ManagedSession::launch(
++        LaunchConfig::new(
++            format!("127.0.0.1:{port_t}"),
++            "Tester",
++            cfg::ClientInformation::new(8),
++            Arc::new(Language::new()),
++            res.data.clone(),
++            profile_t,
++        )
++        .unwrap(),
++    )
++    .unwrap();
++    let events_t = poll_until(&mut managed_t, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(events_t.iter().any(|ev| matches!(
++        ev,
++        ManagedEvent::Ended { reason, .. } if reason.contains("configuration_task_timeout")
++    )));
++    assert!(managed_t.pending_retry().is_none());
++    managed_t.close();
++    server_t.join().unwrap();
++
++    // 2. reconnect_max_attempts == 0 disables auto-reconnect by default and even
++    // when LaunchConfig::with_auto_reconnect(true) is called.
++    let (listener_0, port_0) = bind_listener();
++    let observed_0 = Observed::new(true);
++    let profile_0 = base_profile(&observed_0, true)
++        .with_reconnect_max_attempts(0)
++        .unwrap();
++    let cfg_default_0 = LaunchConfig::new(
++        format!("127.0.0.1:{port_0}"),
++        "Tester",
++        cfg::ClientInformation::new(8),
++        Arc::new(Language::new()),
++        res.data.clone(),
++        profile_0,
++    )
++    .unwrap();
++    assert!(!cfg_default_0.auto_reconnect);
++    let server_0 = std::thread::spawn(move || {
++        let mut peer = accept_conn(&listener_0);
++        server_login(&mut peer, handshake::LOGIN, None);
++        server_run_config_c_version(&mut peer, true);
++        server_expect_finish_ack(&mut peer);
++        peer.send(&wire_play_v1_21_1(&play::Clientbound::Disconnect(
++            cfg::Disconnect {
++                reason: horizon_protocol::text::translatable(
++                    "multiplayer.disconnect.server_shutdown",
++                    &[],
++                ),
++            },
++        )))
++        .unwrap();
++    });
++    let mut managed_0 = ManagedSession::launch(cfg_default_0.with_auto_reconnect(true)).unwrap();
++    assert_eq!(managed_0.max_reconnect_attempts(), 0);
++    let events_0 = poll_until(&mut managed_0, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(!events_0
++        .iter()
++        .any(|ev| matches!(ev, ManagedEvent::Reconnecting { .. })));
++    assert!(managed_0.pending_retry().is_none());
++    managed_0.close();
++    server_0.join().unwrap();
++
++    // 3. reconnect_max_attempts == 2 permits retries 1 and 2, then stops on the 3rd drop.
++    let (listener_2, port_2) = bind_listener();
++    let observed_2 = Observed::new(true);
++    let profile_2 = base_profile(&observed_2, true)
++        .with_reconnect_max_attempts(2)
++        .unwrap();
++    let server_2 = std::thread::spawn(move || {
++        for _ in 0..3 {
++            let mut peer = accept_conn(&listener_2);
++            server_login(&mut peer, handshake::LOGIN, None);
++            server_run_config_c_version(&mut peer, true);
++            server_expect_finish_ack(&mut peer);
++            peer.send(&wire_play_v1_21_1(&play::Clientbound::Disconnect(
++                cfg::Disconnect {
++                    reason: horizon_protocol::text::translatable(
++                        "multiplayer.disconnect.server_shutdown",
++                        &[],
++                    ),
++                },
++            )))
++            .unwrap();
++            drop(peer);
++        }
++    });
++    let mut managed_2 = ManagedSession::launch(
++        LaunchConfig::new(
++            format!("127.0.0.1:{port_2}"),
++            "Tester",
++            cfg::ClientInformation::new(8),
++            Arc::new(Language::new()),
++            res.data.clone(),
++            profile_2,
++        )
++        .unwrap(),
++    )
++    .unwrap();
++    assert_eq!(managed_2.max_reconnect_attempts(), 2);
++    for expected_attempt in 1..=2 {
++        let evs = poll_until(&mut managed_2, |ev| {
++            matches!(ev, ManagedEvent::Reconnecting { .. })
++        });
++        let retry_at = evs
++            .iter()
++            .find_map(|ev| match ev {
++                ManagedEvent::Reconnecting { attempt, at, .. } => {
++                    assert_eq!(*attempt, expected_attempt);
++                    Some(*at)
++                }
++                _ => None,
++            })
++            .unwrap();
++        assert_eq!(managed_2.pending_retry().unwrap().max_attempts(), 2);
++        assert!(matches!(
++            managed_2.poll_reconnect(retry_at),
++            Some(ManagedEvent::Reconnected { attempt, .. }) if attempt == expected_attempt
++        ));
++    }
++    let end_evs = poll_until(&mut managed_2, |ev| matches!(ev, ManagedEvent::Ended { .. }));
++    assert!(end_evs
++        .iter()
++        .any(|ev| matches!(ev, ManagedEvent::Ended { .. })));
++    assert!(managed_2.pending_retry().is_none());
++    managed_2.close();
++    server_2.join().unwrap();
++}
+diff --git a/crates/horizon-client/src/reconnect.rs b/crates/horizon-client/src/reconnect.rs
+--- a/crates/horizon-client/src/reconnect.rs
++++ b/crates/horizon-client/src/reconnect.rs
+@@ -22,11 +22,30 @@
+         return decision;
+     }
+     let r = reason.to_lowercase();
+-    // Kicks, bans, whitelists, version refusals and the account's session
+-    // refusals (`disconnect.loginFailedInfo.*` but the unreachable session
+-    // servers, the server's failed username check, joining an online-mode
+-    // server without an account): never.
+-    const NEVER: [&str; 13] = [
++    // Kicks, bans, whitelists, version refusals, NeoForge/launcher refusals,
++    // and the account's session refusals (`disconnect.loginFailedInfo.*` but
++    // the unreachable session servers, the server's failed username check,
++    // joining an online-mode server without an account): never.
++    const NEVER: [&str; 32] = [
++        "configuration/",
++        "play/split:",
++        "play/transfer:",
++        "play/policy:",
++        "play/order:",
++        "play/plug:",
++        "play/batch:",
++        "play/admission:",
++        "play/encode:",
++        "connection/login:",
++        "connection/policy:",
++        "connection/transfer:",
++        "connection/profile:",
++        "launcher/",
++        "modded_play_boundary_not_implemented",
++        "unsupported_baseline",
++        "inventory_mismatch",
++        "compatibility_tasks_or_content_incomplete",
++        "unsupported common network version",
+         "ban",
+         "kick",
+         "white-list",
+@@ -65,11 +84,14 @@
+ /// decides. Prefix match, so a key's arguments' variants
+ /// (`multiplayer.disconnect.banned.expiration`) share the base's verdict.
+ fn classified_key(key: &str) -> Option<bool> {
+-    // The keyword lists above, as the keys those texts carry: bans, kicks,
+-    // whitelists, version refusals, the account's session refusals and
+-    // Horizon's own refusals: never. Shutdowns, timeouts, a full server, a
+-    // slow login and the session servers being down: retry.
+-    const NEVER: [&str; 16] = [
++    // The keyword lists above, as the keys those texts carry: transfers,
++    // NeoForge network refusals, bans, kicks, whitelists, version refusals,
++    // the account's session refusals and Horizon's own refusals: never.
++    // Shutdowns, timeouts, a full server, a slow login and the session servers
++    // being down: retry.
++    const NEVER: [&str; 18] = [
++        "disconnect.transfer",
++        "neoforge.network.",
+         "multiplayer.disconnect.banned",
+         "multiplayer.disconnect.ip_banned",
+         "multiplayer.disconnect.kicked",
+@@ -100,6 +122,27 @@
+         .or_else(|| RETRY.iter().any(|k| key.starts_with(k)).then_some(true))
+ }
+
++/// Redacted wrapper keeping an explicit NeoForge profile attached to retry state.
++#[derive(Clone)]
++struct TrackedNeoforgeProfile(crate::net::early_configuration::Profile);
++impl std::fmt::Debug for TrackedNeoforgeProfile {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        let hex: String = self.0.pack_sha256()[..8]
++            .iter()
++            .map(|b| format!("{b:02x}"))
++            .collect();
++        f.debug_struct("TrackedNeoforgeProfile")
++            .field("pack_sha256_prefix", &hex)
++            .field("adapter_count", &self.0.adapters().len())
++            .finish()
++    }
++}
++impl PartialEq for TrackedNeoforgeProfile {
++    fn eq(&self, other: &Self) -> bool {
++        self.0.matches_identity(&other.0)
++    }
++}
++
+ /// Attempts at one address.
+ #[derive(Debug, Default)]
+ pub struct Tracker {
+@@ -107,6 +150,8 @@
+     /// The player name the connection used.
+     name: String,
+     lan: bool,
++    /// Exact explicit NeoForge profile, if this connection opted into one.
++    neoforge_profile: Option<TrackedNeoforgeProfile>,
+     /// Attempts already made since the last stable connection.
+     attempts: usize,
+     joined: Option<Instant>,
+@@ -117,11 +162,22 @@
+     pub address: String,
+     pub name: String,
+     pub lan: bool,
++    neoforge_profile: Option<TrackedNeoforgeProfile>,
+     pub at: Instant,
+-    /// 1-based, of `DELAYS.len()`.
++    /// 1-based, of [`Self::max_attempts`].
+     pub attempt: usize,
+ }
+ impl Retry {
++    /// Exact explicit NeoForge profile carried into the reconnect attempt, if any.
++    pub fn neoforge_profile(&self) -> Option<&crate::net::early_configuration::Profile> {
++        self.neoforge_profile.as_ref().map(|p| &p.0)
++    }
++    /// Maximum automatic retry attempts permitted for this retry plan.
++    pub fn max_attempts(&self) -> usize {
++        self.neoforge_profile
++            .as_ref()
++            .map_or(DELAYS.len(), |p| usize::from(p.0.reconnect_max_attempts()))
++    }
+     /// Whole seconds left, rounded up.
+     pub fn seconds_left(&self, now: Instant) -> u64 {
+         let left = self.at.saturating_duration_since(now);
+@@ -135,7 +191,7 @@
+             "Reconnecting in {} s (attempt {} of {})",
+             self.seconds_left(now),
+             self.attempt,
+-            DELAYS.len()
++            self.max_attempts()
+         )
+     }
+ }
+@@ -148,15 +204,45 @@
+     pub fn lan(&self) -> bool {
+         self.lan
+     }
+-    /// A connection to `address` as `name` starts: a new address starts
+-    /// counting anew.
++    /// Exact explicit NeoForge profile tracked for the current target, if any.
++    pub fn neoforge_profile(&self) -> Option<&crate::net::early_configuration::Profile> {
++        self.neoforge_profile.as_ref().map(|p| &p.0)
++    }
++    /// A connection to `address` as `name` starts: a new address, server kind,
++    /// or explicit-profile transition starts counting anew.
+     pub fn connecting(&mut self, address: &str, name: &str, lan: bool) {
+-        if self.address.as_deref() != Some(address) {
++        if self.address.as_deref() != Some(address)
++            || self.lan != lan
++            || self.neoforge_profile.is_some()
++        {
+             self.address = Some(address.to_owned());
+             self.attempts = 0;
+         }
+         self.name = name.to_owned();
+         self.lan = lan;
++        self.neoforge_profile = None;
++        self.joined = None;
++    }
++    /// An explicit NeoForge connection to `address` as `name` starts: changing
++    /// target, LAN mode, or profile identity resets the attempt counter.
++    pub fn connecting_neoforge(
++        &mut self,
++        address: &str,
++        name: &str,
++        lan: bool,
++        profile: crate::net::early_configuration::Profile,
++    ) {
++        let tracked = TrackedNeoforgeProfile(profile);
++        if self.address.as_deref() != Some(address)
++            || self.lan != lan
++            || self.neoforge_profile.as_ref() != Some(&tracked)
++        {
++            self.address = Some(address.to_owned());
++            self.attempts = 0;
++        }
++        self.name = name.to_owned();
++        self.lan = lan;
++        self.neoforge_profile = Some(tracked);
+         self.joined = None;
+     }
+     /// The server let the player in.
+@@ -184,16 +270,21 @@
+             self.attempts = 0;
+         }
+         let address = self.address.clone()?;
+-        if !allowed(reason, key, from_server) || self.attempts >= DELAYS.len() {
++        let max_attempts = self
++            .neoforge_profile
++            .as_ref()
++            .map_or(DELAYS.len(), |p| usize::from(p.0.reconnect_max_attempts()));
++        if !allowed(reason, key, from_server) || self.attempts >= max_attempts {
+             self.reset();
+             return None;
+         }
+-        let delay = Duration::from_secs(DELAYS[self.attempts]);
++        let delay = Duration::from_secs(DELAYS[self.attempts.min(DELAYS.len() - 1)]);
+         self.attempts += 1;
+         Some(Retry {
+             address,
+             name: self.name.clone(),
+             lan: self.lan,
++            neoforge_profile: self.neoforge_profile.clone(),
+             at: now + delay,
+             attempt: self.attempts,
+         })
+@@ -465,6 +556,7 @@
+             address: "a".into(),
+             name: "P".into(),
+             lan: false,
++            neoforge_profile: None,
+             at: now + Duration::from_millis(4200),
+             attempt: 2,
+         };
+@@ -474,4 +566,142 @@
+         assert!(r.due(now + Duration::from_secs(5)));
+         assert_eq!(r.seconds_left(now + Duration::from_secs(9)), 0);
+     }
+-}
++
++    fn test_profile(seed: u8) -> crate::net::early_configuration::Profile {
++        use crate::net::early_configuration::{Bridge, Factory, Failure, Profile, Reply};
++        use std::sync::Arc;
++        struct NoopFactory;
++        impl Factory for NoopFactory {
++            fn create(&self, _: [u8; 32]) -> Result<Box<dyn Bridge>, Failure> {
++                Err(Failure("unused"))
++            }
++        }
++        let _ = std::mem::size_of::<Reply>();
++        Profile::neoforge(
++            "1.21.1",
++            767,
++            "21.1.248",
++            [seed; 32],
++            vec!["example:sync".into()],
++            Arc::new(NoopFactory),
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn neoforge_profile_survives_retry_and_resets_on_change() {
++        let mut t = Tracker::default();
++        let now = Instant::now();
++        let p1 = test_profile(1);
++        let p2 = test_profile(2);
++
++        t.connecting_neoforge("play.example:25565", "Tester", false, p1.clone());
++        let r1 = t
++            .ended("Connection reset by peer", None, false, now)
++            .unwrap();
++        assert_eq!(r1.attempt, 1);
++        assert!(r1.neoforge_profile().unwrap().matches_identity(&p1));
++        assert!(!format!("{r1:?}").contains("example:sync"));
++
++        // Same target, LAN mode, and profile identity keeps incrementing attempts.
++        t.connecting_neoforge("play.example:25565", "Tester", false, p1.clone());
++        let r2 = t.ended("Server closed", None, true, now).unwrap();
++        assert_eq!(r2.attempt, 2);
++        assert!(r2.neoforge_profile().unwrap().matches_identity(&p1));
++
++        // Changing profile identity resets attempt count.
++        t.connecting_neoforge("play.example:25565", "Tester", false, p2.clone());
++        let r3 = t.ended("Server closed", None, true, now).unwrap();
++        assert_eq!(r3.attempt, 1);
++        assert!(r3.neoforge_profile().unwrap().matches_identity(&p2));
++
++        // Switching to LAN resets attempt count and retains profile.
++        t.connecting_neoforge("play.example:25565", "Tester", true, p2.clone());
++        let r4 = t.ended("Server closed", None, true, now).unwrap();
++        assert_eq!(r4.attempt, 1);
++        assert!(r4.lan);
++        assert!(r4.neoforge_profile().unwrap().matches_identity(&p2));
++
++        // Switching back to vanilla clears profile and resets attempts.
++        t.connecting("play.example:25565", "Tester", false);
++        assert!(t.neoforge_profile().is_none());
++        let r5 = t.ended("Server closed", None, true, now).unwrap();
++        assert_eq!(r5.attempt, 1);
++        assert!(r5.neoforge_profile().is_none());
++
++        // Manual reset clears profile and state.
++        t.connecting_neoforge("play.example:25565", "Tester", false, p1);
++        t.reset();
++        assert!(t.neoforge_profile().is_none());
++        assert!(t.address().is_none());
++    }
++
++    #[test]
++    fn neoforge_and_transfer_refusals_never_retry() {
++        for (reason, key, from_server) in [
++            ("Transferring", Some("disconnect.transfer"), true),
++            ("Transferring", Some("disconnect.transfer"), false),
++            ("Timed out", Some("neoforge.network.negotiation.failure.mod"), true),
++            ("Timed out", Some("neoforge.network.adhoc_channels.too_many"), false),
++            ("Timed out", Some("neoforge.network.packet_splitter.invalid_packet"), true),
++            ("Timed out", Some("neoforge.network.registries.sync.missing"), false),
++            ("Timed out", Some("neoforge.network.data_maps.missing"), true),
++            ("Timed out", Some("neoforge.network.extensible_enums.mismatch"), false),
++            ("Timed out", Some("neoforge.network.feature_flags.mismatch"), true),
++            ("Unsupported common network version: 2", None, true),
++            ("Unsupported common network version: 2", None, false),
++            ("configuration/finish: Failure(\"modded_play_boundary_not_implemented\")", None, false),
++            ("play/transfer: explicit NeoForge profile must be reselected", None, false),
++            ("play/split: incomplete_split_at_transfer", None, false),
++            ("play/policy: cookie_size_limit", None, false),
++            ("connection/transfer: unattested_transfer_target", None, false),
++            ("connection/profile: friend invite addresses are not permitted", None, false),
++            ("launcher/closed", None, false),
++            ("configuration/bootstrap: Failure(\"unsupported_baseline\")", None, false),
++            ("configuration/bootstrap: Failure(\"inventory_mismatch\")", None, false),
++            ("compatibility_tasks_or_content_incomplete", None, false),
++        ] {
++            assert!(!allowed(reason, key, from_server), "{reason} / {key:?}");
++        }
++    }
++
++    #[test]
++    fn neoforge_reconnect_budget_honors_zero_custom_and_extended_caps() {
++        let now = Instant::now();
++        // Zero retries allowed.
++        let mut t = Tracker::default();
++        let p0 = test_profile(10).with_reconnect_max_attempts(0).unwrap();
++        t.connecting_neoforge("play.example:25565", "Tester", false, p0);
++        assert_eq!(t.ended("Server closed", None, true, now), None);
++
++        // Custom cap below DELAYS.len().
++        let mut t = Tracker::default();
++        let p2 = test_profile(11).with_reconnect_max_attempts(2).unwrap();
++        t.connecting_neoforge("play.example:25565", "Tester", false, p2.clone());
++        let r1 = t.ended("Server closed", None, true, now).unwrap();
++        assert_eq!(r1.attempt, 1);
++        assert_eq!(r1.max_attempts(), 2);
++        assert!(r1.text(now).contains("attempt 1 of 2"));
++        t.connecting_neoforge("play.example:25565", "Tester", false, p2.clone());
++        let r2 = t.ended("Server closed", None, true, now).unwrap();
++        assert_eq!(r2.attempt, 2);
++        assert!(r2.text(now).contains("attempt 2 of 2"));
++        t.connecting_neoforge("play.example:25565", "Tester", false, p2);
++        assert_eq!(t.ended("Server closed", None, true, now), None);
++
++        // Extended cap above DELAYS.len() clamps delay to last entry (60s).
++        let mut t = Tracker::default();
++        let p7 = test_profile(12).with_reconnect_max_attempts(7).unwrap();
++        let mut delays = Vec::new();
++        for i in 1..=7 {
++            t.connecting_neoforge("play.example:25565", "Tester", false, p7.clone());
++            let r = t.ended("Server closed", None, true, now).unwrap();
++            assert_eq!(r.attempt, i);
++            assert_eq!(r.max_attempts(), 7);
++            delays.push(r.at.duration_since(now).as_secs());
++        }
++        assert_eq!(delays, vec![5, 10, 20, 40, 60, 60, 60]);
++        t.connecting_neoforge("play.example:25565", "Tester", false, p7);
++        assert_eq!(t.ended("Server closed", None, true, now), None);
++    }
++}
 diff --git a/crates/horizon-protocol/src/adapter/session.rs b/crates/horizon-protocol/src/adapter/session.rs
 --- a/crates/horizon-protocol/src/adapter/session.rs
 +++ b/crates/horizon-protocol/src/adapter/session.rs
