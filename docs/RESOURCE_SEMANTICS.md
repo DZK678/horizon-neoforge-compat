@@ -143,19 +143,30 @@ configuration/play resource packs on top of
     commits) so independent asset backends gate reads on `lease.is_live()` /
     `lease.is_live_for(...)` (immediately invalidating on Step 19 snapshot
     revocation as well as Step 24 unmount, rollback, or `Drop`); on
-    rollback/pop/revoke/`Drop` it revokes the lease and calls
-    `unmount_pack(...) -> Result<()>`, and when no staged or active packs remain
-    it also calls `verify_clean_state()`. `ResourceSemanticsConsumer::pop_resource_pack`
-    and `rollback_resource_pack` also return `Result<()>`, so any unmount or
+    rollback/pop/revoke it revokes the lease, calls
+    `unmount_pack(...) -> Result<()>`, checks
+    `verify_pack_unmounted(epoch, pack_id)` for selective unmounts, and calls
+    `verify_clean_state()` when no staged or active packs remain. Any failure is
+    recorded on the endpoint (`pending_unmount_epochs` / `last_unmount_error`)
+    and blocks further staging, activation, and clean handoff (even if the
+    mounter's own `verify_clean_state()` passes) until an explicit
+    `retry_unmount_epoch(...)` succeeds. `ResourceSemanticsConsumer::pop_resource_pack`
+    and `rollback_resource_pack` return `Result<()>`, so any unmount or
     clean-state failure during live pop or rollback immediately poisons the
     session, blocks further pack admission, and preserves the endpoint inside
-    `ConsumerHandoffError`. It retains each verified archive alongside its
-    descriptor and exposes `active_resource_pack_archive`.
+    `ConsumerHandoffError`. `ResourceSemanticsEndpoint::drop` revokes leases and
+    attempts best-effort unmounts (including epochs with recorded failed
+    unmounts), but does **not** call `verify_clean_state()` and discards unmount
+    errors; hosts requiring confirmed cleanup must use explicit handoff
+    (`into_consumer()` / `retry_unmount_epoch(...)`). It retains each verified
+    archive alongside its descriptor and exposes `active_resource_pack_archive`.
   - `ResourceSemanticsSession::poll_snapshot_liveness()` eagerly poisons and
     unmounts/revokes the consumer when a bound Step 19 snapshot or content
     lifetime is revoked, and `ResourceSemanticsEndpoint::prune_revoked_mounts()`
-    returns `Result<usize>` after attempting unmount for every revoked pack and
-    checking `verify_clean_state()` once empty.
+    returns `Result<usize>` after attempting unmount and `verify_pack_unmounted`
+    for every revoked pack, propagating any recorded or new unmount failure, and
+    checking `verify_clean_state()` whenever both pack maps are empty (even
+    when no new revoked records were found).
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
     validate registry wire-order integrity, reject already-revoked snapshots,
