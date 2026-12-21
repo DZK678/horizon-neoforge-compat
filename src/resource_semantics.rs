@@ -1981,12 +1981,20 @@ impl VerifiedResourcePack {
 /// Transactional host consumer receiving two-phase datapack and resource-pack commits.
 ///
 /// Rollback and revoke hooks MUST NOT panic (they run in `Drop` guards during unwind).
+/// Live hosts must retain, load, and activate the exact verified `archive` passed to
+/// `stage_resource_pack` before returning `Ok(())` from `activate_resource_pack` and
+/// sending `SuccessfullyLoaded` to the server.
 pub trait ResourceSemanticsConsumer {
     fn stage_datapack_state(&mut self, epoch: u64, state: &PublishedDatapackState) -> Result<()>;
     fn activate_datapack_state(&mut self, epoch: u64) -> Result<()>;
     fn rollback_datapack_state(&mut self, epoch: u64);
 
-    fn stage_resource_pack(&mut self, epoch: u64, pack: &VerifiedResourcePack) -> Result<()>;
+    fn stage_resource_pack(
+        &mut self,
+        epoch: u64,
+        pack: &VerifiedResourcePack,
+        archive: &ResourcePackArchive,
+    ) -> Result<()>;
     fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()>;
     fn rollback_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]);
     fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>);
@@ -1996,13 +2004,19 @@ pub trait ResourceSemanticsConsumer {
 }
 
 /// Concrete in-memory transactional consumer for Step 24.
+///
+/// Retains both the verified descriptor and the exact verified
+/// [`ResourcePackArchive`] so staging/activation never drops payload binding.
+/// This type is an in-memory store rather than a renderer or asset mounter;
+/// live hosts must mount/load the staged archive into their asset subsystems
+/// before reporting `SuccessfullyLoaded` to a server.
 #[derive(Debug, Default)]
 pub struct ResourceSemanticsEndpoint {
     staged_datapack: Option<PublishedDatapackState>,
     active_datapack: Option<PublishedDatapackState>,
 
-    staged_packs: BTreeMap<[u8; 16], VerifiedResourcePack>,
-    active_packs: BTreeMap<[u8; 16], VerifiedResourcePack>,
+    staged_packs: BTreeMap<[u8; 16], (VerifiedResourcePack, ResourcePackArchive)>,
+    active_packs: BTreeMap<[u8; 16], (VerifiedResourcePack, ResourcePackArchive)>,
 }
 
 impl ResourceSemanticsEndpoint {
@@ -2031,8 +2045,23 @@ impl ResourceSemanticsEndpoint {
     ) -> Vec<&VerifiedResourcePack> {
         self.active_packs
             .values()
+            .map(|(pack, _)| pack)
             .filter(|p| p.is_valid_for(epoch, lifetime))
             .collect()
+    }
+
+    /// Return the verified archive for an active resource pack only if
+    /// `(epoch, lifetime)` matches and any bound Step 19 snapshot remains unrevoked.
+    pub fn active_resource_pack_archive(
+        &self,
+        epoch: u64,
+        lifetime: &ContentLifetime,
+        pack_id: [u8; 16],
+    ) -> Option<&ResourcePackArchive> {
+        self.active_packs
+            .get(&pack_id)
+            .filter(|(pack, _)| pack.is_valid_for(epoch, lifetime))
+            .map(|(_, archive)| archive)
     }
 
     /// Look up one resolved dynamic registry entry, failing closed on wrong
@@ -2143,7 +2172,12 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         }
     }
 
-    fn stage_resource_pack(&mut self, epoch: u64, pack: &VerifiedResourcePack) -> Result<()> {
+    fn stage_resource_pack(
+        &mut self,
+        epoch: u64,
+        pack: &VerifiedResourcePack,
+        archive: &ResourcePackArchive,
+    ) -> Result<()> {
         if epoch == 0 || pack.epoch != epoch {
             return Err(Error::State("staged resource pack epoch mismatch"));
         }
@@ -2155,13 +2189,24 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         if self.staged_packs.contains_key(&pack.id) {
             return Err(Error::State("resource pack stage already in progress"));
         }
-        self.staged_packs.insert(pack.id, pack.clone());
+        let archive_sha1 = Sha1Digest::compute(&archive.raw_archive_bytes);
+        let archive_sha256 = Sha256Digest::compute(&archive.raw_archive_bytes);
+        if archive_sha1 != pack.sha1
+            || archive_sha256 != pack.sha256
+            || archive.semantic_digest(archive_sha1, archive_sha256) != pack.semantic_digest
+        {
+            return Err(Error::State(
+                "staged resource pack archive does not match verified descriptor",
+            ));
+        }
+        self.staged_packs
+            .insert(pack.id, (pack.clone(), archive.clone()));
         Ok(())
     }
 
     fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
         match self.staged_packs.get(&pack_id) {
-            Some(p) if p.epoch == epoch => {
+            Some((p, _)) if p.epoch == epoch => {
                 if !p.is_valid_for(epoch, &p.lifetime) {
                     return Err(Error::State(
                         "staged resource pack content snapshot was revoked before activation",
@@ -2182,14 +2227,14 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
         if self
             .staged_packs
             .get(&pack_id)
-            .is_some_and(|p| p.epoch == epoch)
+            .is_some_and(|(p, _)| p.epoch == epoch)
         {
             self.staged_packs.remove(&pack_id);
         }
         if self
             .active_packs
             .get(&pack_id)
-            .is_some_and(|p| p.epoch == epoch)
+            .is_some_and(|(p, _)| p.epoch == epoch)
         {
             self.active_packs.remove(&pack_id);
         }
@@ -2198,16 +2243,24 @@ impl ResourceSemanticsConsumer for ResourceSemanticsEndpoint {
     fn pop_resource_pack(&mut self, epoch: u64, pack_id: Option<[u8; 16]>) {
         match pack_id {
             Some(id) => {
-                if self.staged_packs.get(&id).is_some_and(|p| p.epoch == epoch) {
+                if self
+                    .staged_packs
+                    .get(&id)
+                    .is_some_and(|(p, _)| p.epoch == epoch)
+                {
                     self.staged_packs.remove(&id);
                 }
-                if self.active_packs.get(&id).is_some_and(|p| p.epoch == epoch) {
+                if self
+                    .active_packs
+                    .get(&id)
+                    .is_some_and(|(p, _)| p.epoch == epoch)
+                {
                     self.active_packs.remove(&id);
                 }
             }
             None => {
-                self.staged_packs.retain(|_, p| p.epoch != epoch);
-                self.active_packs.retain(|_, p| p.epoch != epoch);
+                self.staged_packs.retain(|_, (p, _)| p.epoch != epoch);
+                self.active_packs.retain(|_, (p, _)| p.epoch != epoch);
             }
         }
     }
@@ -2332,8 +2385,9 @@ pub enum ResourcePackApplyOutcome {
         epoch_poisoned: bool,
     },
     /// The offer token was previously canceled by `minecraft:resource_pack_pop`
-    /// (for example before a same-UUID re-push). No live replacement offer was
-    /// touched and the epoch was not poisoned.
+    /// (for example before a same-UUID re-push) or originated from a prior
+    /// epoch (`0 < offer.epoch() < self.epoch()`). No live replacement offer or
+    /// successor session state was touched and the epoch was not poisoned.
     StaleOffer { offer: ResourcePackOfferToken },
 }
 
@@ -3261,8 +3315,11 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
     }
 
     fn take_pending_offer(&mut self, offer: ResourcePackOfferToken) -> Result<PendingOfferLookup> {
-        if offer.epoch != self.epoch {
+        if offer.epoch == 0 || offer.epoch > self.epoch {
             return Err(self.poison(Error::State("resource pack offer token epoch mismatch")));
+        }
+        if offer.epoch < self.epoch {
+            return Ok(PendingOfferLookup::StaleCanceled);
         }
         if self
             .pending_packs
@@ -3304,11 +3361,14 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
 
     /// Verify a downloaded resource pack's SHA-1/SHA-256 digests, format `34`,
     /// active overlays, asset domains, Step 19 content references, and optional
-    /// custom validator, then atomically stage and activate it.
+    /// custom validator, then atomically stage (with the exact verified
+    /// `archive`) and activate it.
     ///
     /// Returns [`ResourcePackApplyOutcome::StaleOffer`] without disturbing any
     /// live replacement offer or poisoning the epoch if `offer` was previously
-    /// canceled by `minecraft:resource_pack_pop`.
+    /// canceled by `minecraft:resource_pack_pop` or originated from a prior
+    /// epoch (`0 < offer.epoch() < self.epoch()`). Zero/future-epoch and
+    /// unknown/replayed same-epoch tokens fail closed and poison.
     ///
     /// Emits `Downloaded` + `SuccessfullyLoaded` **only** when every check and
     /// atomic apply succeeds. Semantic/apply failures emit `Downloaded` +
@@ -3546,7 +3606,10 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
                 revocation_failed: &mut self.revocation_failed,
             };
             guard.armed = true;
-            match guard.consumer.stage_resource_pack(epoch, &verified) {
+            match guard
+                .consumer
+                .stage_resource_pack(epoch, &verified, archive)
+            {
                 Ok(()) => match guard.consumer.activate_resource_pack(epoch, verified.id) {
                     Ok(()) => {
                         if verified
@@ -3644,10 +3707,11 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
 
     /// Record a download failure for a pending resource pack offer.
     ///
-    /// Returns `Ok(None)` without poisoning if the offer was already canceled
-    /// by an earlier `minecraft:resource_pack_pop` (for example, after a
-    /// same-UUID re-push). Otherwise emits `Some(FailedDownload)` and poisons
-    /// the epoch if `required`.
+    /// Returns `Ok(None)` without poisoning if the offer was previously
+    /// canceled by `minecraft:resource_pack_pop` or originated from a prior
+    /// epoch (`0 < offer.epoch() < self.epoch()`). Zero/future-epoch and
+    /// unknown/replayed same-epoch tokens fail closed and poison. Otherwise
+    /// emits `Some(FailedDownload)` and poisons the epoch if `required`.
     pub fn report_resource_pack_download_failed(
         &mut self,
         offer: ResourcePackOfferToken,
@@ -3668,9 +3732,11 @@ impl<C: ResourceSemanticsConsumer> ResourceSemanticsSession<C> {
 
     /// Decline an optional pending resource pack offer.
     ///
-    /// Returns `Ok(None)` without poisoning if the offer was already canceled
-    /// by an earlier `minecraft:resource_pack_pop`. Fails closed and poisons if
-    /// the live offer is `required`.
+    /// Returns `Ok(None)` without poisoning if the offer was previously
+    /// canceled by `minecraft:resource_pack_pop` or originated from a prior
+    /// epoch (`0 < offer.epoch() < self.epoch()`). Zero/future-epoch and
+    /// unknown/replayed same-epoch tokens fail closed and poison. Fails closed
+    /// and poisons if the live offer is `required`.
     pub fn decline_optional_resource_pack(
         &mut self,
         offer: ResourcePackOfferToken,

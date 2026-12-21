@@ -400,7 +400,12 @@ impl ResourceSemanticsConsumer for FaultConsumer {
         self.inner.rollback_datapack_state(epoch);
     }
 
-    fn stage_resource_pack(&mut self, epoch: u64, pack: &VerifiedResourcePack) -> Result<()> {
+    fn stage_resource_pack(
+        &mut self,
+        epoch: u64,
+        pack: &VerifiedResourcePack,
+        archive: &ResourcePackArchive,
+    ) -> Result<()> {
         let f = self.flags.borrow();
         if f.panic_rp_stage {
             panic!("injected rp stage panic");
@@ -409,7 +414,7 @@ impl ResourceSemanticsConsumer for FaultConsumer {
             return Err(Error::State("injected rp stage error"));
         }
         drop(f);
-        self.inner.stage_resource_pack(epoch, pack)
+        self.inner.stage_resource_pack(epoch, pack, archive)
     }
 
     fn activate_resource_pack(&mut self, epoch: u64, pack_id: [u8; 16]) -> Result<()> {
@@ -2853,20 +2858,79 @@ fn stale_canceled_resource_pack_offer_does_not_clobber_same_uuid_replacement() {
     ));
     assert_eq!(sess.state(), ResourceSessionState::Failed);
 
-    // Cross-epoch offer token from epoch 1 fails closed on epoch 2.
+    // Stale prior-epoch offer token (epoch 1 < 2) is safely ignored on successor epoch 2
+    // without disturbing epoch 2's published datapack or active resource pack.
     let (_h2, snap2) = commit_step19_snapshot(2, lt.clone());
     let mut sess2 = ResourceSemanticsSession::new(
         2,
-        default_resource_inventory(lt, limits),
+        default_resource_inventory(lt.clone(), limits),
         ResourceSemanticsEndpoint::new(),
     )
     .unwrap();
     sess2.bind_content_snapshot(snap2).unwrap();
+    let empty_offer = SelectKnownPacksPacket {
+        known_packs: vec![],
+    }
+    .encode(limits)
+    .unwrap();
+    sess2.handle_select_known_packs(&empty_offer).unwrap();
+    sess2.commit_datapack_state().unwrap();
+    let tok_ep2 = accept_push(
+        &mut sess2,
+        Phase::Play,
+        &push_wire(
+            pack_uuid(77),
+            "https://cdn.example.org/ep2.zip",
+            &sha1_2,
+            false,
+            None,
+        ),
+    );
     assert!(matches!(
-        sess2.verify_and_apply_resource_pack(tok1, &arch1),
+        sess2
+            .verify_and_apply_resource_pack(tok_ep2, &arch2)
+            .unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+
+    assert!(matches!(
+        sess2.verify_and_apply_resource_pack(tok1, &arch1).unwrap(),
+        ResourcePackApplyOutcome::StaleOffer { offer } if offer == tok1
+    ));
+    assert_eq!(
+        sess2.report_resource_pack_download_failed(tok1).unwrap(),
+        None
+    );
+    assert_eq!(sess2.decline_optional_resource_pack(tok1).unwrap(), None);
+    assert_eq!(sess2.state(), ResourceSessionState::Active);
+    assert!(sess2
+        .consumer()
+        .unwrap()
+        .active_datapack_state(2, &lt)
+        .is_some());
+    assert_eq!(
+        sess2
+            .consumer()
+            .unwrap()
+            .active_resource_packs(2, &lt)
+            .len(),
+        1
+    );
+
+    // Future-epoch offer token (epoch 2 > 1) delivered backwards fails closed and poisons.
+    let (_h1_b, snap1_b) = commit_step19_snapshot(1, lt.clone());
+    let mut sess1_b = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt, limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    sess1_b.bind_content_snapshot(snap1_b).unwrap();
+    assert!(matches!(
+        sess1_b.verify_and_apply_resource_pack(tok_ep2, &arch2),
         Err(Error::State(_))
     ));
-    assert_eq!(sess2.state(), ResourceSessionState::Failed);
+    assert_eq!(sess1_b.state(), ResourceSessionState::Failed);
 }
 
 #[test]
@@ -3186,7 +3250,7 @@ fn snapshot_revocation_during_commit_callbacks_rolls_back_and_poisons() {
         Err(Error::State(_))
     ));
     assert!(matches!(
-        ep.stage_resource_pack(1, &revoked_rp),
+        ep.stage_resource_pack(1, &revoked_rp, &arch),
         Err(Error::State(_))
     ));
 }
@@ -3364,4 +3428,97 @@ fn optional_pack_validator_err_after_snapshot_revocation_poisons_immediately() {
         .active_datapack_state(1, &lt)
         .is_none());
     assert!(sess.verify_ready_for_play_evidence().is_err());
+}
+
+#[test]
+fn endpoint_retains_verified_archive_and_rejects_mismatched_stage_archive() {
+    let lt = lifetime(1);
+    let limits = ResourceSemanticsLimits::default();
+    let (mut host, snap) = commit_step19_snapshot(1, lt.clone());
+    let raw = b"exact-verified-archive-bytes";
+    let sha1 = Sha1Digest::compute(raw).to_hex();
+    let pid = pack_uuid(93);
+    let arch = sample_archive(
+        raw,
+        resource_meta(vec![]),
+        vec![sample_asset(
+            "assets/minecraft/textures/block/stone.png",
+            None,
+            ResourceAssetDomain::Textures,
+            vec![("minecraft:block", "minecraft:stone")],
+        )],
+    );
+
+    let mut sess = ResourceSemanticsSession::new(
+        1,
+        default_resource_inventory(lt.clone(), limits),
+        ResourceSemanticsEndpoint::new(),
+    )
+    .unwrap();
+    sess.bind_content_snapshot(snap.clone()).unwrap();
+    let tok = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(pid, "https://cdn.example.org/exact.zip", &sha1, true, None),
+    );
+    let applied_pack = match sess.verify_and_apply_resource_pack(tok, &arch).unwrap() {
+        ResourcePackApplyOutcome::Applied { pack, .. } => *pack,
+        other => panic!("expected Applied pack, got {other:?}"),
+    };
+
+    let ep = sess.consumer().unwrap();
+    assert_eq!(ep.active_resource_pack_archive(1, &lt, pid), Some(&arch));
+    assert!(ep.active_resource_pack_archive(2, &lt, pid).is_none());
+    assert!(ep
+        .active_resource_pack_archive(1, &lifetime(2), pid)
+        .is_none());
+
+    // Tampered archive rejected directly by ResourceSemanticsEndpoint::stage_resource_pack.
+    let mut standalone = ResourceSemanticsEndpoint::new();
+    let tampered = sample_archive(
+        b"different-archive-bytes",
+        resource_meta(vec![]),
+        arch.assets.clone(),
+    );
+    assert!(matches!(
+        standalone.stage_resource_pack(1, &applied_pack, &tampered),
+        Err(Error::State(_))
+    ));
+    let tampered_assets = sample_archive(raw, resource_meta(vec![]), vec![]);
+    assert!(matches!(
+        standalone.stage_resource_pack(1, &applied_pack, &tampered_assets),
+        Err(Error::State(_))
+    ));
+
+    // Popping removes retained archive; snapshot revocation also hides it immediately.
+    sess.handle_resource_pack_pop(Phase::Play, &pop_wire(Some(pid)))
+        .unwrap();
+    assert!(sess
+        .consumer()
+        .unwrap()
+        .active_resource_pack_archive(1, &lt, pid)
+        .is_none());
+
+    let pid2 = pack_uuid(94);
+    let tok2 = accept_push(
+        &mut sess,
+        Phase::Play,
+        &push_wire(pid2, "https://cdn.example.org/rev2.zip", &sha1, false, None),
+    );
+    assert!(matches!(
+        sess.verify_and_apply_resource_pack(tok2, &arch).unwrap(),
+        ResourcePackApplyOutcome::Applied { .. }
+    ));
+    assert_eq!(
+        sess.consumer()
+            .unwrap()
+            .active_resource_pack_archive(1, &lt, pid2),
+        Some(&arch)
+    );
+    host.rotate_lifetime(lifetime(2));
+    assert!(sess
+        .consumer()
+        .unwrap()
+        .active_resource_pack_archive(1, &lt, pid2)
+        .is_none());
 }

@@ -75,9 +75,11 @@ configuration/play resource packs on top of
     `ResourcePackOfferToken` (`epoch`, `id`, `offer_seq`). `verify_and_apply_resource_pack`,
     `report_resource_pack_download_failed`, and `decline_optional_resource_pack`
     require that offer token so late async completions for offers previously
-    canceled by `minecraft:resource_pack_pop` return `StaleOffer` / `Ok(None)`
-    without poisoning the epoch or clobbering a replacement offer reusing the
-    same protocol UUID.
+    canceled by `minecraft:resource_pack_pop` or originating from a prior epoch
+    (`0 < offer.epoch() < self.epoch()`) return `StaleOffer` / `Ok(None)`
+    without poisoning the epoch or clobbering a replacement offer or successor
+    session's state. Zero/future-epoch and unknown/replayed same-epoch tokens
+    fail closed and poison.
   - `verify_and_apply_resource_pack` validates archive emptiness and
     `max_resource_pack_archive_bytes` **before** computing SHA-1/SHA-256, then
     checks digests, format `34`, `PackOverlays` capability whenever format-34
@@ -106,6 +108,14 @@ configuration/play resource packs on top of
     is non-empty, matching NeoForge 21.1.248 `neoforge:sync_registries`
     ordering), rejects double `bind_content_snapshot` per epoch, and counts both
     `push` and `pop` packets against `max_resource_pack_events_per_epoch`.
+  - `ResourceSemanticsConsumer::stage_resource_pack(epoch, pack, archive)` hands
+    the exact verified `ResourcePackArchive` to the consumer so live hosts can
+    load and activate that exact payload before returning `Ok(())` and sending
+    `SuccessfullyLoaded` (no refetch/TOCTOU gap). `ResourceSemanticsEndpoint` is
+    an in-memory transactional store (not a renderer or asset mounter) that
+    verifies archive SHA-1/SHA-256/semantic digests on stage, retains the
+    verified archive alongside its descriptor, and exposes
+    `active_resource_pack_archive`.
   - `ResourceSemanticsConsumer` and `ResourceSemanticsEndpoint` perform
     two-phase `stage` -> `activate` commits under `Drop` rollback guards that
     validate registry wire-order integrity, reject already-revoked snapshots,
