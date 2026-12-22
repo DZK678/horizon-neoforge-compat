@@ -1024,10 +1024,45 @@ impl ConfigurationTaskRunner {
         self.poison_internal(Some(Error::State("outbound ack send failed")));
     }
 
-    /// Production configuration finish refusal (`GOAL.md` step 7 / step 29).
-    /// Always refuses via [`Loader::finish_configuration`] and poisons/revokes
-    /// the epoch; completing the task graph never unlocks play here.
+    /// Production configuration finish gate (`GOAL.md` Step 29).
+    ///
+    /// Transitions the loader into [`State::Play`] ONLY when:
+    /// 1. The runner is still active (not `Closed` or `Failed`);
+    /// 2. All 4 baseline stock host modules are installed (`config_files`,
+    ///    `data_maps`, `extensible_enums`, `feature_flags`);
+    /// 3. [`Self::evaluate_task_graph`] passes (deadlines, task order, atomic
+    ///    config commit, data-map negotiation, enum match, feature-flag match,
+    ///    and any required tasks); and
+    /// 4. [`Loader::commit_play_after_verified_task_graph`] succeeds.
+    ///
+    /// Any unmet condition fails closed and poisons/revokes the epoch.
+    /// Bare [`Loader::finish_configuration`] remains an unconditional refusal.
     pub fn finish_configuration(&mut self, now_ms: u64) -> Result<()> {
+        self.finish_verified_inner(now_ms).map(|_| ())
+    }
+
+    /// Production configuration finish gate with plug activation (`GOAL.md`
+    /// Step 29): enforces the exact same proven gate as
+    /// [`Self::finish_configuration`], then activates `plug` against the
+    /// negotiated play channels. Any unmet condition or required plug channel
+    /// mismatch fails closed and poisons/revokes the epoch.
+    pub fn finish_configuration_and_activate_plug(
+        &mut self,
+        plug: crate::plug::Plug,
+        now_ms: u64,
+    ) -> Result<(TaskGraphSummary, crate::plug::ActivePlug)> {
+        let summary = self.finish_verified_inner(now_ms)?;
+        let active = match plug.activate(&self.loader) {
+            Ok(active) => active,
+            Err(err) => {
+                self.poison_internal(Some(err.clone()));
+                return Err(err);
+            }
+        };
+        Ok((summary, active))
+    }
+
+    fn finish_verified_inner(&mut self, now_ms: u64) -> Result<TaskGraphSummary> {
         if matches!(
             self.state,
             TaskRunnerState::Closed | TaskRunnerState::Failed
@@ -1036,13 +1071,23 @@ impl ConfigurationTaskRunner {
                 "configuration completion/play".into(),
             ));
         }
-        let _ = self.check_deadlines(now_ms);
-        let err = self
-            .loader
-            .finish_configuration()
-            .expect_err("production finish_configuration must always refuse");
-        self.poison_internal(Some(err.clone()));
-        Err(err)
+        if self.config_files.is_none()
+            || self.data_maps.is_none()
+            || self.extensible_enums.is_none()
+            || self.feature_flags.is_none()
+        {
+            let err = Error::UnsupportedTask(
+                "configuration tasks incomplete: all baseline stock host modules required".into(),
+            );
+            self.poison_internal(Some(err.clone()));
+            return Err(err);
+        }
+        let summary = self.evaluate_task_graph(now_ms)?;
+        if let Err(err) = self.loader.commit_play_after_verified_task_graph() {
+            self.poison_internal(Some(err.clone()));
+            return Err(err);
+        }
+        Ok(summary)
     }
 
     /// Test profile ONLY (`test-profile` Cargo feature, off by default;

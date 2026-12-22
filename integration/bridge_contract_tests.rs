@@ -2074,8 +2074,9 @@ fn baseline_fixture_production_profile_offers_mod_channel_and_keeps_finish_refus
     .unwrap();
     endpoint.receive(stock_script::FLAG_DATA, &flag_body).unwrap();
 
-    // Production finish refusal MUST stay intact.
-    assert!(endpoint.finish().is_err());
+    // Step 29 proven finish gate: build_baseline_engine_profile_with_registrations
+    // opts into verified_play_gate, so completing all 4 stock tasks succeeds.
+    assert_eq!(endpoint.finish(), Ok(()));
     let obs: BaselineObservation = observer.lock().unwrap().clone().expect("observation recorded");
     assert!(obs.task_graph_ok);
     assert_eq!(obs.config_applied_files, vec![NEOFORGE_SERVER_CONFIG.to_owned()]);

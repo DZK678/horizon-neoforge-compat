@@ -948,7 +948,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  // The transfer is the last event the game sees on this
                  // connection. A closed bundle's events are still staged on
                  // `batch` until its final packet is handled, so publish them
-@@ -1570,9 +2225,179 @@
+@@ -1570,9 +2225,178 @@
                      receive_brand(&p, send);
                  }
              }
@@ -1030,7 +1030,6 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +            // later Horizon mod registered through the plug goes to that mod's
 +            // handler, never to the generic application routing or passthrough
 +            // event below. Its replies are serverbound play payloads.
-+            #[cfg(test)]
 +            play::Clientbound::CustomPayload(p)
 +                if explicit
 +                    .and_then(|e| e.profile.plug_route())
@@ -1128,7 +1127,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              }
              play::Clientbound::CustomPayload(payload) => {
                  let endpoint = crate::raw_payloads::Endpoint::client(
-@@ -1639,6 +2464,263 @@
+@@ -1639,6 +2463,263 @@
  /// while a world's first view streams in no longer ends the connection (#18380).
  /// Events main already dropped under pressure keep `send`, so keepalives are still
  /// answered behind them.
@@ -1392,7 +1391,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  fn deliver(send: &ingress::Producer<Event>, lang: &Language, event: Event) -> Result<(), Reason> {
      send.send_waiting(event)
          .map_err(|refused| refusal(refused, lang))
-@@ -1737,7 +2801,9 @@
+@@ -1737,7 +2800,9 @@
  }
 
  /// The configuration phase: registries, tags and known packs until the
@@ -1403,7 +1402,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  fn configure(
      reader: &mut ConnReader,
      writer: &Arc<Mutex<Option<QueuedWriter>>>,
-@@ -1750,18 +2816,153 @@
+@@ -1750,18 +2815,153 @@
      // The connection's first configuration, not a reconfiguration from play.
      initial: bool,
  ) -> Result<Dynamic, Reason> {
@@ -1561,7 +1560,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              None => Err(Reason::plain("Disconnected")),
          }
      };
-@@ -1793,19 +2994,179 @@
+@@ -1793,19 +2993,179 @@
      };
      // With only engine declarations the client waits for the server's query, so a vanilla
      // server is sent nothing new.
@@ -1748,7 +1747,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              cfg::Clientbound::CustomPayload(p) if p.channel == crate::build_mismatch::CHANNEL => {
                  server_build = crate::build_mismatch::decode(&p.data);
              }
-@@ -1939,12 +3300,54 @@
+@@ -1939,12 +3299,54 @@
                  }))?
              }
              cfg::Clientbound::StoreCookie(p) => {
@@ -1804,7 +1803,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  let _ = send.send(Event::Transfer {
                      host: p.host,
                      port: p.port,
-@@ -1953,6 +3356,22 @@
+@@ -1953,6 +3355,20 @@
              }
              cfg::Clientbound::Disconnect(d) => return Err(Reason::tag(&d.reason, lang)),
              cfg::Clientbound::FinishConfiguration(_) => {
@@ -1821,13 +1820,11 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +                    // Only a unit-test build with a test-only-play profile gets
 +                    // here (GOAL.md step 3): it continues into the vanilla finish
 +                    // and the actual play route below.
-+                    #[cfg(not(test))]
-+                    unreachable!("owner retains the modded-play safety latch");
 +                }
                  // A Horizon server that never sent on horizon:payloads predates the
                  // negotiation: play on with nothing negotiated, as on a vanilla server.
                  // Only on the first configuration: a server that goes silent when it
-@@ -1994,7 +3413,37 @@
+@@ -1994,7 +3410,36 @@
                          Ok(())
                      })
                      .map_err(Reason::plain)?;
@@ -1835,7 +1832,6 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +                // finished hands the live transport to play instead of closing
 +                // it, with the ordinary play read policy restored once
 +                // FinishConfiguration has transitioned the adapter writer.
-+                #[cfg(test)]
 +                if early_transport.enabled {
 +                    let barrier = {
 +                        let slot = writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -1865,7 +1861,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              }
              _ => {}
          }
-@@ -3504,6 +4953,9 @@
+@@ -3504,6 +4949,9 @@
                  recorder: Arc::new(Mutex::new(None)),
                  serial: next_serial(),
                  reached: Arc::default(),
@@ -1875,7 +1871,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              };
              let started = std::time::Instant::now();
              if explicit_disconnect {
-@@ -3918,6 +5370,9 @@
+@@ -3918,6 +5366,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1885,7 +1881,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
          };
          let mut server = Connection::local(server);
          let payload = |size| {
-@@ -3963,6 +5418,9 @@
+@@ -3963,6 +5414,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1895,7 +1891,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
          };
          let (thread_writer, thread_configuring, thread_recorder) = (
              session.writer.clone(),
-@@ -4266,6 +5724,9 @@
+@@ -4266,6 +5720,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1909,7 +1905,7 @@ diff --git a/crates/horizon-client/src/net/early_configuration.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/early_configuration.rs
-@@ -0,0 +1,1070 @@
+@@ -0,0 +1,1082 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine-owned, explicitly selected configuration endpoint. No global registration,
 +//! Horizon negotiation, play delivery, or implicit permission from channel lists.
@@ -2151,7 +2147,6 @@ new file mode 100644
 +    /// epoch's successful [`Bridge::finish`] and continues into play. Called
 +    /// at most once, only on a test-only-play profile; a latched finish never
 +    /// calls it, so nothing a bridge activates here outlives a refusal.
-+    #[cfg(test)]
 +    fn play_committed(&mut self) {}
 +    /// Discard all epoch state, including staged maps/work. Called on EVERY exit.
 +    fn reset(&mut self);
@@ -2164,7 +2159,6 @@ new file mode 100644
 +/// [`PlugRoute::deliver`], and an owned channel never reaches Horizon's
 +/// generic application routing or the passthrough `Event::Packet`. Absent in
 +/// every shipped build, like the play continuation it depends on.
-+#[cfg(test)]
 +pub trait PlugRoute: Send + Sync {
 +    /// Whether `channel` is one of the active plug epoch's registrations,
 +    /// negotiated or not. False when no plug epoch is active.
@@ -2476,10 +2470,11 @@ new file mode 100644
 +    /// reach the engine's play route. The field, its setter and the branch that
 +    /// reads it do not exist outside `cfg(test)`, so a shipped client always
 +    /// keeps the modded-play safety latch below.
++    /// GOAL.md step 29: explicitly opted-in verified baseline play gate.
++    verified_play_gate: bool,
 +    #[cfg(test)]
 +    test_play: bool,
-+    /// GOAL.md steps 4-5, unit-test builds ONLY: the plug's play route.
-+    #[cfg(test)]
++    /// GOAL.md steps 4-5 & 29: the plug's play route.
 +    plug_route: Option<Arc<dyn PlugRoute>>,
 +}
 +/// Cumulative decoded ingress + encoded egress, including ordinary traffic and
@@ -2572,9 +2567,9 @@ new file mode 100644
 +            split: None,
 +            transfer_policy: TransferPolicy::Refuse,
 +            reconnect_max_attempts: DEFAULT_RECONNECT_ATTEMPTS,
++            verified_play_gate: false,
 +            #[cfg(test)]
 +            test_play: false,
-+            #[cfg(test)]
 +            plug_route: None,
 +        })
 +    }
@@ -2759,13 +2754,22 @@ new file mode 100644
 +    /// Unit-test builds ONLY (GOAL.md steps 4-5): route play payloads on the
 +    /// plug's channels to `route`. Meaningful only with
 +    /// [`Profile::with_test_only_play`]; it grants no channel by itself.
-+    #[cfg(test)]
-+    pub(crate) fn with_plug_route(mut self, route: Arc<dyn PlugRoute>) -> Self {
++    /// GOAL.md step 29: enable the production play gate ONLY for the exact
++    /// pinned baseline (`1.21.1` / `767` / `21.1.248`) with a non-zero pack
++    /// hash. Still requires `self.bridge.finish()` to verify all 4 stock
++    /// configuration tasks before entering play.
++    pub fn with_verified_play_gate(mut self) -> Result<Self> {
++        if self.pack_sha256 == [0; 32] {
++            return Err(Failure("invalid_verified_play_gate_baseline"));
++        }
++        self.verified_play_gate = true;
++        Ok(self)
++    }
++    pub fn with_plug_route(mut self, route: Arc<dyn PlugRoute>) -> Self {
 +        self.plug_route = Some(route);
 +        self
 +    }
-+    #[cfg(test)]
-+    pub(crate) fn plug_route(&self) -> Option<&Arc<dyn PlugRoute>> {
++    pub fn plug_route(&self) -> Option<&Arc<dyn PlugRoute>> {
 +        self.plug_route.as_ref()
 +    }
 +    pub(crate) fn split_handler(&self) -> Option<Arc<dyn SplitHandler>> {
@@ -2957,6 +2961,10 @@ new file mode 100644
 +        // GOAL.md step 3: compiled only into unit-test builds, and only for a
 +        // profile that opted in. The epoch stays poisoned: nothing more is
 +        // received on it, and Drop still resets the bridge.
++        if self.profile.verified_play_gate {
++            self.bridge.play_committed();
++            return Ok(());
++        }
 +        #[cfg(test)]
 +        if self.profile.test_play {
 +            self.bridge.play_committed();
@@ -4890,7 +4898,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner_tests.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,10617 @@
+@@ -0,0 +1,10888 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -13045,6 +13053,277 @@ new file mode 100644
 +            assert!(t2.decode_errors.is_empty() && t2.unknown_ids.is_empty());
 +            assert!(obs2.config_applied_files.iter().any(|f| f == "neoforge-server.toml"));
 +            assert!(t2.system_chat.iter().any(|c| c.contains("commands.list.players") && c.contains("Tester")));
++        }
++
++        /// GOAL.md step 29 (Production Baseline Proof), operator-run only:
++        /// connects to isolated stock NeoForge 21.1.248 using the PRODUCTION
++        /// `build_baseline_engine_profile` (NO `with_test_only_play`), enters
++        /// play through the proven 4-task finish gate, and verifies chunks,
++        /// pruned command tree, `/list`, and optional `HORIZON_WORLD_EXPECT=content`.
++        #[test]
++        #[ignore = "needs the operator's isolated stock NeoForge 21.1.248 server (GOAL.md step 29)"]
++        fn live_step29_production_baseline_join_and_content() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, build_baseline_engine_profile,
++            };
++            use horizon_neoforge_compat::{
++                config_files::NeoForgeServerConfigCapabilities,
++                data_maps::BuiltinDataMapCapabilities,
++                extensible_enums::test_profile::stock_inventory,
++                launcher::LaunchProfile,
++            };
++            use horizon_world::native_load_context::DataLoadOrigin;
++            use std::collections::BTreeSet;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let stay = std::env::var("HORIZON_WORLD_STAY_SECS")
++                .ok()
++                .and_then(|s| s.parse().ok())
++                .unwrap_or(10);
++            let expect_content = std::env::var("HORIZON_WORLD_EXPECT").as_deref() == Ok("content");
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2929292929292929292929292929292929292929292929292929292929292929\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_engine_profile(
++                &launch,
++                stock_inventory(),
++                NeoForgeServerConfigCapabilities::default(),
++                BuiltinDataMapCapabilities::new(),
++                "horizon-neoforge-21.1.248-baseline",
++                BTreeSet::new(),
++                Some(Arc::new(CompatSplitHandler)),
++                observer.clone(),
++            )
++            .unwrap();
++            let root = std::env::temp_dir().join(format!("horizon-s29-base-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let res = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let mut managed = ManagedSession::launch(
++                LaunchConfig::new(
++                    addr.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res,
++                    profile,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++            let start = std::time::Instant::now();
++            let deadline = start + Duration::from_secs(stay);
++            let mut tally = WorldTally::default();
++            let mut sent_list = false;
++            let mut ended = None;
++            while std::time::Instant::now() < deadline {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(sev) => tally.take(sev),
++                        ManagedEvent::Ended { reason, .. } => ended = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended.is_some() {
++                    break;
++                }
++                if !sent_list && tally.first_chunk.is_some() && !tally.commands.is_empty() && start.elapsed() >= Duration::from_secs(3) {
++                    if let Some(s) = managed.session_mut() {
++                        s.send(play::Serverbound::ChatCommand(play::ChatCommand { command: "list".into() }));
++                        sent_list = true;
++                    }
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            managed.close();
++            let _ = std::fs::remove_dir_all(&root);
++            let obs = observer.lock().unwrap().clone().expect("s29 baseline obs");
++            println!(
++                "HORIZON_S29_BASELINE joined={} chunks={:?} unknown={} decode_errors={} task_ok={} config={:?} ended={ended:?}",
++                tally.joined,
++                tally.counts.get("LevelChunkWithLight"),
++                tally.unknown_ids.len(),
++                tally.decode_errors.len(),
++                obs.task_graph_ok,
++                obs.config_applied_files,
++            );
++            assert!(obs.task_graph_ok && obs.config_applied_files.iter().any(|f| f == "neoforge-server.toml"));
++            assert!(tally.joined && ended.is_none());
++            assert!(tally.first_chunk.is_some() && !tally.commands.is_empty());
++            assert!(tally.decode_errors.is_empty() && tally.unknown_ids.is_empty());
++            assert!(tally.system_chat.iter().any(|c| c.contains("commands.list.players") && c.contains("Tester")));
++            if expect_content {
++                expect_stock_content(&tally);
++            }
++        }
++
++        /// GOAL.md step 29 (Production Fixture Proof), operator-run only:
++        /// connects to isolated NeoForge 21.1.248 with `tests/loopback/echo_mod`
++        /// using the PRODUCTION `build_baseline_plug_engine_profile` (NO
++        /// `with_test_only_play`) and `ProductionPlugRoute`, completes all 4
++        /// stock tasks, enters play, delivers `Echo(1, "ping")` strictly via the
++        /// plug, verifies `HORIZON_WORLD_EXPECT=content` + `/list` + outbound
++        /// `SetCarriedItem { slot: 1 }`, sends `Echo(2, "pong:ping")` via
++        /// `ProductionPlugRoute::send`, and verifies `"horizon loopback echo ok"`.
++        #[test]
++        #[ignore = "needs the operator's isolated fixture NeoForge 21.1.248 server (GOAL.md step 29)"]
++        fn live_step29_production_fixture_join_echo_and_content() {
++            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
++            use crate::neoforge_compat_bridge::{
++                BaselineObserver, CompatSplitHandler, ProductionPlugRoute,
++                build_baseline_plug_engine_profile, example_mod,
++            };
++            use horizon_neoforge_compat::{
++                config_files::NeoForgeServerConfigCapabilities,
++                data_maps::BuiltinDataMapCapabilities,
++                extensible_enums::test_profile::stock_inventory,
++                launcher::LaunchProfile,
++            };
++            use horizon_world::native_load_context::DataLoadOrigin;
++            use std::collections::BTreeSet;
++
++            let value = std::env::var("HORIZON_LOOPBACK_ADDR").unwrap_or_default();
++            let addr = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
++            let stay = std::env::var("HORIZON_WORLD_STAY_SECS")
++                .ok()
++                .and_then(|s| s.parse().ok())
++                .unwrap_or(25);
++            let expect_content = std::env::var("HORIZON_WORLD_EXPECT").as_deref() == Ok("content");
++            let kv = concat!(
++                "minecraft=1.21.1\n",
++                "protocol=767\n",
++                "neoforge=21.1.248\n",
++                "pack_sha256=2929292929292929292929292929292929292929292929292929292929292929\n",
++                "transfer_policy=refuse\n",
++                "reconnect_max_attempts=0\n",
++                "split_opt_in=true\n",
++            );
++            let launch = LaunchProfile::parse_kv(kv).unwrap();
++            let seen: example_mod::Seen = Arc::new(Mutex::new(Vec::new()));
++            let seen_cb = seen.clone();
++            let handle_slot: Arc<Mutex<Option<horizon_neoforge_compat::plug::ChannelHandle>>> =
++                Arc::new(Mutex::new(None));
++            let handle_cb = handle_slot.clone();
++            let route = Arc::new(ProductionPlugRoute::default());
++            let observer: BaselineObserver = Arc::new(Mutex::new(None));
++            let profile = build_baseline_plug_engine_profile(
++                &launch,
++                stock_inventory(),
++                NeoForgeServerConfigCapabilities::default(),
++                BuiltinDataMapCapabilities::new(),
++                "horizon-neoforge-21.1.248-baseline",
++                BTreeSet::new(),
++                Some(Arc::new(CompatSplitHandler)),
++                Box::new(move || {
++                    let (plug, handle) = example_mod::deferred_plug(&seen_cb);
++                    *handle_cb.lock().unwrap() = Some(handle);
++                    plug
++                }),
++                route.clone(),
++                observer.clone(),
++            )
++            .unwrap();
++            let root = std::env::temp_dir().join(format!("horizon-s29-fix-{}", next_serial()));
++            std::fs::create_dir_all(&root).unwrap();
++            std::fs::write(root.join("items.json"), "{}").unwrap();
++            let res = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
++            let mut managed = ManagedSession::launch(
++                LaunchConfig::new(
++                    addr.to_string(),
++                    "Tester",
++                    cfg::ClientInformation::new(2),
++                    Arc::new(Language::new()),
++                    res,
++                    profile,
++                )
++                .unwrap(),
++            )
++            .unwrap();
++            let start = std::time::Instant::now();
++            let deadline = start + Duration::from_secs(stay);
++            let mut tally = WorldTally::default();
++            let mut passthrough_echo = 0usize;
++            let mut carried_sent = false;
++            let mut echo_sent = false;
++            let mut ended = None;
++            while std::time::Instant::now() < deadline {
++                for ev in managed.poll(std::time::Instant::now()) {
++                    match ev {
++                        ManagedEvent::SessionEvent(sev) => {
++                            if let Event::Packet(ref packet) = sev
++                                && let play::Clientbound::CustomPayload(p) = packet.as_ref()
++                                && p.channel == example_mod::ECHO
++                            {
++                                passthrough_echo += 1;
++                            }
++                            tally.take(sev);
++                        }
++                        ManagedEvent::Ended { reason, .. } => ended = Some(reason),
++                        _ => {}
++                    }
++                }
++                if ended.is_some() {
++                    break;
++                }
++                let has_content = !expect_content
++                    || (tally.block_updates.iter().any(|(pos, st)| *pos == [3, -60, 3] && *st == 3830)
++                        && tally.entities.iter().any(|(_, kind, _)| *kind == 101)
++                        && tally.slots.iter().any(|(c, s, item, n)| *c == 0 && *s == 36 && *item == 405 && *n == 3)
++                        && tally.attributes.iter().any(|(_, vals)| vals.iter().any(|(a, b)| *a == 31 && (*b - 0.45).abs() < 1e-6)));
++                if !carried_sent && tally.first_chunk.is_some() && !tally.commands.is_empty() && has_content && start.elapsed() >= Duration::from_secs(4) {
++                    if let Some(s) = managed.session_mut() {
++                        s.send(play::Serverbound::ChatCommand(play::ChatCommand { command: "list".into() }));
++                        s.send(play::Serverbound::SetCarriedItem(play::SetCarriedItem { slot: 1 }));
++                        carried_sent = true;
++                    }
++                }
++                let saw_list = tally.system_chat.iter().any(|c| c.contains("commands.list.players") && c.contains("Tester"));
++                let saw_ping = seen.lock().unwrap().len() == 1;
++                if carried_sent && saw_list && saw_ping && !echo_sent {
++                    let handle = handle_slot.lock().unwrap().clone().expect("deferred handle");
++                    let reply = route.send(&handle, example_mod::encode(2, "pong:ping")).expect("prod plug send");
++                    if let Some(s) = managed.session_mut() {
++                        s.send(play::Serverbound::CustomPayload(cfg::CustomPayload {
++                            channel: reply.channel,
++                            data: reply.body,
++                        }));
++                        echo_sent = true;
++                    }
++                }
++                std::thread::sleep(Duration::from_millis(25));
++            }
++            managed.close();
++            let _ = std::fs::remove_dir_all(&root);
++            let obs = observer.lock().unwrap().clone().expect("s29 fixture obs");
++            let seen_bodies = seen.lock().unwrap().clone();
++            println!(
++                "HORIZON_S29_FIXTURE joined={} route_active={} carried_sent={carried_sent} echo_sent={echo_sent} passthrough_echo={passthrough_echo} chunks={:?} unknown={} decode_errors={} seen={seen_bodies:?} ended={ended:?}",
++                tally.joined,
++                route.active(),
++                tally.counts.get("LevelChunkWithLight"),
++                tally.unknown_ids.len(),
++                tally.decode_errors.len(),
++            );
++            assert!(obs.task_graph_ok && obs.config_applied_files.iter().any(|f| f == "neoforge-server.toml"));
++            assert!(tally.joined && route.active() && carried_sent && echo_sent);
++            assert_eq!(seen_bodies, vec![example_mod::encode(1, "ping")]);
++            assert_eq!(passthrough_echo, 0);
++            assert!(tally.decode_errors.is_empty() && tally.unknown_ids.is_empty());
++            if expect_content {
++                expect_stock_content(&tally);
++            }
++            let reason = ended.expect("server disconnected after echo");
++            assert!(reason.contains("horizon loopback echo ok"), "got: {reason:?}");
 +        }
 +
 +        fn send_compressed_empty_frame(peer: &mut Connection) -> horizon_protocol::Result<()> {

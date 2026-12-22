@@ -23,8 +23,8 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, message):
             report.validate(self.data)
 
-    def test_baseline_valid_and_ninety_four_percent(self):
-        self.assertEqual(report.score(report.validate(self.data)), 94)
+    def test_baseline_valid_and_ninety_six_percent(self):
+        self.assertEqual(report.score(report.validate(self.data)), 96)
 
     def test_non_object_metadata_root_refuses(self):
         for value in (None, [], 'metadata'):
@@ -59,7 +59,7 @@ class ReportTests(unittest.TestCase):
         for status in ('blocked', 'in_progress', 'not_started'):
             changed = copy.deepcopy(tasks)
             changed['owner']['status'] = status
-            self.assertEqual(report.score(changed), 90)
+            self.assertEqual(report.score(changed), 92)
 
     def test_weights_must_total_one_hundred(self):
         self.task('pins')['weight'] += 1
@@ -126,11 +126,11 @@ class ReportTests(unittest.TestCase):
         self.rejects('invalid dependencies')
 
     def test_cycle_refuses(self):
-        self.task('finish-proof')['depends_on'] = ['adapter-api']
+        self.task('adapter-api')['depends_on'] = ['scope-review']
         self.rejects('dependency cycle')
 
     def test_complete_cannot_depend_on_incomplete(self):
-        self.task('engine-build')['depends_on'] = ['finish-proof']
+        self.task('engine-build')['depends_on'] = ['adapter-api']
         self.rejects('incomplete prerequisite')
 
     def test_required_gate_cannot_disappear(self):
@@ -152,10 +152,10 @@ class ReportTests(unittest.TestCase):
     def test_report_is_deterministic_and_contains_no_ready_claim(self):
         first = report.render(self.data)
         self.assertEqual(first, report.render(self.data))
-        self.assertIn('94% (94/100 points)', first)
+        self.assertIn('96% (96/100 points)', first)
         self.assertIn('mod rewrites: NO', first)
         self.assertIn('CANNOT JOIN', first)
-        self.assertIn('both finish refusals remain', first)
+        self.assertIn('PROVEN 21.1.248 GATE', first)
         self.assertEqual(first, report.REPORT.read_text())
 
     def test_invalid_json_cli_fails_without_rewriting(self):

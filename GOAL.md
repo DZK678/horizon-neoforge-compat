@@ -3,8 +3,8 @@
 Read this before `NEXT_AGENT.md`, `AGENTS.md`, `README.md`, or `docs/HANDOFF.md`.
 Where those disagree with this file, this file wins. Older checkpoints are
 history. This file changes the goal only. It does not make the client able to
-join, and it awards no tracker points. **94/100. CANNOT JOIN.** Steps 12–28
-are done. Step 29 (`finish-proof`, Server, Alone) is next.
+join, and it awards no tracker points. **96/100.** Steps 12–29 are done
+(proven 21.1.248 production finish gate verified). Step 30 (rewrite readiness) is next.
 
 ## What to build
 
@@ -46,8 +46,8 @@ Step 13 (Java split) is done. Fabric payloads through Sinytra
 and Simple Voice Chat's UDP voice path are outside this plug. Defer only
 custom `IConfigurationTask` handlers.
 
-94/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
-Steps 1–6 and 8–28 do not mean the rest is close. Do not add another no-point
+96/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
+Steps 1–6 and 8–29 do not mean the rest is close. Do not add another no-point
 owner regression, timer, or opted-out codec unless it is the current step.
 
 **Server rule.** A step marked **No server** is unit tests, a scripted peer,
@@ -135,9 +135,12 @@ other. Steps 9–12, 18, and 19 are done; the next **Alone** connection step is 
     **Server.** Timeout, malformed, unsupported/mismatch, mid-write failure,
     and clean reconnect (with `network-compression-threshold=256` and TCP
     compression×encryption matrix) passed on isolated 21.1.248. Do not redo it.
-29. **`finish-proof` (2).** **Server. Strong. Alone.** After 27 and 28.
-    Only here may the remaining production finish refusal be removed, then
-    rerun 26–28 on that exact source. Still 21.1.248 only.
+29. **`finish-proof` (2).** Done (`docs/validation-finish-proof-live.md`).
+    **Server.** Replaced unconditional finish refusal with proven 4-task +
+    `evaluate_task_graph` + `with_verified_play_gate()` gating (bare
+    `Loader::finish_configuration()` and unverified profiles still refuse),
+    promoted `PlugRoute` / `ProductionPlugRoute`, and reran stock production,
+    fixture production, and all 5 lifecycle proofs on isolated 21.1.248. Do not redo it.
 30. **Rewrite readiness (4).** **No server. Weak ok** to draft the docs from
     the retained logs. **Strong** must accept the readiness sentence. Do not
     start another world if those logs exist. 100/100 does not rewrite mods.

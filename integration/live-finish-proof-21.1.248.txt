@@ -1,0 +1,102 @@
+# Isolated live validation — Step 29 (`finish-proof`, GOAL.md Step 29)
+# Scope: Minecraft 1.21.1 / Java protocol 767 / NeoForge 21.1.248 / FML 4.0.43 ONLY
+# Base commit SHA: e232a57 (Step 28 live-lifecycle on feat/step29-finish-proof)
+# Horizon pin: ae632edf48f6cae3ba52a5c81523ec712488c9cc
+# Toolchain: rustc 1.97.0 (2d8144b78 2026-07-07), Temurin OpenJDK 21.0.13.1+2-LTS
+# Server: isolated NeoForge 21.1.248 (127.0.0.1:25565, offline-mode, network-compression-threshold=256, fresh flat world)
+# Fixture mod (fixture run only): tests/loopback/echo_mod (horizon-loopback-echo-0.0.0.jar, sha256 d7f4bb8a558c1a8ee1ea2c47ac66702e530eb95851689e60b93ddebab00aa2dc)
+# EULA: accepted only inside the isolated server directory (never committed)
+# Gating: proven 4-task + evaluate_task_graph + with_verified_play_gate() gate active; bare Loader::finish_configuration() and unverified Profile::neoforge still refuse unconditionally.
+# Date: 2026-12-21 UTC
+
+=== CORE & PATCH CHECKS ===
+tests/task_order.rs -> ok. 33 passed; 0 failed (default and --features test-profile)
+integration/check.py -> PASS: exact restoration after reverse application (19/19 structural checks)
+
+=== SELECTED ENGINE SUITES ===
+neoforge_compat_bridge::tests:: -> ok. 41 passed; 0 failed; 0 ignored; 0 measured; 4726 filtered out; finished in 0.69s
+early_configuration -> ok. 17 passed; 0 failed; 0 ignored; 0 measured; 4750 filtered out; finished in 0.01s
+ordered_owner_tests -> ok. 74 passed; 0 failed; 14 ignored; 0 measured; 4679 filtered out; finished in 38.38s
+launcher_runtime_tests -> ok. 7 passed; 0 failed; 0 ignored; 0 measured; 4760 filtered out; finished in 0.77s
+
+=== TCP COMPRESSION x ENCRYPTION MATRIX ===
+owner_split_both_directions_over_tcp_compression_encryption_matrix -> ok (0.11s)
+owner_batch_tcp_completion_compression_encryption_matrix -> ok (0.01s)
+owner_play_split_both_directions_cross_tcp_compression_encryption_matrix -> ok (0.06s)
+outbound_actual_preparation_split_tcp_compression_encryption_and_reassembly -> ok (0.01s)
+
+=== STOCK RUN (mods/ empty, network-compression-threshold=256) ===
+stock_server_ready_after=8s
+=== live_step29_production_baseline_join_and_content ===
+running 1 test
+HORIZON_S29_BASELINE joined=true chunks=Some(9) unknown=0 decode_errors=0 task_ok=true config=["neoforge-server.toml"] ended=None
+test net::ordered_owner_tests::test_only_play::tests::live_step29_production_baseline_join_and_content ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4766 filtered out; finished in 10.01s
+
+=== live_lifecycle_task_timeout_against_real_server ===
+running 1 test
+HORIZON_LC_TIMEOUT elapsed_ms=1153 joined=false reconnecting=false ended=Some("configuration/idle: configuration_task_timeout")
+HORIZON_LC_TIMEOUT_RECOVERY joined=true decode_errors=0 obs=BaselineObservation { epoch: 1, negotiated_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_feature_flags"], completed_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_feature_flags"], skipped_optional_tasks: ["neoforge:sync_registries", "neoforge:common_version", "neoforge:common_register"], config_applied_files: ["neoforge-server.toml"], negotiated_data_maps: [], task_graph_ok: true, error: None }
+test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_task_timeout_against_real_server ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4766 filtered out; finished in 1.29s
+
+=== live_lifecycle_malformed_payload_against_real_server ===
+running 1 test
+HORIZON_LC_MALFORMED joined=false reconnecting=false ended=Some("configuration/neoforge:extensible_enum_data: \"compatibility_payload_rejected\"") obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: [], completed_tasks: [], skipped_optional_tasks: [], config_applied_files: [], negotiated_data_maps: [], task_graph_ok: false, error: Some("NeoForge compatibility milestone: State(\"configuration task before modded setup\")") })
+test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_malformed_payload_against_real_server ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4766 filtered out; finished in 0.14s
+
+=== live_lifecycle_unsupported_and_mismatch_against_real_server ===
+running 1 test
+HORIZON_LC_ENUM_MISMATCH joined=false reconnecting=false ended=Some("configuration/neoforge:extensible_enum_data: \"compatibility_payload_rejected\"") obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: [], completed_tasks: [], skipped_optional_tasks: [], config_applied_files: [], negotiated_data_maps: [], task_graph_ok: false, error: Some("NeoForge compatibility milestone: Invalid(\"extensible enum inventory mismatch\")") })
+HORIZON_LC_UNSUPPORTED_CHANNEL joined=false reconnecting=false ended=Some("configuration/neoforge:modded_network_setup_failed: \"compatibility_payload_rejected\"")
+test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_unsupported_and_mismatch_against_real_server ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4766 filtered out; finished in 0.10s
+
+=== live_lifecycle_mid_write_failure_against_real_server ===
+running 1 test
+HORIZON_LC_MIDWRITE joined=true saw_chunk=true triggered_drop=true ended=Some("closed connection transport")
+test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_mid_write_failure_against_real_server ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4766 filtered out; finished in 0.26s
+
+=== live_lifecycle_clean_reconnect_with_compression_against_real_server ===
+running 1 test
+HORIZON_LC_RECONNECT epoch1=1 joined=true chunks=Some(9) unknown=0 decode_errors=0 task_ok=true
+HORIZON_LC_RECONNECT epoch2=2 serial=3 joined=true chunks=Some(9) unknown=0 decode_errors=0 task_ok=true
+test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_clean_reconnect_with_compression_against_real_server ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4766 filtered out; finished in 0.26s
+
+=== STOCK TEARDOWN ===
+java_after=0
+listeners_after=
+mods_after=0
+
+=== FIXTURE RUN (horizon-loopback-echo-0.0.0.jar, network-compression-threshold=256) ===
+echo_sha=d7f4bb8a558c1a8ee1ea2c47ac66702e530eb95851689e60b93ddebab00aa2dc
+mods_in_srv=1
+fixture_server_ready_after=8s
+=== live_step29_production_fixture_join_echo_and_content ===
+running 1 test
+HORIZON_S29_FIXTURE joined=true route_active=true carried_sent=true echo_sent=true passthrough_echo=0 chunks=Some(9) unknown=0 decode_errors=0 seen=[[1, 112, 105, 110, 103]] ended=Some("horizon loopback echo ok")
+test net::ordered_owner_tests::test_only_play::tests::live_step29_production_fixture_join_echo_and_content ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4766 filtered out; finished in 4.07s
+
+=== FIXTURE SERVER LOG EXCERPT ===
+[21Dec2026 17:14:28.016] [main/INFO] [cpw.mods.modlauncher.Launcher/MODLAUNCHER]: ModLauncher running: args [--launchTarget, forgeserver, --fml.neoForgeVersion, 21.1.248, --fml.fmlVersion, 4.0.43, --fml.mcVersion, 1.21.1, --fml.neoFormVersion, 20240808.144430, nogui]
+[21Dec2026 17:14:28.018] [main/INFO] [cpw.mods.modlauncher.Launcher/MODLAUNCHER]: ModLauncher 11.0.5+main.901c6ea8 starting: java version 21.0.13.1 by Eclipse Adoptium; OS Linux arch amd64 version 6.1.190+
+		NeoForge 21.1.248 (neoforge)
+[21Dec2026 17:14:31.910] [modloading-worker-0/INFO] [net.neoforged.neoforge.common.NeoForgeMod/NEOFORGE-MOD]: NeoForge mod loading, version 21.1.248, for MC 1.21.1
+[21Dec2026 17:14:33.383] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Starting minecraft server version 1.21.1
+[21Dec2026 17:14:33.959] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (0.451s)! For help, type "help"
+[21Dec2026 17:14:34.535] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Tester joined the game
+[21Dec2026 17:14:34.543] [Server thread/INFO] [example_mod/]: HORIZON_LOOPBACK_ECHO sent counter=1 text=ping
+[21Dec2026 17:14:38.335] [Server thread/INFO] [example_mod/]: HORIZON_LOOPBACK_ECHO ok counter=2 text=pong:ping
+[21Dec2026 17:14:38.380] [Server thread/INFO] [net.minecraft.server.network.ServerGamePacketListenerImpl/]: Tester lost connection: horizon loopback echo ok
+[21Dec2026 17:14:38.380] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Tester left the game
+[21Dec2026 17:14:38.395] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Stopping the server
+[21Dec2026 17:14:38.430] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Stopping server
+
+=== FIXTURE TEARDOWN ===
+java_after=0
+listeners_after=
+mods_after=1

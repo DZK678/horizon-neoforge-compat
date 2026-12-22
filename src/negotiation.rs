@@ -258,6 +258,18 @@ impl Negotiation {
         };
         self.poison(result)
     }
+    /// Production transition `Configuring` -> `Play`, callable only by
+    /// `ConfigurationTaskRunner` after all 4 baseline stock host modules are
+    /// installed and the full task graph has been verified (`GOAL.md` Step 29).
+    pub(crate) fn commit_play(&mut self) -> Result<()> {
+        let result = if self.state == State::Configuring {
+            self.state = State::Play;
+            Ok(())
+        } else {
+            Err(Error::State("finish outside configuration"))
+        };
+        self.poison(result)
+    }
     /// Terminal failure discards active capabilities; the host must disconnect.
     pub fn fail(&mut self) {
         self.accepted.clear();
