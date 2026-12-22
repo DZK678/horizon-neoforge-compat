@@ -1,6 +1,8 @@
-//! Bounded loader negotiation infrastructure, NOT a joining client or loadable mod.
+//! Bounded NeoForge 21.1.248 (MC 1.21.1 / protocol 767) compatibility infrastructure
+//! and reusable mod-adapter contract (`GOAL.md` Steps 1–30).
 //! All byte slices are payload bodies (no channel, packet ID, compression or framing).
 #![forbid(unsafe_code)]
+pub mod adapter;
 pub mod blocks;
 pub mod codec;
 pub mod component;
@@ -60,8 +62,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Exact source-audited baseline only; not a claim of end-to-end interoperability.
-/// No wildcard allowlist for auto-updated 21.1.x servers.
+/// Exact source-audited baseline only; no wildcard allowlist for auto-updated 21.1.x servers.
 pub fn check_baseline(minecraft: &str, protocol: i32, loader: &str) -> Result<()> {
     if (minecraft, protocol, loader) == (MINECRAFT, PROTOCOL, NEOFORGE) {
         Ok(())

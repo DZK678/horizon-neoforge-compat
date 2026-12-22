@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "rubric_version": 1,
-  "updated": "2026-12-21",
+  "updated": "2026-12-22",
   "baseline": {
     "minecraft": "1.21.1",
     "protocol": 767,
@@ -1068,9 +1068,22 @@
           "id": "adapter-api",
           "title": "Stable reusable adapter contract",
           "weight": 1,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Document and exercise a stable extension API with per-connection state, negotiated sends/replies, configuration AND play routing, lifecycle/reset hooks, async completion barriers, budgets, diagnostics and exact supported/rejected content/version constraints.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "src/adapter.rs",
+              "checkpoint_sha": "17f244f2953855f9926aba1868ed3faaafeeef82"
+            },
+            {
+              "path": "tests/adapter_api.rs",
+              "checkpoint_sha": "17f244f2953855f9926aba1868ed3faaafeeef82"
+            },
+            {
+              "path": "docs/ADAPTER_API.md",
+              "checkpoint_sha": "17f244f2953855f9926aba1868ed3faaafeeef82"
+            }
+          ],
           "depends_on": [
             "finish-proof"
           ]
@@ -1079,9 +1092,22 @@
           "id": "fixture-example",
           "title": "Minimal reusable extension example",
           "weight": 1,
-          "status": "blocked",
+          "status": "complete",
           "acceptance": "Publish a tested minimal fixture/example showing a real handler/content extension without claiming any real mod rewritten.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "examples/minimal_adapter.rs",
+              "checkpoint_sha": "17f244f2953855f9926aba1868ed3faaafeeef82"
+            },
+            {
+              "path": "tests/fixture_example.rs",
+              "checkpoint_sha": "17f244f2953855f9926aba1868ed3faaafeeef82"
+            },
+            {
+              "path": "docs/FIXTURE_EXAMPLE.md",
+              "checkpoint_sha": "17f244f2953855f9926aba1868ed3faaafeeef82"
+            }
+          ],
           "depends_on": [
             "fixture-join",
             "adapter-api"
@@ -1091,9 +1117,14 @@
           "id": "release-repro",
           "title": "Reproducible installation and diagnostics",
           "weight": 1,
-          "status": "not_started",
+          "status": "complete",
           "acceptance": "Document installation/build/profile selection, isolated test procedure, failure triage and tested release SHA; no user credentials/game assets.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/RELEASE_REPRO.md",
+              "checkpoint_sha": "17f244f2953855f9926aba1868ed3faaafeeef82"
+            }
+          ],
           "depends_on": [
             "finish-proof",
             "launcher"
@@ -1103,9 +1134,14 @@
           "id": "scope-review",
           "title": "Final support/license and rewrite handoff review",
           "weight": 1,
-          "status": "blocked",
+          "status": "complete",
           "acceptance": "Review all acceptance evidence, supported baseline and exclusions; record explicit readiness to start separate mod projects with per-mod source/license/version review. No universal 70-mod claim.",
-          "evidence": [],
+          "evidence": [
+            {
+              "path": "docs/SCOPE_AND_READINESS_REVIEW.md",
+              "checkpoint_sha": "17f244f2953855f9926aba1868ed3faaafeeef82"
+            }
+          ],
           "depends_on": [
             "adapter-api",
             "fixture-example",
