@@ -1073,15 +1073,15 @@
           "evidence": [
             {
               "path": "src/adapter.rs",
-              "checkpoint_sha": "8784dc8a7826c018f29d755b5fdd949193230e2c"
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
             },
             {
               "path": "tests/adapter_api.rs",
-              "checkpoint_sha": "8784dc8a7826c018f29d755b5fdd949193230e2c"
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
             },
             {
               "path": "docs/ADAPTER_API.md",
-              "checkpoint_sha": "8784dc8a7826c018f29d755b5fdd949193230e2c"
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
             }
           ],
           "depends_on": [
@@ -1097,15 +1097,15 @@
           "evidence": [
             {
               "path": "examples/minimal_adapter.rs",
-              "checkpoint_sha": "8784dc8a7826c018f29d755b5fdd949193230e2c"
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
             },
             {
               "path": "tests/fixture_example.rs",
-              "checkpoint_sha": "8784dc8a7826c018f29d755b5fdd949193230e2c"
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
             },
             {
               "path": "docs/FIXTURE_EXAMPLE.md",
-              "checkpoint_sha": "8784dc8a7826c018f29d755b5fdd949193230e2c"
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
             }
           ],
           "depends_on": [
@@ -1122,7 +1122,7 @@
           "evidence": [
             {
               "path": "docs/RELEASE_REPRO.md",
-              "checkpoint_sha": "8784dc8a7826c018f29d755b5fdd949193230e2c"
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
             }
           ],
           "depends_on": [
@@ -1139,7 +1139,7 @@
           "evidence": [
             {
               "path": "docs/SCOPE_AND_READINESS_REVIEW.md",
-              "checkpoint_sha": "8784dc8a7826c018f29d755b5fdd949193230e2c"
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
             }
           ],
           "depends_on": [
