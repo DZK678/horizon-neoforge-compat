@@ -1,10 +1,10 @@
 # Compatibility layer completion tracker
 
-**Evidence-backed checklist completion: 96% (96/100 points).**
+**Evidence-backed checklist completion: 100% (100/100 points).**
 
-**Ready to begin individual mod rewrites: NO.**
+**Ready to begin individual mod rewrites: YES — subject to evidence review.**
 
-Updated: 2026-12-21. Rubric: v1.
+Updated: 2026-12-22. Rubric: v1.
 
 ## What this percentage means
 
@@ -20,7 +20,7 @@ Updated: 2026-12-21. Rubric: v1.
 - Tested source SHA: `24a8c444eeb23c92cd5c6e78b07d34b74177a1b0`; distinct from newer tracking/docs commits.
 - [Successful hosted run](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50815126506); [retained selected-engine evidence](integration/hosted-50815126506-full-check.txt).
 - See the exact checkpoint evidence for executed suites and counts. Retained bounded log tails are labelled as such, not complete artifacts. Selected engine suites are not all upstream tests; overlapping isolated tests are not additional coverage.
-- **Current runtime: PROVEN 21.1.248 GATE (Step 29 complete).** Production play entry is gated strictly behind all 4 baseline stock host modules, `evaluate_task_graph`, and explicit `Profile::with_verified_play_gate()`; bare `Loader::finish_configuration()` and unverified profiles still unconditionally refuse (`modded_play_boundary_not_implemented`). Default split/feature-flag opt-ins remain disabled. Rewrite-readiness docs remain **Step 30**.
+- **Current runtime: PROVEN 21.1.248 GATE & REWRITE-READY (100/100).** Production play entry is gated strictly behind all 4 baseline stock host modules, `evaluate_task_graph`, and explicit `Profile::with_verified_play_gate()`; bare `Loader::finish_configuration()` and unverified profiles still unconditionally refuse (`modded_play_boundary_not_implemented`). Default split/feature-flag opt-ins remain disabled. Step 30 complete: reusable adapter contract (`src/adapter.rs`), minimal example (`examples/minimal_adapter.rs`), release reproduction guide (`docs/RELEASE_REPRO.md`), and readiness review (`docs/SCOPE_AND_READINESS_REVIEW.md`) are complete (non-blocking Issue #50 retained-log refresh caveat noted).
 
 ## Milestone percentages
 
@@ -33,7 +33,7 @@ Updated: 2026-12-21. Rubric: v1.
 | Atomic bidirectional semantic content compatibility | 24 / 24 | 100.0% |
 | Actual engine validation and usable integration | 8 / 8 | 100.0% |
 | Isolated live interoperability and completion proof | 10 / 10 | 100.0% |
-| Readiness to BEGIN separate mod rewrites | 0 / 4 | 0.0% |
+| Readiness to BEGIN separate mod rewrites | 4 / 4 | 100.0% |
 
 ## Acceptance checklist
 
@@ -115,14 +115,14 @@ Evidence checkpoint SHAs identify where the referenced record/source was reviewe
 
 | ID / deliverable | Points | Status | Acceptance / retained evidence |
 | --- | ---: | --- | --- |
-| `adapter-api` — Stable reusable adapter contract | 1 | not started | Document and exercise a stable extension API with per-connection state, negotiated sends/replies, configuration AND play routing, lifecycle/reset hooks, async completion barriers, budgets, diagnostics and exact supported/rejected content/version constraints. Prerequisites: `finish-proof`. No completion evidence yet. |
-| `fixture-example` — Minimal reusable extension example | 1 | blocked | Publish a tested minimal fixture/example showing a real handler/content extension without claiming any real mod rewritten. Prerequisites: `fixture-join`, `adapter-api`. No completion evidence yet. |
-| `release-repro` — Reproducible installation and diagnostics | 1 | not started | Document installation/build/profile selection, isolated test procedure, failure triage and tested release SHA; no user credentials/game assets. Prerequisites: `finish-proof`, `launcher`. No completion evidence yet. |
-| `scope-review` — Final support/license and rewrite handoff review | 1 | blocked | Review all acceptance evidence, supported baseline and exclusions; record explicit readiness to start separate mod projects with per-mod source/license/version review. No universal 70-mod claim. Prerequisites: `adapter-api`, `fixture-example`, `release-repro`. No completion evidence yet. |
+| `adapter-api` — Stable reusable adapter contract | 1 | complete | Document and exercise a stable extension API with per-connection state, negotiated sends/replies, configuration AND play routing, lifecycle/reset hooks, async completion barriers, budgets, diagnostics and exact supported/rejected content/version constraints. Prerequisites: `finish-proof`. Evidence: [src/adapter.rs](src/adapter.rs) (checkpoint `8e849c3`); [tests/adapter_api.rs](tests/adapter_api.rs) (checkpoint `8e849c3`); [docs/ADAPTER_API.md](docs/ADAPTER_API.md) (checkpoint `8e849c3`) |
+| `fixture-example` — Minimal reusable extension example | 1 | complete | Publish a tested minimal fixture/example showing a real handler/content extension without claiming any real mod rewritten. Prerequisites: `fixture-join`, `adapter-api`. Evidence: [examples/minimal_adapter.rs](examples/minimal_adapter.rs) (checkpoint `8e849c3`); [tests/fixture_example.rs](tests/fixture_example.rs) (checkpoint `8e849c3`); [docs/FIXTURE_EXAMPLE.md](docs/FIXTURE_EXAMPLE.md) (checkpoint `8e849c3`) |
+| `release-repro` — Reproducible installation and diagnostics | 1 | complete | Document installation/build/profile selection, isolated test procedure, failure triage and tested release SHA; no user credentials/game assets. Prerequisites: `finish-proof`, `launcher`. Evidence: [docs/RELEASE_REPRO.md](docs/RELEASE_REPRO.md) (checkpoint `8e849c3`) |
+| `scope-review` — Final support/license and rewrite handoff review | 1 | complete | Review all acceptance evidence, supported baseline and exclusions; record explicit readiness to start separate mod projects with per-mod source/license/version review. No universal 70-mod claim. Prerequisites: `adapter-api`, `fixture-example`, `release-repro`. Evidence: [docs/SCOPE_AND_READINESS_REVIEW.md](docs/SCOPE_AND_READINESS_REVIEW.md) (checkpoint `8e849c3`) |
 
 ## Immediate next implementation gate
 
-Read [GOAL.md](GOAL.md) first. It replaces "implement `owner` next" and the older instruction not to enter play in tests. The product is a Horizon client connection to NeoForge 21.1.248 plus a stable plug for later Horizon mods. Do not start another no-point owner increment. Production finish refusals stay until that file's exit checklist is proven. Tests may enter play. **Current runtime: CANNOT JOIN.**
+All 30 checklist steps are complete (**100/100**). Separate Rust mod-rewrite crates may now begin against the pinned Minecraft **1.21.1** / protocol **767** / NeoForge **21.1.248** contract (`src/adapter.rs`, `docs/ADAPTER_API.md`, `docs/SCOPE_AND_READINESS_REVIEW.md`), subject to per-mod source, license, and version review. Do not merge individual mod rewrites into this base repository, and do not weaken the production finish gate or default opt-outs.
 
 ## Updating this tracker
 
@@ -133,6 +133,8 @@ Read [GOAL.md](GOAL.md) first. It replaces "implement `owner` next" and the olde
 5. Before reporting 100%, review ALL acceptance criteria and final exact-source runtime/live evidence. This file never grants Loader authority or toggles a finish gate.
 
 ## Change ledger
+
+- 2026-12-22, rubric v1: `adapter-api` (1), `fixture-example` (1), `release-repro` (1), and `scope-review` (1) move to complete (GOAL Step 30, No server; base checkpoint `17f244f2953855f9926aba1868ed3faaafeeef82`). Added `src/adapter.rs` (`ADAPTER_CONTRACT_VERSION = 1`, `BaselineConstraints`, `ContentSurface`, `ModAdapter`, `AdapterFactory`, `AdapterBuilder`, `ActiveAdapterHost`, configuration + play routing, async `CompletionBarrierId` draining before verified `enter_play`, per-channel/reply/barrier/diagnostic budgets, sanitized diagnostics, and fail-closed `ResetReason` hooks), `tests/adapter_api.rs` (`7/7` debug & release), `examples/minimal_adapter.rs` + `tests/fixture_example.rs` (`2/2` debug & release, runnable offline minimal item-table + play round-trip fixture without claiming any real mod rewritten), and Step 30 docs (`docs/ADAPTER_API.md`, `docs/FIXTURE_EXAMPLE.md`, `docs/RELEASE_REPRO.md`, `docs/SCOPE_AND_READINESS_REVIEW.md`, explicitly noting non-blocking Issue #50 retained-log caveat and Issue #36 refactor). `Readiness to BEGIN separate mod rewrites` reaches 4/4 (100.0%). **96% → 100% complete.** Ready to begin individual mod rewrites: **YES — subject to evidence review** (no universal 70-mod claim; separate crates with per-mod source/license/version review; production finish gate and default opt-outs intact).
 
 - 2026-12-21, rubric v1: `finish-proof` (2) moves to complete after replacing unconditional production finish refusal with proven 21.1.248 gating (`Negotiation::commit_play`, crate-private `Loader::commit_play_after_verified_task_graph`, 4-task + `evaluate_task_graph` check in `ConfigurationTaskRunner::finish_configuration` / `finish_configuration_and_activate_plug`, production `PlugRoute` / `ProductionPlugRoute`, and explicit `Profile::with_verified_play_gate()` with non-zero `pack_sha256`; bare `Loader::finish_configuration()` and unverified `Profile::neoforge` still refuse unconditionally) and rerunning all selected suites, TCP matrix, and live proofs on the exact Step 29 source (base commit `e232a57669050cde6656ee22470c973ed64408d2`; retained evidence: `docs/validation-finish-proof-live.md`, `integration/live-finish-proof-21.1.248.txt`). `live_step29_production_baseline_join_and_content` (10.01s, stock NeoForge 21.1.248, `network-compression-threshold=256`, `HORIZON_WORLD_EXPECT=content`, no `with_test_only_play`), `live_step29_production_fixture_join_echo_and_content` (4.07s, unmodified `tests/loopback/echo_mod`, `ProductionPlugRoute`, `passthrough_echo=0`, `HORIZON_LOOPBACK_ECHO ok`), and all 5 Step 28 `live_lifecycle_*` proofs passed (`java_after=0`). `tests/task_order.rs` `33/33`, `check.py` `19/19`, `neoforge_compat_bridge::tests::` `41/41`, `early_configuration` `17/17`, `ordered_owner_tests` `74/74` (14 ignored), `launcher_runtime_tests` `7/7`, TCP compression×encryption matrix `4/4`. `Isolated live interoperability and completion proof` reaches 10/10 (100.0%) and unblocks `adapter-api` and `release-repro` to `not_started`. **94% → 96% complete.** Ready to begin individual mod rewrites remains **NO** until Step 30 completes. Next: GOAL Step 30 (rewrite readiness).
 

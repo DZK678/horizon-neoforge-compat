@@ -23,8 +23,8 @@ class ReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, message):
             report.validate(self.data)
 
-    def test_baseline_valid_and_ninety_six_percent(self):
-        self.assertEqual(report.score(report.validate(self.data)), 96)
+    def test_baseline_valid_and_one_hundred_percent(self):
+        self.assertEqual(report.score(report.validate(self.data)), 100)
 
     def test_non_object_metadata_root_refuses(self):
         for value in (None, [], 'metadata'):
@@ -59,7 +59,7 @@ class ReportTests(unittest.TestCase):
         for status in ('blocked', 'in_progress', 'not_started'):
             changed = copy.deepcopy(tasks)
             changed['owner']['status'] = status
-            self.assertEqual(report.score(changed), 92)
+            self.assertEqual(report.score(changed), 96)
 
     def test_weights_must_total_one_hundred(self):
         self.task('pins')['weight'] += 1
@@ -130,7 +130,7 @@ class ReportTests(unittest.TestCase):
         self.rejects('dependency cycle')
 
     def test_complete_cannot_depend_on_incomplete(self):
-        self.task('engine-build')['depends_on'] = ['adapter-api']
+        self.task('adapter-api')['status'] = 'not_started'
         self.rejects('incomplete prerequisite')
 
     def test_required_gate_cannot_disappear(self):
@@ -149,12 +149,11 @@ class ReportTests(unittest.TestCase):
         self.data['last_engine_validation']['run_url'] = 'https://example.invalid/run/1'
         self.rejects('run URL')
 
-    def test_report_is_deterministic_and_contains_no_ready_claim(self):
+    def test_report_is_deterministic_and_reflects_readiness(self):
         first = report.render(self.data)
         self.assertEqual(first, report.render(self.data))
-        self.assertIn('96% (96/100 points)', first)
-        self.assertIn('mod rewrites: NO', first)
-        self.assertIn('CANNOT JOIN', first)
+        self.assertIn('100% (100/100 points)', first)
+        self.assertIn('mod rewrites: YES — subject to evidence review', first)
         self.assertIn('PROVEN 21.1.248 GATE', first)
         self.assertEqual(first, report.REPORT.read_text())
 
@@ -214,6 +213,21 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(run.returncode, 1)
             self.assertIn('stale COMPATIBILITY_PROGRESS.md', run.stderr)
             self.assertEqual(output.read_text(), 'stale')
+
+
+    def test_downgraded_scope_review_suppresses_rewrite_ready_runtime_bullet(self):
+        data = copy.deepcopy(self.data)
+        for section in data['sections']:
+            for task in section['tasks']:
+                if task['id'] == 'scope-review':
+                    task['status'] = 'in_progress'
+        rendered = report.render(data, report.ROOT)
+        header_and_checkpoint = rendered.split('## Change ledger')[0]
+        self.assertIn('99% (99/100 points)', header_and_checkpoint)
+        self.assertIn('Ready to begin individual mod rewrites: NO.', header_and_checkpoint)
+        self.assertIn('PROVEN 21.1.248 GATE — NOT REWRITE-READY (99/100)', header_and_checkpoint)
+        self.assertNotIn('PROVEN 21.1.248 GATE & REWRITE-READY', header_and_checkpoint)
+        self.assertNotIn('Step 30 complete:', header_and_checkpoint)
 
 
 if __name__ == '__main__':

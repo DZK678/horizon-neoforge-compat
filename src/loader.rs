@@ -13,11 +13,16 @@ use crate::{
     Error, Result,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_LOADER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_EPOCH_MESSAGES: usize = 8_192;
 const MAX_EPOCH_BODY_BYTES: usize = 4 * 1_048_576;
 
 pub struct Loader {
+    instance_id: u64,
+    verified_production_play: bool,
     negotiation: Negotiation,
     offers: Vec<Offer>,
     failed: bool,
@@ -44,6 +49,8 @@ impl Loader {
     ) -> Result<Self> {
         check_baseline(minecraft, protocol, loader)?;
         Ok(Self {
+            instance_id: NEXT_LOADER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            verified_production_play: false,
             negotiation: Negotiation::new(registrations)?,
             offers: Vec::new(),
             failed: false,
@@ -328,6 +335,42 @@ impl Loader {
     pub(crate) fn poison(&mut self) {
         self.failed = true;
         self.fail_epoch();
+    }
+    /// Charge one adapter-routed configuration payload against the same epoch
+    /// message and byte limits enforced by [`Loader::receive`]. Fails closed
+    /// and poisons the epoch on any violation.
+    pub(crate) fn admit_adapter_configuration_traffic(&mut self, body_len: usize) -> Result<()> {
+        if self.failed {
+            return Err(Error::State("loader epoch failed"));
+        }
+        self.failed = true;
+        let result = (|| {
+            if self.negotiation.state() != State::Configuring {
+                return Err(Error::State(
+                    "adapter configuration outside Configuring state",
+                ));
+            }
+            if body_len > codec::MAX_BODY {
+                return Err(Error::Limit("body"));
+            }
+            self.messages = self
+                .messages
+                .checked_add(1)
+                .filter(|n| *n <= MAX_EPOCH_MESSAGES)
+                .ok_or(Error::Limit("epoch messages"))?;
+            self.bytes = self
+                .bytes
+                .checked_add(body_len)
+                .filter(|n| *n <= MAX_EPOCH_BODY_BYTES)
+                .ok_or(Error::Limit("epoch bytes"))?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            self.failed = false;
+        } else {
+            self.fail_epoch();
+        }
+        result
     }
     /// Whole payload body only. Every error is terminal. Outputs are a validated
     /// bounded batch; the host must disconnect if any queued send subsequently fails.
@@ -620,10 +663,17 @@ impl Loader {
         let result = self.negotiation.commit_play();
         if result.is_ok() {
             self.failed = false;
+            self.verified_production_play = true;
         } else {
             self.fail_epoch();
         }
         result
+    }
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+    pub(crate) fn is_verified_production_play(&self) -> bool {
+        self.verified_production_play
     }
     #[cfg(feature = "test-profile")]
     pub(crate) fn finish_test_profile_after_task_graph(&mut self) -> Result<()> {
@@ -644,6 +694,7 @@ impl Loader {
     }
     pub fn close(&mut self) {
         self.failed = true;
+        self.verified_production_play = false;
         self.setup_failure = None;
         if let Some(mut task) = self.feature_flags.take() {
             task.close();

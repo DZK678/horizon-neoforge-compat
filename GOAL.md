@@ -3,8 +3,8 @@
 Read this before `NEXT_AGENT.md`, `AGENTS.md`, `README.md`, or `docs/HANDOFF.md`.
 Where those disagree with this file, this file wins. Older checkpoints are
 history. This file changes the goal only. It does not make the client able to
-join, and it awards no tracker points. **96/100.** Steps 12–29 are done
-(proven 21.1.248 production finish gate verified). Step 30 (rewrite readiness) is next.
+join, and it awards no tracker points. **100/100.** Steps 1–30 are done
+(proven 21.1.248 production finish gate verified and rewrite-readiness docs/API complete).
 
 ## What to build
 
@@ -46,8 +46,8 @@ Step 13 (Java split) is done. Fabric payloads through Sinytra
 and Simple Voice Chat's UDP voice path are outside this plug. Defer only
 custom `IConfigurationTask` handlers.
 
-96/100 is the tracker in `COMPATIBILITY_PROGRESS.md`, not "one step left".
-Steps 1–6 and 8–29 do not mean the rest is close. Do not add another no-point
+100/100 is the tracker in `COMPATIBILITY_PROGRESS.md` for readiness to begin
+separate mod rewrites, not a universal 70-mod compatibility claim. Do not add another no-point
 owner regression, timer, or opted-out codec unless it is the current step.
 
 **Server rule.** A step marked **No server** is unit tests, a scripted peer,
@@ -141,9 +141,12 @@ other. Steps 9–12, 18, and 19 are done; the next **Alone** connection step is 
     `Loader::finish_configuration()` and unverified profiles still refuse),
     promoted `PlugRoute` / `ProductionPlugRoute`, and reran stock production,
     fixture production, and all 5 lifecycle proofs on isolated 21.1.248. Do not redo it.
-30. **Rewrite readiness (4).** **No server. Weak ok** to draft the docs from
-    the retained logs. **Strong** must accept the readiness sentence. Do not
-    start another world if those logs exist. 100/100 does not rewrite mods.
+30. **Rewrite readiness (4).** Done (`src/adapter.rs`, `tests/adapter_api.rs`,
+    `examples/minimal_adapter.rs`, `tests/fixture_example.rs`, `docs/ADAPTER_API.md`,
+    `docs/FIXTURE_EXAMPLE.md`, `docs/RELEASE_REPRO.md`,
+    `docs/SCOPE_AND_READINESS_REVIEW.md`). **No server.** 100/100 marks readiness
+    to begin separate mod-rewrite crates with per-mod source/license/version review;
+    it does not rewrite mods.
 
 ## Exit checklist
 
