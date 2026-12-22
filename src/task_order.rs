@@ -1026,14 +1026,14 @@ impl ConfigurationTaskRunner {
 
     /// Production configuration finish gate (`GOAL.md` Step 29).
     ///
-    /// Transitions the loader into [`State::Play`] ONLY when:
+    /// Transitions the loader into `State::Play` ONLY when:
     /// 1. The runner is still active (not `Closed` or `Failed`);
     /// 2. All 4 baseline stock host modules are installed (`config_files`,
     ///    `data_maps`, `extensible_enums`, `feature_flags`);
     /// 3. [`Self::evaluate_task_graph`] passes (deadlines, task order, atomic
     ///    config commit, data-map negotiation, enum match, feature-flag match,
     ///    and any required tasks); and
-    /// 4. [`Loader::commit_play_after_verified_task_graph`] succeeds.
+    /// 4. `Loader::commit_play_after_verified_task_graph` succeeds.
     ///
     /// Any unmet condition fails closed and poisons/revokes the epoch.
     /// Bare [`Loader::finish_configuration`] remains an unconditional refusal.

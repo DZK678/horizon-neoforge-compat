@@ -334,6 +334,9 @@ impl PlugRoute for ProductionPlugRoute {
             Err(_) => Err(Failure("plug_payload_refused")),
         }
     }
+    fn clear(&self) {
+        ProductionPlugRoute::clear(self);
+    }
 }
 
 /// Test-module alias for [`ProductionPlugRoute`].
@@ -1610,6 +1613,9 @@ impl Bridge for BaselineStockBridge {
         }
     }
     fn reset(&mut self) {
+        // A committed epoch's plug lives on the route until play disconnects
+        // (`ExplicitConnection::drop`) or the next epoch's `create`; any
+        // uncommitted activation is dropped here.
         self.activated = None;
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(RunnerCmd::Close);
@@ -1653,7 +1659,9 @@ fn apply_launch_settings(mut profile: Profile, launch: &LaunchProfile, split_han
 
 /// Convert a validated [`LaunchProfile`] and caller-supplied stock host
 /// configuration into a production engine [`Profile`] backed by
-/// [`BaselineStockFactory`]. Both production finish refusals remain intact.
+/// [`BaselineStockFactory`] and the Step 29 verified play gate
+/// (`with_verified_play_gate`, requiring all 4 stock configuration tasks to
+/// complete cleanly before entering play).
 #[allow(clippy::too_many_arguments)]
 pub fn build_baseline_engine_profile(
     launch: &LaunchProfile,
@@ -1679,9 +1687,9 @@ pub fn build_baseline_engine_profile(
 }
 
 /// Same production [`BaselineStockFactory`] profile as
-/// [`build_baseline_engine_profile`], additionally offering caller-supplied
-/// play/mod `extra_registrations` in the NeoForge query. Both production finish
-/// refusals remain strictly intact (no `with_test_only_play`).
+/// [`build_baseline_engine_profile`] (with the Step 29 verified play gate),
+/// additionally offering caller-supplied play/mod `extra_registrations` in the
+/// NeoForge query.
 #[allow(clippy::too_many_arguments)]
 pub fn build_baseline_engine_profile_with_registrations(
     launch: &LaunchProfile,

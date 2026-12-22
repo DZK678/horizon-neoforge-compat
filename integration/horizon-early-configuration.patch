@@ -1391,7 +1391,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  fn deliver(send: &ingress::Producer<Event>, lang: &Language, event: Event) -> Result<(), Reason> {
      send.send_waiting(event)
          .map_err(|refused| refusal(refused, lang))
-@@ -1737,7 +2800,9 @@
+@@ -1737,7 +2818,9 @@
  }
 
  /// The configuration phase: registries, tags and known packs until the
@@ -1402,7 +1402,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  fn configure(
      reader: &mut ConnReader,
      writer: &Arc<Mutex<Option<QueuedWriter>>>,
-@@ -1750,18 +2815,153 @@
+@@ -1750,18 +2833,153 @@
      // The connection's first configuration, not a reconfiguration from play.
      initial: bool,
  ) -> Result<Dynamic, Reason> {
@@ -1560,7 +1560,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              None => Err(Reason::plain("Disconnected")),
          }
      };
-@@ -1793,19 +2993,179 @@
+@@ -1793,19 +3011,179 @@
      };
      // With only engine declarations the client waits for the server's query, so a vanilla
      // server is sent nothing new.
@@ -1747,7 +1747,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              cfg::Clientbound::CustomPayload(p) if p.channel == crate::build_mismatch::CHANNEL => {
                  server_build = crate::build_mismatch::decode(&p.data);
              }
-@@ -1939,12 +3299,54 @@
+@@ -1939,12 +3317,54 @@
                  }))?
              }
              cfg::Clientbound::StoreCookie(p) => {
@@ -1803,7 +1803,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  let _ = send.send(Event::Transfer {
                      host: p.host,
                      port: p.port,
-@@ -1953,6 +3355,20 @@
+@@ -1953,6 +3373,21 @@
              }
              cfg::Clientbound::Disconnect(d) => return Err(Reason::tag(&d.reason, lang)),
              cfg::Clientbound::FinishConfiguration(_) => {
@@ -1817,14 +1817,15 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +                    if let Some(explicit) = explicit {
 +                        explicit.set_play_split_grant(owner.play_split_grant());
 +                    }
-+                    // Only a unit-test build with a test-only-play profile gets
-+                    // here (GOAL.md step 3): it continues into the vanilla finish
-+                    // and the actual play route below.
++                    // Only a verified-baseline profile (GOAL.md step 29) or a
++                    // unit-test test-only-play profile (step 3) gets here: it
++                    // continues into the vanilla finish and the actual play route
++                    // below.
 +                }
                  // A Horizon server that never sent on horizon:payloads predates the
                  // negotiation: play on with nothing negotiated, as on a vanilla server.
                  // Only on the first configuration: a server that goes silent when it
-@@ -1994,7 +3410,36 @@
+@@ -1994,7 +3429,36 @@
                          Ok(())
                      })
                      .map_err(Reason::plain)?;
@@ -1861,7 +1862,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              }
              _ => {}
          }
-@@ -3504,6 +4949,9 @@
+@@ -3504,6 +4968,9 @@
                  recorder: Arc::new(Mutex::new(None)),
                  serial: next_serial(),
                  reached: Arc::default(),
@@ -1871,7 +1872,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              };
              let started = std::time::Instant::now();
              if explicit_disconnect {
-@@ -3918,6 +5366,9 @@
+@@ -3918,6 +5385,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1881,7 +1882,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
          };
          let mut server = Connection::local(server);
          let payload = |size| {
-@@ -3963,6 +5414,9 @@
+@@ -3963,6 +5433,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1891,7 +1892,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
          };
          let (thread_writer, thread_configuring, thread_recorder) = (
              session.writer.clone(),
-@@ -4266,6 +5720,9 @@
+@@ -4266,6 +5739,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1905,7 +1906,7 @@ diff --git a/crates/horizon-client/src/net/early_configuration.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/early_configuration.rs
-@@ -0,0 +1,1082 @@
+@@ -0,0 +1,1084 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine-owned, explicitly selected configuration endpoint. No global registration,
 +//! Horizon negotiation, play delivery, or implicit permission from channel lists.
@@ -2143,22 +2144,22 @@ new file mode 100644
 +    }
 +    /// Must check negotiation, required handlers, tasks, and atomically applied maps.
 +    fn finish(&mut self) -> Result<()>;
-+    /// Unit-test builds ONLY (GOAL.md steps 4-5): the engine accepted this
-+    /// epoch's successful [`Bridge::finish`] and continues into play. Called
-+    /// at most once, only on a test-only-play profile; a latched finish never
-+    /// calls it, so nothing a bridge activates here outlives a refusal.
++    /// GOAL.md steps 4-5 & 29: the engine accepted this epoch's successful
++    /// [`Bridge::finish`] and continues into play (either via the Step 29
++    /// verified play gate or `#[cfg(test)]` test-only play). Called at most
++    /// once; a latched finish never calls it, so nothing a bridge activates
++    /// here outlives a refusal.
 +    fn play_committed(&mut self) {}
 +    /// Discard all epoch state, including staged maps/work. Called on EVERY exit.
 +    fn reset(&mut self);
 +}
 +
-+/// GOAL.md steps 4-5, unit-test builds ONLY: the play route for channels a
-+/// later Horizon mod registered through the compatibility crate's plug
++/// GOAL.md steps 4-5 & 29: the play route for channels a later Horizon mod
++/// registered through the compatibility crate's plug
 +/// (`horizon_neoforge_compat::plug`). The engine asks [`PlugRoute::owns`]
 +/// before its own play payload routing; only an owned channel reaches
 +/// [`PlugRoute::deliver`], and an owned channel never reaches Horizon's
-+/// generic application routing or the passthrough `Event::Packet`. Absent in
-+/// every shipped build, like the play continuation it depends on.
++/// generic application routing or the passthrough `Event::Packet`.
 +pub trait PlugRoute: Send + Sync {
 +    /// Whether `channel` is one of the active plug epoch's registrations,
 +    /// negotiated or not. False when no plug epoch is active.
@@ -2167,6 +2168,8 @@ new file mode 100644
 +    /// registered handler. Ok: serverbound bodies to send now, in order. Err
 +    /// (not negotiated, refused body, handler failure): the connection ends.
 +    fn deliver(&self, channel: &str, body: &[u8]) -> Result<Vec<Reply>>;
++    /// Revoke any active epoch plug when the connection disconnects or closes.
++    fn clear(&self) {}
 +}
 +
 +/// Server-relative direction of a negotiated `neoforge:split` channel grant.
@@ -2751,9 +2754,6 @@ new file mode 100644
 +        self.test_play = true;
 +        self
 +    }
-+    /// Unit-test builds ONLY (GOAL.md steps 4-5): route play payloads on the
-+    /// plug's channels to `route`. Meaningful only with
-+    /// [`Profile::with_test_only_play`]; it grants no channel by itself.
 +    /// GOAL.md step 29: enable the production play gate ONLY for the exact
 +    /// pinned baseline (`1.21.1` / `767` / `21.1.248`) with a non-zero pack
 +    /// hash. Still requires `self.bridge.finish()` to verify all 4 stock
@@ -2765,6 +2765,8 @@ new file mode 100644
 +        self.verified_play_gate = true;
 +        Ok(self)
 +    }
++    /// GOAL.md steps 4-5 & 29: route play payloads on the plug's channels to
++    /// `route` once play is committed. Grants no channel by itself.
 +    pub fn with_plug_route(mut self, route: Arc<dyn PlugRoute>) -> Self {
 +        self.plug_route = Some(route);
 +        self
@@ -2958,9 +2960,10 @@ new file mode 100644
 +            return Err(Failure("pending_host_work"));
 +        }
 +        self.bridge.finish()?;
-+        // GOAL.md step 3: compiled only into unit-test builds, and only for a
-+        // profile that opted in. The epoch stays poisoned: nothing more is
-+        // received on it, and Drop still resets the bridge.
++        // GOAL.md steps 3 & 29: continue into play only when the profile opted
++        // into the verified play gate (production baseline) or `#[cfg(test)]`
++        // test-only play. The epoch stays poisoned: nothing more is received on
++        // it, and Drop still resets the bridge.
 +        if self.profile.verified_play_gate {
 +            self.bridge.play_committed();
 +            return Ok(());
@@ -3805,7 +3808,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner.rs b/crates/horizon-cli
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner.rs
-@@ -0,0 +1,1088 @@
+@@ -0,0 +1,1096 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Partial ordered early-configuration owner, not a connection-wide actor.
 +//!
@@ -4894,11 +4897,19 @@ new file mode 100644
 +        self.charge(bodies.len(), bytes)
 +    }
 +}
++
++impl Drop for ExplicitConnection<'_> {
++    fn drop(&mut self) {
++        if let Some(route) = self.profile.plug_route() {
++            route.clear();
++        }
++    }
++}
 diff --git a/crates/horizon-client/src/net/ordered_owner_tests.rs b/crates/horizon-client/src/net/ordered_owner_tests.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,10888 @@
+@@ -0,0 +1,10966 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -10810,7 +10821,7 @@ new file mode 100644
 +            // The registered channel never became a passthrough event; the
 +            // other mod's payload did, and never reached example_mod.
 +            assert_eq!(passthrough(&events), vec![OTHER.to_owned()]);
-+            assert!(route.active());
++            assert!(!route.active(), "plug route cleared on disconnect");
 +        }
 +
 +        #[test]
@@ -10988,7 +10999,7 @@ new file mode 100644
 +            let reason = result.unwrap_or_else(|error| panic!("{}", error.text));
 +            assert!(reason.text.contains(LOOPBACK_OK), "{}", reason.text);
 +            assert_eq!(*seen.lock().unwrap(), vec![example_mod::encode(1, "ping")]);
-+            assert!(route.active());
++            assert!(!route.active(), "plug route cleared on disconnect");
 +        }
 +
 +        #[test]
@@ -11522,13 +11533,14 @@ new file mode 100644
 +        fn live_baseline_production_configuration_and_finish_refusal() {
 +            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
 +            use crate::neoforge_compat_bridge::{
-+                BaselineObserver, CompatSplitHandler, build_baseline_engine_profile,
++                BaselineObserver, BaselineStockFactory, CompatSplitHandler,
 +            };
 +            use horizon_neoforge_compat::{
 +                config_files::NeoForgeServerConfigCapabilities,
 +                data_maps::BuiltinDataMapCapabilities,
 +                extensible_enums::test_profile::stock_inventory,
 +                launcher::LaunchProfile,
++                negotiation::Direction,
 +            };
 +            use horizon_world::native_load_context::DataLoadOrigin;
 +            use std::collections::BTreeSet;
@@ -11546,17 +11558,38 @@ new file mode 100644
 +            );
 +            let launch = LaunchProfile::parse_kv(kv).unwrap();
 +            let observer: BaselineObserver = Arc::new(Mutex::new(None));
-+            let profile = build_baseline_engine_profile(
-+                &launch,
-+                stock_inventory(),
-+                NeoForgeServerConfigCapabilities::default(),
-+                BuiltinDataMapCapabilities::new(),
-+                "horizon-neoforge-21.1.248-baseline",
-+                BTreeSet::new(),
-+                Some(Arc::new(CompatSplitHandler)),
-+                observer.clone(),
++            // Deliberately unverified profile (no `with_verified_play_gate()`):
++            // proves unverified profiles still refuse finish with the safety latch.
++            let profile = Profile::neoforge(
++                launch.minecraft(),
++                launch.protocol(),
++                launch.loader(),
++                launch.pack_sha256(),
++                launch.adapters().iter().map(|id| id.to_string()).collect(),
++                Arc::new(BaselineStockFactory::new(
++                    launch.pack_sha256(),
++                    stock_inventory(),
++                    NeoForgeServerConfigCapabilities::default(),
++                    BuiltinDataMapCapabilities::new(),
++                    "horizon-neoforge-21.1.248-baseline",
++                    launch.deadlines(),
++                    BTreeSet::new(),
++                    (Some(Direction::Bidirectional), Some(Direction::Bidirectional)),
++                    observer.clone(),
++                )),
 +            )
-+            .unwrap();
++            .unwrap()
++            .with_configuration_limits(
++                16_384,
++                64 * 1_048_576,
++                Duration::from_millis(launch.deadlines().epoch_lifetime_ms),
++            )
++            .unwrap()
++            .with_task_timeout(Duration::from_millis(launch.deadlines().task_timeout_ms))
++            .unwrap()
++            .with_reconnect_max_attempts(launch.reconnect_policy().max_attempts)
++            .unwrap()
++            .with_split_handler(Arc::new(CompatSplitHandler));
 +
 +            let root = std::env::temp_dir().join(format!("horizon-baseline-prod-{}", next_serial()));
 +            std::fs::create_dir_all(&root).unwrap();
@@ -11605,8 +11638,8 @@ new file mode 100644
 +            assert!(!saw_reconnecting, "production finish refusal must NOT auto-reconnect");
 +            let reason = ended_reason.expect("production finish refusal ended session");
 +            assert!(
-+                reason.contains("compatibility_tasks_or_content_incomplete"),
-+                "expected production finish refusal, got: {reason:?}"
++                reason.contains("modded_play_boundary_not_implemented"),
++                "expected unverified play-gate refusal, got: {reason:?}"
 +            );
 +        }
 +
@@ -11789,14 +11822,14 @@ new file mode 100644
 +        fn live_fixture_production_configuration_and_finish_refusal() {
 +            use crate::net::launcher_runtime::{LaunchConfig, ManagedEvent, ManagedSession};
 +            use crate::neoforge_compat_bridge::{
-+                BaselineObserver, CompatSplitHandler,
-+                build_baseline_engine_profile_with_registrations, example_mod,
++                BaselineObserver, BaselineStockFactory, CompatSplitHandler, example_mod,
 +            };
 +            use horizon_neoforge_compat::{
 +                config_files::NeoForgeServerConfigCapabilities,
 +                data_maps::BuiltinDataMapCapabilities,
 +                extensible_enums::test_profile::stock_inventory,
 +                launcher::LaunchProfile,
++                negotiation::Direction,
 +            };
 +            use horizon_world::native_load_context::DataLoadOrigin;
 +            use std::collections::BTreeSet;
@@ -11815,18 +11848,41 @@ new file mode 100644
 +            let launch = LaunchProfile::parse_kv(kv).unwrap();
 +            let seen: example_mod::Seen = Arc::new(Mutex::new(Vec::new()));
 +            let observer: BaselineObserver = Arc::new(Mutex::new(None));
-+            let profile = build_baseline_engine_profile_with_registrations(
-+                &launch,
-+                stock_inventory(),
-+                NeoForgeServerConfigCapabilities::default(),
-+                BuiltinDataMapCapabilities::new(),
-+                "horizon-neoforge-21.1.248-baseline",
-+                BTreeSet::new(),
-+                example_mod::plug(&seen).registrations(),
-+                Some(Arc::new(CompatSplitHandler)),
-+                observer.clone(),
++            // Deliberately unverified profile (no `with_verified_play_gate()`):
++            // proves unverified profiles still refuse finish with the safety latch.
++            let profile = Profile::neoforge(
++                launch.minecraft(),
++                launch.protocol(),
++                launch.loader(),
++                launch.pack_sha256(),
++                launch.adapters().iter().map(|id| id.to_string()).collect(),
++                Arc::new(
++                    BaselineStockFactory::new(
++                        launch.pack_sha256(),
++                        stock_inventory(),
++                        NeoForgeServerConfigCapabilities::default(),
++                        BuiltinDataMapCapabilities::new(),
++                        "horizon-neoforge-21.1.248-baseline",
++                        launch.deadlines(),
++                        BTreeSet::new(),
++                        (Some(Direction::Bidirectional), Some(Direction::Bidirectional)),
++                        observer.clone(),
++                    )
++                    .with_extra_registrations(example_mod::plug(&seen).registrations()),
++                ),
 +            )
-+            .unwrap();
++            .unwrap()
++            .with_configuration_limits(
++                16_384,
++                64 * 1_048_576,
++                Duration::from_millis(launch.deadlines().epoch_lifetime_ms),
++            )
++            .unwrap()
++            .with_task_timeout(Duration::from_millis(launch.deadlines().task_timeout_ms))
++            .unwrap()
++            .with_reconnect_max_attempts(launch.reconnect_policy().max_attempts)
++            .unwrap()
++            .with_split_handler(Arc::new(CompatSplitHandler));
 +
 +            let root = std::env::temp_dir().join(format!("horizon-fixture-prod-{}", next_serial()));
 +            std::fs::create_dir_all(&root).unwrap();
@@ -11879,8 +11935,8 @@ new file mode 100644
 +            assert!(!saw_reconnecting, "production finish refusal must NOT auto-reconnect");
 +            let reason = ended_reason.expect("production finish refusal ended session");
 +            assert!(
-+                reason.contains("compatibility_tasks_or_content_incomplete"),
-+                "expected production finish refusal, got: {reason:?}"
++                reason.contains("modded_play_boundary_not_implemented"),
++                "expected unverified play-gate refusal, got: {reason:?}"
 +            );
 +        }
 +
@@ -11945,10 +12001,14 @@ new file mode 100644
 +            let mut managed = ManagedSession::launch(cfg).unwrap();
 +            let deadline = std::time::Instant::now() + Duration::from_secs(30);
 +            let mut joined = false;
++            let mut route_was_active = false;
 +            let mut passthrough_echo_packets = 0usize;
 +            let mut decode_errors = Vec::new();
 +            let mut ended_reason = None;
 +            while std::time::Instant::now() < deadline {
++                if route.active() {
++                    route_was_active = true;
++                }
 +                for ev in managed.poll(std::time::Instant::now()) {
 +                    match ev {
 +                        ManagedEvent::SessionEvent(Event::Joined { .. }) => joined = true,
@@ -11975,7 +12035,7 @@ new file mode 100644
 +            let obs = observer.lock().unwrap().clone();
 +            let seen_bodies = seen.lock().unwrap().clone();
 +            println!(
-+                "HORIZON_FIXTURE_ECHO joined={joined} route_active={} passthrough_echo={passthrough_echo_packets} decode_errors={} seen={seen_bodies:?} ended={ended_reason:?}",
++                "HORIZON_FIXTURE_ECHO joined={joined} route_was_active={route_was_active} route_active_after_close={} passthrough_echo={passthrough_echo_packets} decode_errors={} seen={seen_bodies:?} ended={ended_reason:?}",
 +                route.active(),
 +                decode_errors.len()
 +            );
@@ -11987,7 +12047,8 @@ new file mode 100644
 +                "neoforge-server.toml applied: {obs:?}"
 +            );
 +            assert!(joined, "Joined published");
-+            assert!(route.active(), "plug route activated on play commit");
++            assert!(route_was_active, "plug route activated on play commit");
++            assert!(!route.active(), "plug route cleared after close/disconnect");
 +            assert_eq!(seen_bodies, vec![example_mod::encode(1, "ping")]);
 +            assert_eq!(passthrough_echo_packets, 0, "mod payload must never pass through");
 +            assert!(decode_errors.is_empty(), "decode errors: {decode_errors:?}");
@@ -12359,8 +12420,24 @@ new file mode 100644
 +                            injected = true;
 +                            break;
 +                        }
-+                        let saw_setup = frame.windows(b"neoforge:network".len()).any(|w| w == b"neoforge:network");
-+                        if saw_setup {
++                        // Skip `minecraft:register` (which lists all channels before
++                        // modded setup completes) and inject only after the real
++                        // `neoforge:network` setup payload or a subsequent stock
++                        // configuration task payload has been forwarded.
++                        let is_register = frame
++                            .windows(b"minecraft:register".len())
++                            .any(|w| w == b"minecraft:register");
++                        let saw_post_setup = !is_register
++                            && (frame
++                                .windows(b"neoforge:network".len())
++                                .any(|w| w == b"neoforge:network")
++                                || frame
++                                    .windows(b"neoforge:config_file".len())
++                                    .any(|w| w == b"neoforge:config_file")
++                                || frame
++                                    .windows(b"neoforge:known_registry_data_maps".len())
++                                    .any(|w| w == b"neoforge:known_registry_data_maps"));
++                        if saw_post_setup {
 +                            let body = build_cfg_custom_payload_body("neoforge:extensible_enum_data", &[0x80]);
 +                            // Protocol 767 clientbound configuration custom_payload wire id = 0x01.
 +                            let _ = write_compressed_under_threshold_frame(&mut c_w, 0x01, &body);
@@ -12650,7 +12727,12 @@ new file mode 100644
 +            assert!(!saw_joined, "malformed payload must not enter play");
 +            assert!(!saw_reconnecting, "malformed payload must not auto-reconnect");
 +            let obs = obs.expect("malformed payload observation recorded");
-+            assert!(!obs.task_graph_ok && obs.error.is_some());
++            assert!(!obs.task_graph_ok);
++            let err = obs.error.as_deref().expect("malformed payload error recorded");
++            assert!(
++                !err.contains("before modded setup"),
++                "malformed payload must fail wire decoding after setup, got: {err}"
++            );
 +            let reason = ended.expect("malformed payload ended session");
 +            assert!(
 +                reason.contains("compatibility_payload_rejected"),
@@ -12678,7 +12760,7 @@ new file mode 100644
 +                negotiation::{Direction, Registration},
 +            };
 +            use horizon_world::native_load_context::DataLoadOrigin;
-+            use std::collections::{BTreeMap, BTreeSet};
++            use std::collections::BTreeSet;
 +
 +            fn refuse_dummy(_: &[u8]) -> horizon_neoforge_compat::Result<()> {
 +                Err(horizon_neoforge_compat::Error::State("unused"))
@@ -12842,6 +12924,7 @@ new file mode 100644
 +            let upstream = loopback_addr(&value).unwrap_or_else(|error| panic!("{error}"));
 +            let drop_now = Arc::new(std::sync::atomic::AtomicBool::new(false));
 +            let (proxy_addr, proxy_handle) = spawn_drop_proxy(upstream, drop_now.clone());
++            let mut proxy_handle = Some(proxy_handle);
 +
 +            let kv = concat!(
 +                "minecraft=1.21.1\n",
@@ -12895,8 +12978,6 @@ new file mode 100644
 +                    }
 +                }
 +                if joined && saw_chunk && !triggered_drop {
-+                    drop_now.store(true, std::sync::atomic::Ordering::Relaxed);
-+                    let _ = proxy_handle.join();
 +                    if let Some(s) = managed.session_mut() {
 +                        s.send(play::Serverbound::ChatCommand(play::ChatCommand {
 +                            command: "list".into(),
@@ -12905,6 +12986,7 @@ new file mode 100644
 +                            slot: 1,
 +                        }));
 +                    }
++                    drop_now.store(true, std::sync::atomic::Ordering::Relaxed);
 +                    triggered_drop = true;
 +                    break;
 +                }
@@ -12929,6 +13011,9 @@ new file mode 100644
 +            }
 +            managed.close();
 +            drop_now.store(true, std::sync::atomic::Ordering::Relaxed);
++            if let Some(handle) = proxy_handle.take() {
++                let _ = handle.join();
++            }
 +            let _ = std::fs::remove_dir_all(&root);
 +            println!("HORIZON_LC_MIDWRITE joined={joined} saw_chunk={saw_chunk} triggered_drop={triggered_drop} ended={ended:?}");
 +            assert!(joined && saw_chunk && triggered_drop);
@@ -13252,11 +13337,15 @@ new file mode 100644
 +            let start = std::time::Instant::now();
 +            let deadline = start + Duration::from_secs(stay);
 +            let mut tally = WorldTally::default();
++            let mut route_was_active = false;
 +            let mut passthrough_echo = 0usize;
 +            let mut carried_sent = false;
 +            let mut echo_sent = false;
 +            let mut ended = None;
 +            while std::time::Instant::now() < deadline {
++                if route.active() {
++                    route_was_active = true;
++                }
 +                for ev in managed.poll(std::time::Instant::now()) {
 +                    match ev {
 +                        ManagedEvent::SessionEvent(sev) => {
@@ -13307,7 +13396,7 @@ new file mode 100644
 +            let obs = observer.lock().unwrap().clone().expect("s29 fixture obs");
 +            let seen_bodies = seen.lock().unwrap().clone();
 +            println!(
-+                "HORIZON_S29_FIXTURE joined={} route_active={} carried_sent={carried_sent} echo_sent={echo_sent} passthrough_echo={passthrough_echo} chunks={:?} unknown={} decode_errors={} seen={seen_bodies:?} ended={ended:?}",
++                "HORIZON_S29_FIXTURE joined={} route_was_active={route_was_active} route_active_after_close={} carried_sent={carried_sent} echo_sent={echo_sent} passthrough_echo={passthrough_echo} chunks={:?} unknown={} decode_errors={} seen={seen_bodies:?} ended={ended:?}",
 +                tally.joined,
 +                route.active(),
 +                tally.counts.get("LevelChunkWithLight"),
@@ -13315,7 +13404,7 @@ new file mode 100644
 +                tally.decode_errors.len(),
 +            );
 +            assert!(obs.task_graph_ok && obs.config_applied_files.iter().any(|f| f == "neoforge-server.toml"));
-+            assert!(tally.joined && route.active() && carried_sent && echo_sent);
++            assert!(tally.joined && route_was_active && !route.active() && carried_sent && echo_sent);
 +            assert_eq!(seen_bodies, vec![example_mod::encode(1, "ping")]);
 +            assert_eq!(passthrough_echo, 0);
 +            assert!(tally.decode_errors.is_empty() && tally.unknown_ids.is_empty());

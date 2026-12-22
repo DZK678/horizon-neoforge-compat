@@ -393,12 +393,15 @@ def main():
                 self.assertLess(play.index('p.channel == crate::lod_net::CHANNEL'), play.index(arm))
                 self.assertEqual(net.count('plug_route()'), 2)
                 for needle in ['pub trait PlugRoute: Send + Sync {',
+                               'fn clear(&self) {}',
                                'plug_route: Option<Arc<dyn PlugRoute>>,',
                                'plug_route: None,',
                                'pub fn with_plug_route(',
                                'pub fn plug_route(&self)',
                                'fn play_committed(&mut self) {}']:
                     self.assertIn(needle, early)
+                self.assertIn("impl Drop for ExplicitConnection<'_>", owner_src)
+                self.assertIn('route.clear();', owner_src)
                 self.assertEqual(early.count('plug_route'), 6)
                 self.assertEqual(early.count('play_committed'), 3)
                 finish = early[early.index('pub(crate) fn finish(&mut self) -> Result<()> {'):]
