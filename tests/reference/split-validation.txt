@@ -1,0 +1,16 @@
+Executed Java/Rust split differential run against release binary, 2026-12-11.
+Rust 1.100.1, x86_64-unknown-linux-gnu. Java 21 runtime/compiler per split-results.json.
+Preparation: see prepare_split.py, docs/java-split-reference.md, split-results.json source adaptation hashes.
+Invocation from checkout:
+python3 tests/reference/differential_split.py --scratch <external-scratch> --java-home <java21-home> --rust-bin <cargo-target>/release/split-reference --report tests/reference/split-results.json
+PASS 8 upstream CompressionDecoder/determineMaxPayloadSize threshold checks
+PASS 95 SplitPacketPayload codec round-trips (Java encode -> Java & Rust decode)
+PASS 2 independent literal wire anchors in both Java and Rust encoders
+PASS 84 Rust OutboundSplitter -> Java GenericPacketSplitter cases (58 multi-part reassemblies)
+PASS 38 Java GenericPacketSplitter -> Rust Reassembler cases (26 multi-part, 24 exact part-for-part wire matches)
+PASS consecutive back-to-back split reassembly in both Java and Rust
+PASS 283 shared malformed/truncation cases rejected by both
+PASS 14 explicitly classified upstream-accepts/Rust-rejects & allocator divergences
+PASS 13 Rust OutboundSplitter threshold/protocol/limit/ID boundary refusals
+PASS 256 bounded smoke inputs: every Rust acceptance agrees (0 acceptances)
+PASS actual Java 21 / official MC 1.21.1 / source-extracted NeoForge 21.1.248 split differential suite

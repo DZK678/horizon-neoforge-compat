@@ -1,0 +1,14 @@
+{
+  "baseline": "NeoForge 21.1.248 / Minecraft 1.21.1 / protocol 767",
+  "artifact_sha256": "b4b912457549ff586873ce78b39b08af96f11a0e3a54c6b77576c6a25907083f",
+  "source_files": {
+    "net/neoforged/neoforge/network/payload/ConfigFilePayload.java": "dcd34de3decbfc2daf7aebd8fc35ef3df4526904dec4ca137950aa71794c41a1",
+    "net/neoforged/neoforge/network/configuration/SyncConfig.java": "605c3de2dc0c6843ee913a5afe3cdc9acb97bd777add08a956e9711b3b233a65",
+    "net/neoforged/neoforge/network/ConfigSync.java": "c57f5672b8c8d284a76044316648a110f83124b4579402df46211f482f76f749",
+    "net/neoforged/neoforge/network/codec/NeoForgeStreamCodecs.java": "a2de86a00f85a3be554b759c72716afdcbda5bfdd6f539b5fa81f846be46c616",
+    "net/neoforged/neoforge/network/handlers/ClientPayloadHandler.java": "6448f312aaac68c87d8b432d7f1ca11ef99e2be6d1a588cc1490e33d33cc8ac9",
+    "net/neoforged/neoforge/network/ConfigurationInitialization.java": "1a6c6c85af5e234035e003cd87d621c7dc238813d26254bd9112391658611f03",
+    "net/neoforged/neoforge/network/NetworkInitialization.java": "b321425176641f7c90864055e3895919364f2397bf0284e00b9a13909750d570",
+    "net/neoforged/neoforge/common/NeoForgeConfig.java": "e6437d1ee9eae97955b960818446b67a71fe4b8ab4f2b4bf3c7bf32077b4183a"
+  }
+}

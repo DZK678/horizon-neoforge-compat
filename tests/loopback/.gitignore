@@ -1,0 +1,8 @@
+# Nothing from a loopback server run is ever committed.
+eula.txt
+world/
+logs/
+*.log
+mods/
+libraries/
+server.properties

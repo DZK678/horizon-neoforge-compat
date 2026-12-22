@@ -1,0 +1,310 @@
+{
+  "baseline": {
+    "minecraft": "1.21.1",
+    "protocol": 767,
+    "neoforge": "21.1.248"
+  },
+  "artifacts": {
+    "sources": {
+      "url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.248/neoforge-21.1.248-sources.jar",
+      "sha256": "b4b912457549ff586873ce78b39b08af96f11a0e3a54c6b77576c6a25907083f"
+    },
+    "userdev": {
+      "url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.248/neoforge-21.1.248-userdev.jar",
+      "sha256": "9278d08154a82927391ed5257481f56d6d0fcb147822c6a79ec9b5129799e79a"
+    },
+    "universal": {
+      "url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.248/neoforge-21.1.248-universal.jar",
+      "sha256": "90a56f70425711b4e1a4b94ff0c2904ae9f6d74ca6478b3b2152ac794a07b8e5"
+    },
+    "fml_loader": {
+      "url": "https://maven.neoforged.net/releases/net/neoforged/fancymodloader/loader/4.0.43/loader-4.0.43.jar",
+      "sha256": "ba406038d0ce8242391bb23b9974648748d217b67332c0db620fcabf50edbc37"
+    }
+  },
+  "files_sha256": {
+    "net/neoforged/neoforge/common/NeoForgeMod.java": "af472a08300e110db72e3937fcb713039f015d22c5f5841cc25822c2c410afc8",
+    "net/neoforged/neoforge/common/util/flag/FeatureFlagLoader.java": "deeecdd28f13eb3e34b81f403aca1bf224e2c097abdcfbb5c0fc4e080ffb2bf5",
+    "net/neoforged/neoforge/network/ConfigSync.java": "c57f5672b8c8d284a76044316648a110f83124b4579402df46211f482f76f749",
+    "net/neoforged/neoforge/network/ConfigurationInitialization.java": "1a6c6c85af5e234035e003cd87d621c7dc238813d26254bd9112391658611f03",
+    "net/neoforged/neoforge/network/NetworkInitialization.java": "b321425176641f7c90864055e3895919364f2397bf0284e00b9a13909750d570",
+    "net/neoforged/neoforge/network/configuration/CheckExtensibleEnums.java": "40061dc46499dce92eb9aed2f94f36a075251295d29e8a7d3124f7a0d55ce559",
+    "net/neoforged/neoforge/network/configuration/CheckFeatureFlags.java": "072f2fb927488e2b473dbe070457cb4dd5bfaa315b623324c9d4598008482fdd",
+    "net/neoforged/neoforge/network/configuration/CommonRegisterTask.java": "308535d7d37c2a61d4fbd1daf7bf9722ba3321ae8c72fa78ba97be00354f6d96",
+    "net/neoforged/neoforge/network/configuration/CommonVersionTask.java": "22f7f2269b8361c9e8a8b89d72c2dbaaec100752962673543b69aa65dad56ea3",
+    "net/neoforged/neoforge/network/configuration/RegistryDataMapNegotiation.java": "63f43277e95e61edacb200cb745404ec5e5e04e3777b09458f63ef126954ee75",
+    "net/neoforged/neoforge/network/configuration/SyncConfig.java": "605c3de2dc0c6843ee913a5afe3cdc9acb97bd777add08a956e9711b3b233a65",
+    "net/neoforged/neoforge/network/configuration/SyncRegistries.java": "3474ae1804eedf820ffd66fe8d34c3ac30d6659bb983472aa7f7c3589a3f9dce",
+    "net/neoforged/neoforge/network/filters/GenericPacketSplitter.java": "550a1c005c992c60a4de3924bbfd8dea691c2e8469462cad4a1dc882599ea732",
+    "net/neoforged/neoforge/network/negotiation/NetworkComponentNegotiator.java": "c5b438a44cef98c876114ea68cd17f5c3315721897dc5fdac4592366bf1e3e36",
+    "net/neoforged/neoforge/network/registration/NetworkRegistry.java": "9bd813102262dfad3efa26436f200d34c824d0eb14f6321dec798ad2f0b35e29",
+    "net/neoforged/neoforge/registries/datamaps/builtin/NeoForgeDataMaps.java": "595f7159b113ab59de4c77b8cae524a3bc32647c3fd1c0e8b8aa3abeb49c2ec9",
+    "patches/net/minecraft/server/network/ServerConfigurationPacketListenerImpl.java.patch": "9698769f95d242d9cfcd2ec392fa13da5ea92981821b346ec4d8a233fab65263"
+  },
+  "server_channels": [
+    {
+      "phase": "configuration",
+      "id": "neoforge:config_file",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:extensible_enum_ack",
+      "version": "1",
+      "flow": "SERVERBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:extensible_enum_data",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:feature_flags",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:feature_flags_ack",
+      "version": "1",
+      "flow": "SERVERBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:frozen_registry",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:frozen_registry_sync_completed",
+      "version": "1",
+      "flow": null,
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:frozen_registry_sync_start",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:known_registry_data_maps",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:known_registry_data_maps_reply",
+      "version": "1",
+      "flow": "SERVERBOUND",
+      "optional": true
+    },
+    {
+      "phase": "configuration",
+      "id": "neoforge:split",
+      "version": "1",
+      "flow": null,
+      "optional": true
+    },
+    {
+      "phase": "play",
+      "id": "neoforge:advanced_add_entity",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "play",
+      "id": "neoforge:advanced_container_set_data",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "play",
+      "id": "neoforge:advanced_open_screen",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "play",
+      "id": "neoforge:auxiliary_light_data",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "play",
+      "id": "neoforge:custom_time_packet",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "play",
+      "id": "neoforge:registry_data_map_sync",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    },
+    {
+      "phase": "play",
+      "id": "neoforge:split",
+      "version": "1",
+      "flow": null,
+      "optional": true
+    },
+    {
+      "phase": "play",
+      "id": "neoforge:sync_attachments",
+      "version": "1",
+      "flow": "CLIENTBOUND",
+      "optional": true
+    }
+  ],
+  "builtin_payloads": [
+    "c:register",
+    "c:version",
+    "minecraft:register",
+    "minecraft:unregister",
+    "neoforge:modded_network_setup_failed",
+    "neoforge:network",
+    "neoforge:register"
+  ],
+  "task_order": [
+    {
+      "task": "vanilla:brand",
+      "gate": "always",
+      "owner": "host"
+    },
+    {
+      "task": "vanilla:update_enabled_features",
+      "gate": "always",
+      "owner": "host"
+    },
+    {
+      "task": "neoforge:sync_registries",
+      "gate": "frozen_registry_sync_start, frozen_registry and frozen_registry_sync_completed negotiated, not in-memory",
+      "owner": "loader"
+    },
+    {
+      "task": "minecraft:synchronize_registries",
+      "gate": "always",
+      "owner": "host"
+    },
+    {
+      "task": "minecraft:server_resource_pack",
+      "gate": "server resource pack configured (stock: none)",
+      "owner": "host"
+    },
+    {
+      "task": "neoforge:common_version",
+      "gate": "c:version and c:register both known when the pong(0) runs configuration",
+      "owner": "loader"
+    },
+    {
+      "task": "neoforge:common_register",
+      "gate": "same as common_version",
+      "owner": "loader"
+    },
+    {
+      "task": "neoforge:sync_config",
+      "gate": "config_file negotiated",
+      "owner": "loader"
+    },
+    {
+      "task": "neoforge:registry_data_map_negotiation",
+      "gate": "always; without known_registry_data_maps finishes unless a data map is mandatory",
+      "owner": "loader"
+    },
+    {
+      "task": "neoforge:check_extensible_enums",
+      "gate": "always for NEOFORGE connections; the send is refused by checkPacket unless extensible_enum_data is negotiated",
+      "owner": "loader"
+    },
+    {
+      "task": "neoforge:check_feature_flags",
+      "gate": "always; without feature_flags finishes unless the server has modded flags",
+      "owner": "loader"
+    },
+    {
+      "task": "minecraft:join_world",
+      "gate": "always last (vanilla text, not in the patch: unverified from pinned bytes)",
+      "owner": "host"
+    }
+  ],
+  "stock_modded_feature_flags": [],
+  "stock_mods_checked_for_feature_flags": [
+    "minecraft (FML 4.0.43 MinecraftModInfo)",
+    "neoforge (universal neoforge.mods.toml)"
+  ],
+  "stock_data_maps": [
+    {
+      "id": "neoforge:compostables",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:furnace_fuels",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:monster_room_mobs",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:oxidizables",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:parrot_imitations",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:raid_hero_gifts",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:strippables",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:vibration_frequencies",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:villager_types",
+      "mandatory_sync": false
+    },
+    {
+      "id": "neoforge:waxables",
+      "mandatory_sync": false
+    }
+  ],
+  "neoforge_registers_server_config": true,
+  "test_profile_offers": [
+    "neoforge:extensible_enum_ack",
+    "neoforge:extensible_enum_data",
+    "neoforge:feature_flags",
+    "neoforge:feature_flags_ack"
+  ],
+  "test_profile_does_not_offer": {
+    "neoforge:config_file": "no host applies NeoForge server config; SyncConfig is not registered",
+    "neoforge:frozen_registry*": "no host applies frozen registry snapshots; SyncRegistries is not added",
+    "neoforge:known_registry_data_maps*": "no host applies data maps; no stock data map is mandatory, so the task finishes",
+    "neoforge:split": "transport, owned by the Horizon companion, not a configuration task"
+  }
+}

@@ -1,0 +1,860 @@
+GitHub API bounded job-log tail; truncated=true
+Source: 60749037af53009c8fe5b6b1e8f3f40408860800
+Run: 47226488216; job: 144685491568
+
+28:36.7539905Z test more_parts_do_not_extend_deadline ... ok
+2026-12-03T23:28:36.7540594Z test new_first_cannot_silently_drop_previous_packet ... ok
+2026-12-03T23:28:36.7541045Z test orphan_middle_or_last_is_terminal ... ok
+2026-12-03T23:28:36.7579270Z test outbound_adjacent_thresholds_at_directional_content_saturation ... ok
+2026-12-03T23:28:36.7582537Z test outbound_configuration_only_and_invalid_thresholds_refuse ... ok
+2026-12-03T23:28:36.7604515Z test aggregate_byte_budget_and_no_partial_output ... ok
+2026-12-03T23:28:36.7621162Z test outbound_exact_part_limit_and_next_part_rejected_without_batch ... ok
+2026-12-03T23:28:36.7638132Z test outbound_directional_caps_include_varint_and_marker ... ok
+2026-12-03T23:28:36.7645767Z test outbound_fragmented_nonminimal_id_preserves_exact_original_encoding ... ok
+2026-12-03T23:28:36.7646517Z test outbound_invalid_ids_cannot_bypass_validation_by_requiring_fragmentation ... ok
+2026-12-03T23:28:36.7647290Z test outbound_keeps_full_five_byte_id_and_payload_bytes_without_padding ... ok
+2026-12-03T23:28:36.7648157Z test outbound_literal_array_length_varint_boundaries ... ok
+2026-12-03T23:28:36.7648656Z test outbound_literal_golden_both_directions ... ok
+2026-12-03T23:28:36.7649135Z test outbound_literal_id_spans_fragments_and_last_has_one_byte ... ok
+2026-12-03T23:28:36.7649663Z test outbound_rejects_empty_truncated_negative_and_overflow_ids_even_unsplit ... ok
+2026-12-03T23:28:36.7650779Z test inbound_irregular_growth_reaches_exact_aggregate_without_padding_or_leaks ... ok
+2026-12-03T23:28:36.7651525Z test outbound_unsplit_borrows_exact_original_including_nonminimal_id ... ok
+2026-12-03T23:28:36.7681271Z test outbound_unsplit_policy_is_not_overridden_by_directional_fragment_caps ... ok
+2026-12-03T23:28:36.7687871Z test per_part_budget ... ok
+2026-12-03T23:28:36.7688519Z test reconstructs_whole_packet_including_multibyte_id ... ok
+2026-12-03T23:28:36.7689161Z test timeout_applies_without_incoming_packet ... ok
+2026-12-03T23:28:36.7713294Z test outbound_clientbound_exact_aggregate_and_next_byte ... ok
+2026-12-03T23:28:36.7770807Z test outbound_serverbound_maximum_parts_is_stricter_than_aggregate ... ok
+2026-12-03T23:28:36.8399959Z test outbound_exhaustive_small_thresholds_lengths_and_remainders ... ok
+2026-12-03T23:28:36.8400262Z 
+2026-12-03T23:28:36.8400468Z test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+2026-12-03T23:28:36.8400798Z 
+2026-12-03T23:28:36.8409351Z      Running tests/stock_configuration.rs (/home/runner/work/_temp/compat-target/release/deps/stock_configuration-ec79f522120349f9)
+2026-12-03T23:28:36.8416428Z 
+2026-12-03T23:28:36.8416623Z running 14 tests
+2026-12-03T23:28:36.8423613Z test production_finish_is_still_refused_on_a_completed_test_profile_epoch ... ok
+2026-12-03T23:28:36.8424255Z test non_stock_servers_fail_closed_at_the_right_task ... ok
+2026-12-03T23:28:36.8424977Z test production_and_enum_only_profiles_against_the_same_stock_server ... ok
+2026-12-03T23:28:36.8425586Z test non_stock_servers_never_reach_play_on_the_test_finish ... ok
+2026-12-03T23:28:36.8426135Z test scripted_order_matches_the_recorded_server_order ... ok
+2026-12-03T23:28:36.8426722Z test stock_server_payloads_for_unoffered_tasks_are_refused_not_acknowledged ... ok
+2026-12-03T23:28:36.8427342Z test test_finish_refuses_a_setup_that_dropped_an_inventory_pair ... ok
+2026-12-03T23:28:36.8428127Z test test_finish_refuses_every_endpoint_but_the_stock_configuration_profile ... ok
+2026-12-03T23:28:36.8428754Z test test_profile_acks_both_inventory_tasks_before_the_finish_refusal ... ok
+2026-12-03T23:28:36.8429454Z test test_profile_completes_every_stock_task_up_to_join_world ... ok
+2026-12-03T23:28:36.8429910Z test test_profile_is_baseline_pinned ... ok
+2026-12-03T23:28:36.8430361Z test test_profile_enters_play_after_every_stock_task_for_both_pong_orders ... ok
+2026-12-03T23:28:36.8430850Z test test_finish_refuses_until_each_stock_task_completed ... ok
+2026-12-03T23:28:36.8431266Z test test_profile_never_offers_tasks_this_host_cannot_perform ... ok
+2026-12-03T23:28:36.8431512Z 
+2026-12-03T23:28:36.8431702Z test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-03T23:28:36.8431958Z 
+2026-12-03T23:28:36.8432104Z    Doc-tests horizon_neoforge_compat
+2026-12-03T23:28:36.8802308Z 
+2026-12-03T23:28:36.8802811Z running 0 tests
+2026-12-03T23:28:36.8802957Z 
+2026-12-03T23:28:36.8803181Z test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-03T23:28:36.8803578Z 
+2026-12-03T23:28:36.9265141Z     Checking horizon-neoforge-compat v0.1.0 (/home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat)
+2026-12-03T23:28:38.0348215Z     Finished `dev` profile [unoptimized] target(s) in 1.13s
+2026-12-03T23:28:38.0704312Z  Documenting horizon-neoforge-compat v0.1.0 (/home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat)
+2026-12-03T23:28:38.0705459Z     Checking horizon-neoforge-compat v0.1.0 (/home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat)
+2026-12-03T23:28:38.5723515Z     Finished `dev` profile [unoptimized] target(s) in 0.52s
+2026-12-03T23:28:38.5725403Z    Generated /home/runner/work/_temp/compat-target/doc/horizon_neoforge_compat/index.html and 2 other files
+2026-12-03T23:28:38.5765524Z ##[group]Run set -euo pipefail
+2026-12-03T23:28:38.5765819Z [36;1mset -euo pipefail[0m
+2026-12-03T23:28:38.5766086Z [36;1mgit init "$HORIZON_PIN"[0m
+2026-12-03T23:28:38.5766458Z [36;1mgit -C "$HORIZON_PIN" remote add origin https://github.com/rdbtCVS/horizon.git[0m
+2026-12-03T23:28:38.5766937Z [36;1mgit -C "$HORIZON_PIN" fetch --depth 1 origin ae632edf48f6cae3ba52a5c81523ec712488c9cc[0m
+2026-12-03T23:28:38.5767346Z [36;1mgit -C "$HORIZON_PIN" checkout --detach FETCH_HEAD[0m
+2026-12-03T23:28:38.5767950Z [36;1mtest "$(git -C "$HORIZON_PIN" rev-parse HEAD)" = ae632edf48f6cae3ba52a5c81523ec712488c9cc[0m
+2026-12-03T23:28:38.5768448Z [36;1mgit -C "$HORIZON_PIN" status --porcelain | tee ci-evidence/source-status.txt[0m
+2026-12-03T23:28:38.5796983Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-03T23:28:38.5797298Z env:
+2026-12-03T23:28:38.5798029Z   CARGO_TERM_COLOR: never
+2026-12-03T23:28:38.5798331Z   CARGO_INCREMENTAL: 0
+2026-12-03T23:28:38.5798665Z   CARGO_BUILD_JOBS: 2
+2026-12-03T23:28:38.5798914Z   CARGO_PROFILE_DEV_DEBUG: 0
+2026-12-03T23:28:38.5799155Z   CARGO_PROFILE_TEST_DEBUG: 0
+2026-12-03T23:28:38.5799528Z   CARGO_HOME: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../neoforge-cargo
+2026-12-03T23:28:38.5800095Z   HORIZON_PIN: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-pin
+2026-12-03T23:28:38.5800617Z   HORIZON_SCRATCH: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-full
+2026-12-03T23:28:38.5801032Z   HORIZON_TELEMETRY_URL: off
+2026-12-03T23:28:38.5801276Z   RUSTFLAGS: -C debuginfo=0
+2026-12-03T23:28:38.5801509Z ##[endgroup]
+2026-12-03T23:28:38.5862479Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-12-03T23:28:38.5863162Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-12-03T23:28:38.5863772Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-12-03T23:28:38.5864213Z hint: call:
+2026-12-03T23:28:38.5864459Z hint:
+2026-12-03T23:28:38.5864717Z hint: 	git config --global init.defaultBranch <name>
+2026-12-03T23:28:38.5865265Z hint:
+2026-12-03T23:28:38.5865559Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-12-03T23:28:38.5866176Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-12-03T23:28:38.5866499Z hint:
+2026-12-03T23:28:38.5866709Z hint: 	git branch -m <name>
+2026-12-03T23:28:38.5866947Z hint:
+2026-12-03T23:28:38.5867247Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-12-03T23:28:38.5868000Z Initialized empty Git repository in /home/runner/work/horizon-neoforge-compat/horizon-pin/.git/
+2026-12-03T23:28:45.5974324Z From https://github.com/rdbtCVS/horizon
+2026-12-03T23:28:45.5974826Z  * branch            ae632edf48f6cae3ba52a5c81523ec712488c9cc -> FETCH_HEAD
+2026-12-03T23:28:46.3521939Z HEAD is now at ae632ed Server files: the old banned-players, ops and white-list lists are converted at startup, as vanilla (#17094)
+2026-12-03T23:28:46.5816951Z ##[group]Run set -euo pipefail
+2026-12-03T23:28:46.5817586Z [36;1mset -euo pipefail[0m
+2026-12-03T23:28:46.5818110Z [36;1mpython3 integration/check.py "$HORIZON_PIN" --rustc "$(command -v rustc)" \[0m
+2026-12-03T23:28:46.5818712Z [36;1m  2>&1 | tee ci-evidence/patch.txt[0m
+2026-12-03T23:28:46.5819203Z [36;1mpython3 integration/check_bridge.py --target x86_64-unknown-linux-gnu \[0m
+2026-12-03T23:28:46.5819779Z [36;1m  2>&1 | tee ci-evidence/companion-isolated.txt[0m
+2026-12-03T23:28:46.5861312Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-03T23:28:46.5861647Z env:
+2026-12-03T23:28:46.5861858Z   CARGO_TERM_COLOR: never
+2026-12-03T23:28:46.5862125Z   CARGO_INCREMENTAL: 0
+2026-12-03T23:28:46.5862376Z   CARGO_BUILD_JOBS: 2
+2026-12-03T23:28:46.5862611Z   CARGO_PROFILE_DEV_DEBUG: 0
+2026-12-03T23:28:46.5862867Z   CARGO_PROFILE_TEST_DEBUG: 0
+2026-12-03T23:28:46.5863364Z   CARGO_HOME: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../neoforge-cargo
+2026-12-03T23:28:46.5863891Z   HORIZON_PIN: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-pin
+2026-12-03T23:28:46.5864426Z   HORIZON_SCRATCH: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-full
+2026-12-03T23:28:46.5864864Z   HORIZON_TELEMETRY_URL: off
+2026-12-03T23:28:46.5865112Z   RUSTFLAGS: -C debuginfo=0
+2026-12-03T23:28:46.5865345Z ##[endgroup]
+2026-12-03T23:28:46.6502621Z test_connection_ledger_spans_login_and_every_epoch (__main__.main.<locals>.Structure.test_connection_ledger_spans_login_and_every_epoch) ... ok
+2026-12-03T23:28:46.6504739Z test_default_reconfiguration_still_uses_original_path (__main__.main.<locals>.Structure.test_default_reconfiguration_still_uses_original_path) ... ok
+2026-12-03T23:28:46.6506587Z test_explicit_profile_survives_play_reconfiguration_and_transfer (__main__.main.<locals>.Structure.test_explicit_profile_survives_play_reconfiguration_and_transfer) ... ok
+2026-12-03T23:28:46.6509330Z test_finish_is_before_horizon_accept_and_writer_transition (__main__.main.<locals>.Structure.test_finish_is_before_horizon_accept_and_writer_transition) ... ok
+2026-12-03T23:28:46.6510364Z test_host_completion_is_epoch_owned_and_awaited (__main__.main.<locals>.Structure.test_host_completion_is_epoch_owned_and_awaited) ... ok
+2026-12-03T23:28:46.6511427Z test_idle_deadline_is_absolute_and_replaced_per_assembly (__main__.main.<locals>.Structure.test_idle_deadline_is_absolute_and_replaced_per_assembly) ... ok
+2026-12-03T23:28:46.6513089Z test_opt_in_and_offer_suppression (__main__.main.<locals>.Structure.test_opt_in_and_offer_suppression) ... ok
+2026-12-03T23:28:46.6515026Z test_outbound_split_is_negotiated_verified_and_atomic (__main__.main.<locals>.Structure.test_outbound_split_is_negotiated_verified_and_atomic) ... ok
+2026-12-03T23:28:46.6516489Z test_owner_epoch_bound_to_adapter_incarnation_before_loader_work (__main__.main.<locals>.Structure.test_owner_epoch_bound_to_adapter_incarnation_before_loader_work) ... ok
+2026-12-03T23:28:46.6519346Z test_plug_route_is_test_only_and_precedes_generic_play_routing (__main__.main.<locals>.Structure.test_plug_route_is_test_only_and_precedes_generic_play_routing) ... ok
+2026-12-03T23:28:46.6520302Z test_route_precedes_horizon_special_cases_and_generic_dispatch (__main__.main.<locals>.Structure.test_route_precedes_horizon_special_cases_and_generic_dispatch) ... ok
+2026-12-03T23:28:46.6526707Z test_split_authority_is_negotiated_and_revocable (__main__.main.<locals>.Structure.test_split_authority_is_negotiated_and_revocable) ... ok
+2026-12-03T23:28:46.6527824Z test_split_runs_on_tcp_compression_encryption_matrix (__main__.main.<locals>.Structure.test_split_runs_on_tcp_compression_encryption_matrix) ... ok
+2026-12-03T23:28:46.6528744Z test_terminal_cleanup_matrix_closes_external_socket (__main__.main.<locals>.Structure.test_terminal_cleanup_matrix_closes_external_socket) ... ok
+2026-12-03T23:28:46.6529273Z 
+2026-12-03T23:28:46.6529532Z ----------------------------------------------------------------------
+2026-12-03T23:28:46.6529851Z Ran 14 tests in 0.003s
+2026-12-03T23:28:46.6530012Z 
+2026-12-03T23:28:46.6530084Z OK
+2026-12-03T23:28:46.8950648Z PASS: HEAD ae632edf48f6cae3ba52a5c81523ec712488c9cc, 14 provenance hashes + 15 integration hashes
+2026-12-03T23:28:46.8951361Z PASS: clean application, reverse check, duplicate application refused
+2026-12-03T23:28:46.8951887Z rustc 1.97.0 (2d8144b78 2026-07-07)
+2026-12-03T23:28:46.8952068Z 
+2026-12-03T23:28:46.8952202Z running 9 tests
+2026-12-03T23:28:46.8952549Z test tests::configuration_policy_can_only_tighten_bounded_defaults ... ok
+2026-12-03T23:28:46.8953020Z test tests::early_loader_delivery_preserves_body_and_replies_without_an_accepted_horizon_epoch ... ok
+2026-12-03T23:28:46.8953469Z test tests::finish_refuses_pending_tasks_and_drop_resets_before_next_epoch ... ok
+2026-12-03T23:28:46.8953921Z test tests::invalid_batch_is_rejected_whole_and_even_optimistic_bridge_cannot_enter_play ... ok
+2026-12-03T23:28:46.8954427Z test tests::payload_refusal_diagnostics_do_not_reflect_invalid_or_unbounded_identifiers ... ok
+2026-12-03T23:28:46.8954915Z test tests::profile_rejects_wrong_baselines_and_reserved_or_duplicate_adapters ... ok
+2026-12-03T23:28:46.8955354Z test tests::unsupported_neoforge_tasks_poison_the_epoch_and_cannot_finish ... ok
+2026-12-03T23:28:46.8955746Z test tests::undeclared_or_oversized_payloads_never_reach_bridge ... ok
+2026-12-03T23:28:46.8956163Z test tests::unwinding_external_bridge_panic_poisoned_epoch_cannot_resume_or_finish ... ok
+2026-12-03T23:28:46.8956427Z 
+2026-12-03T23:28:46.8956610Z test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-03T23:28:46.8956877Z 
+2026-12-03T23:28:46.8956879Z 
+2026-12-03T23:28:46.8956882Z 
+2026-12-03T23:28:46.8956987Z running 1 test
+2026-12-03T23:28:46.8957215Z test directions_767 ... ok
+2026-12-03T23:28:46.8957335Z 
+2026-12-03T23:28:46.8957709Z test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-03T23:28:46.8957977Z 
+2026-12-03T23:28:46.8957980Z 
+2026-12-03T23:28:46.8958176Z NOT EXECUTED here: full Horizon configure/queued-writer and TCP framing tests; see README.
+2026-12-03T23:28:46.8958547Z PASS: exact restoration after reverse application
+2026-12-03T23:28:46.8958927Z PASS: HEAD ae632edf48f6cae3ba52a5c81523ec712488c9cc, 14 provenance hashes + 15 integration hashes
+2026-12-03T23:28:46.9601449Z    Compiling horizon-neoforge-compat v0.1.0 (/home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat)
+2026-12-03T23:28:47.7039388Z     Finished `dev` profile [unoptimized] target(s) in 0.77s
+2026-12-03T23:28:47.8518730Z warning: field `next_delivery` is never read
+2026-12-03T23:28:47.8519337Z    --> /tmp/compat-bridge-ezygl7zx/endpoint_include.rs:172:5
+2026-12-03T23:28:47.8519643Z     |
+2026-12-03T23:28:47.8519950Z 169 | struct HostState {
+2026-12-03T23:28:47.8520239Z     |        --------- field in this struct
+2026-12-03T23:28:47.8520479Z ...
+2026-12-03T23:28:47.8520710Z 172 |     next_delivery: u64,
+2026-12-03T23:28:47.8520988Z     |     ^^^^^^^^^^^^^
+2026-12-03T23:28:47.8521222Z     |
+2026-12-03T23:28:47.8521488Z     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+2026-12-03T23:28:47.8521724Z 
+2026-12-03T23:28:47.8522065Z warning: methods `ready` and `take` are never used
+2026-12-03T23:28:47.8522408Z    --> /tmp/compat-bridge-ezygl7zx/endpoint_include.rs:221:8
+2026-12-03T23:28:47.8522735Z     |
+2026-12-03T23:28:47.8522942Z 185 | impl HostCompletions {
+2026-12-03T23:28:47.8523241Z     | -------------------- methods in this implementation
+2026-12-03T23:28:47.8523502Z ...
+2026-12-03T23:28:47.8523715Z 221 |     fn ready(&self) -> bool {
+2026-12-03T23:28:47.8523955Z     |        ^^^^^
+2026-12-03T23:28:47.8524154Z ...
+2026-12-03T23:28:47.8524392Z 227 |     fn take(&self) -> Vec<Result<Vec<Reply>>> {
+2026-12-03T23:28:47.8524671Z     |        ^^^^
+2026-12-03T23:28:47.8524761Z 
+2026-12-03T23:28:47.8524904Z warning: method `plug_route` is never used
+2026-12-03T23:28:47.8525314Z    --> /tmp/compat-bridge-ezygl7zx/endpoint_include.rs:481:19
+2026-12-03T23:28:47.8525585Z     |
+2026-12-03T23:28:47.8525801Z 357 | impl Profile {
+2026-12-03T23:28:47.8526033Z     | ------------ method in this implementation
+2026-12-03T23:28:47.8526287Z ...
+2026-12-03T23:28:47.8526564Z 481 |     pub(crate) fn plug_route(&self) -> Option<&Arc<dyn PlugRoute>> {
+2026-12-03T23:28:47.8526868Z     |                   ^^^^^^^^^^
+2026-12-03T23:28:47.8527027Z 
+2026-12-03T23:28:47.8527299Z warning: methods `outbound_split_ready`, `split_grant`, `host_ready`, and `take_host_completions` are never used
+2026-12-03T23:28:47.8528034Z    --> /tmp/compat-bridge-ezygl7zx/endpoint_include.rs:603:19
+2026-12-03T23:28:47.8528327Z     |
+2026-12-03T23:28:47.8528592Z 533 | impl Endpoint<'_> {
+2026-12-03T23:28:47.8528846Z     | ----------------- methods in this implementation
+2026-12-03T23:28:47.8529106Z ...
+2026-12-03T23:28:47.8529336Z 603 |     pub(crate) fn outbound_split_ready(&self) -> bool {
+2026-12-03T23:28:47.8529614Z     |                   ^^^^^^^^^^^^^^^^^^^^
+2026-12-03T23:28:47.8529891Z ...
+2026-12-03T23:28:47.8530151Z 616 |     pub(crate) fn split_grant(&self) -> SplitGrant {
+2026-12-03T23:28:47.8530430Z     |                   ^^^^^^^^^^^
+2026-12-03T23:28:47.8530655Z ...
+2026-12-03T23:28:47.8530864Z 622 |     pub(crate) fn host_ready(&self) -> bool {
+2026-12-03T23:28:47.8531163Z     |                   ^^^^^^^^^^
+2026-12-03T23:28:47.8531382Z ...
+2026-12-03T23:28:47.8531651Z 627 |     pub(crate) fn take_host_completions(&mut self) -> Result<Vec<Vec<Reply>>> {
+2026-12-03T23:28:47.8532073Z     |                   ^^^^^^^^^^^^^^^^^^^^^
+2026-12-03T23:28:47.8532250Z 
+2026-12-03T23:28:48.0240226Z warning: 4 warnings emitted
+2026-12-03T23:28:48.0240588Z 
+2026-12-03T23:28:48.0275473Z 
+2026-12-03T23:28:48.0276423Z running 30 tests
+2026-12-03T23:28:48.0278774Z test compat_bridge::tests::actual_bridge_reset_is_terminal_and_new_factory_epoch_is_independent ... ok
+2026-12-03T23:28:48.0279793Z test compat_bridge::tests::actual_wire_query_setup_common_then_finish_refusal ... ok
+2026-12-03T23:28:48.0280819Z test compat_bridge::tests::inventory_is_checked_before_registration_provider_runs ... ok
+2026-12-03T23:28:48.0281537Z test compat_bridge::tests::inventory_mismatch_never_constructs_loader_state ... ok
+2026-12-03T23:28:48.0282261Z test compat_bridge::tests::failure_payload_never_becomes_success ... ok
+2026-12-03T23:28:48.0282977Z test compat_bridge::tests::peer_setup_cannot_select_a_feature_inventory_the_host_never_attested ... ok
+2026-12-03T23:28:48.0286958Z test compat_bridge::tests::peer_setup_cannot_select_enum_channels_the_host_never_attested ... ok
+2026-12-03T23:28:48.0288085Z test compat_bridge::tests::peer_announcements_cannot_enable_unimplemented_required_tasks ... ok
+2026-12-03T23:28:48.0288866Z test compat_bridge::tests::companion_split_handler_round_trips_serverbound_originals ... ok
+2026-12-03T23:28:48.0289646Z test compat_bridge::tests::plug_channel_the_server_did_not_select_is_refused_not_delivered ... ok
+2026-12-03T23:28:48.0290439Z test compat_bridge::tests::plug_activates_only_after_the_test_finish_and_delivers_its_channel ... ok
+2026-12-03T23:28:48.0291597Z test compat_bridge::tests::production_factory_never_finishes_even_with_the_engine_opt_in ... ok
+2026-12-03T23:28:48.0292726Z test compat_bridge::tests::serverbound_split_registration_grants_only_outbound_split ... ok
+2026-12-03T23:28:48.0293587Z test compat_bridge::tests::split_grant_follows_the_selected_setup_of_a_handler_backed_registration ... ok
+2026-12-03T23:28:48.0294494Z test compat_bridge::tests::test_play_bridge_without_the_engine_opt_in_keeps_the_latch ... ok
+2026-12-03T23:28:48.0295714Z test compat_bridge::tests::test_play_endpoint_finishes_after_every_stock_task ... ok
+2026-12-03T23:28:48.0296471Z test compat_bridge::tests::test_play_factory_checks_inventory_and_starts_fresh_epochs ... ok
+2026-12-03T23:28:48.0297288Z test compat_bridge::tests::unavailable_host_inventory_never_offers_feature_or_split_support ... ok
+2026-12-03T23:28:48.0298267Z test compat_bridge::tests::unknown_required_task_and_reconnect_cleanup ... ok
+2026-12-03T23:28:48.0299038Z test compat_bridge::tests::plug_never_activates_without_the_engine_opt_in_or_every_stock_task ... ok
+2026-12-03T23:28:48.0300719Z test net::early_configuration::tests::finish_refuses_pending_tasks_and_drop_resets_before_next_epoch ... ok
+2026-12-03T23:28:48.0301535Z test net::early_configuration::tests::configuration_policy_can_only_tighten_bounded_defaults ... ok
+2026-12-03T23:28:48.0302334Z test net::early_configuration::tests::early_loader_delivery_preserves_body_and_replies_without_an_accepted_horizon_epoch ... ok
+2026-12-03T23:28:48.0303223Z test net::early_configuration::tests::invalid_batch_is_rejected_whole_and_even_optimistic_bridge_cannot_enter_play ... ok
+2026-12-03T23:28:48.0304230Z test net::early_configuration::tests::payload_refusal_diagnostics_do_not_reflect_invalid_or_unbounded_identifiers ... ok
+2026-12-03T23:28:48.0305032Z test net::early_configuration::tests::profile_rejects_wrong_baselines_and_reserved_or_duplicate_adapters ... ok
+2026-12-03T23:28:48.0305570Z test net::early_configuration::tests::undeclared_or_oversized_payloads_never_reach_bridge ... ok
+2026-12-03T23:28:48.0306103Z test net::early_configuration::tests::unwinding_external_bridge_panic_poisoned_epoch_cannot_resume_or_finish ... ok
+2026-12-03T23:28:48.0306673Z test compat_bridge::tests::test_play_refuses_until_every_stock_task_completed ... ok
+2026-12-03T23:28:48.0307323Z test net::early_configuration::tests::unsupported_neoforge_tasks_poison_the_epoch_and_cannot_finish ... ok
+2026-12-03T23:28:48.0308175Z 
+2026-12-03T23:28:48.0308444Z test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+2026-12-03T23:28:48.0308822Z 
+2026-12-03T23:28:48.0320943Z PASS: actual library/companion/patched-endpoint contract; NOT full Horizon or sockets
+2026-12-03T23:28:48.0409526Z ##[group]Run set -euo pipefail
+2026-12-03T23:28:48.0409916Z [36;1mset -euo pipefail[0m
+2026-12-03T23:28:48.0410362Z [36;1mcargo fetch --manifest-path "$HORIZON_PIN/Cargo.toml" --locked \[0m
+2026-12-03T23:28:48.0410974Z [36;1m  --target x86_64-unknown-linux-gnu 2>&1 | tee ci-evidence/fetch.txt[0m
+2026-12-03T23:28:48.0451951Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-03T23:28:48.0452401Z env:
+2026-12-03T23:28:48.0452761Z   CARGO_TERM_COLOR: never
+2026-12-03T23:28:48.0453096Z   CARGO_INCREMENTAL: 0
+2026-12-03T23:28:48.0453409Z   CARGO_BUILD_JOBS: 2
+2026-12-03T23:28:48.0453745Z   CARGO_PROFILE_DEV_DEBUG: 0
+2026-12-03T23:28:48.0454116Z   CARGO_PROFILE_TEST_DEBUG: 0
+2026-12-03T23:28:48.0454740Z   CARGO_HOME: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../neoforge-cargo
+2026-12-03T23:28:48.0455520Z   HORIZON_PIN: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-pin
+2026-12-03T23:28:48.0456413Z   HORIZON_SCRATCH: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-full
+2026-12-03T23:28:48.0457016Z   HORIZON_TELEMETRY_URL: off
+2026-12-03T23:28:48.0457381Z   RUSTFLAGS: -C debuginfo=0
+2026-12-03T23:28:48.0457917Z ##[endgroup]
+2026-12-03T23:28:48.0859863Z     Updating crates.io index
+2026-12-03T23:28:49.3829401Z  Downloading crates ...
+2026-12-03T23:28:49.4243955Z   Downloaded wat v1.263.0
+2026-12-03T23:28:49.4254769Z   Downloaded saturating v0.1.0
+2026-12-03T23:28:49.4258574Z   Downloaded simd-adler32 v0.3.10
+2026-12-03T23:28:49.4317873Z   Downloaded renderdoc-sys v1.1.0
+2026-12-03T23:28:49.4334673Z   Downloaded pulley-macros v50.0.1
+2026-12-03T23:28:49.4344501Z   Downloaded mysql_common v0.37.3
+2026-12-03T23:28:49.4401503Z   Downloaded either v1.19.0
+2026-12-03T23:28:49.4414660Z   Downloaded itoa v1.0.18
+2026-12-03T23:28:49.4425230Z   Downloaded cfg_aliases v0.2.2
+2026-12-03T23:28:49.4431054Z   Downloaded phf_codegen v0.11.3
+2026-12-03T23:28:49.4436866Z   Downloaded fdeflate v0.3.7
+2026-12-03T23:28:49.4451462Z   Downloaded minisign-verify v0.3.0
+2026-12-03T23:28:49.4460940Z   Downloaded bytemuck_derive v1.12.1
+2026-12-03T23:28:49.4468349Z   Downloaded wasmtime-internal-component-util v50.0.1
+2026-12-03T23:28:49.4471723Z   Downloaded allocator-api2 v0.2.21
+2026-12-03T23:28:49.4484769Z   Downloaded hashbrown v0.17.1
+2026-12-03T23:28:49.4519457Z   Downloaded lru-slab v0.1.3
+2026-12-03T23:28:49.4523375Z   Downloaded wgpu-types v30.0.1
+2026-12-03T23:28:49.4553879Z   Downloaded miniz_oxide v0.9.1
+2026-12-03T23:28:49.4569655Z   Downloaded typenum v1.20.1
+2026-12-03T23:28:49.4591511Z   Downloaded wasmparser v0.263.0
+2026-12-03T23:28:49.4654846Z   Downloaded uuid v1.28.0
+2026-12-03T23:28:49.4681626Z   Downloaded arc-swap v1.9.3
+2026-12-03T23:28:49.4705651Z   Downloaded regex v1.13.1
+2026-12-03T23:28:49.4740845Z   Downloaded gilrs v0.11.2
+2026-12-03T23:28:49.4771877Z   Downloaded num-conv v0.2.2
+2026-12-03T23:28:49.4781480Z   Downloaded log v0.4.34
+2026-12-03T23:28:49.4797552Z   Downloaded twox-hash v2.1.5
+2026-12-03T23:28:49.4818033Z   Downloaded btoi v0.5.0
+2026-12-03T23:28:49.4821486Z   Downloaded pkcs5 v0.7.1
+2026-12-03T23:28:49.4854998Z   Downloaded arbitrary v1.5.0
+2026-12-03T23:28:49.4898237Z   Downloaded rand_core v0.6.4
+2026-12-03T23:28:49.4907219Z   Downloaded phf_shared v0.11.3
+2026-12-03T23:28:49.4912409Z   Downloaded sha1 v0.10.7
+2026-12-03T23:28:49.4921549Z   Downloaded static_assertions v1.1.0
+2026-12-03T23:28:49.4929610Z   Downloaded cranelift-codegen-meta v0.137.1
+2026-12-03T23:28:49.4953600Z   Downloaded webpki-roots v1.0.10
+2026-12-03T23:28:49.4978278Z   Downloaded socks v0.3.4
+2026-12-03T23:28:49.4985905Z   Downloaded cfg-if v1.0.5
+2026-12-03T23:28:49.4994208Z   Downloaded foldhash v0.2.0
+2026-12-03T23:28:49.5003243Z   Downloaded bufstream v0.1.4
+2026-12-03T23:28:49.5007678Z   Downloaded slab v0.4.12
+2026-12-03T23:28:49.5015250Z   Downloaded cranelift-native v0.137.1
+2026-12-03T23:28:49.5022864Z   Downloaded wgpu-naga-bridge v30.0.1
+2026-12-03T23:28:49.5029939Z   Downloaded thiserror-impl v2.0.21
+2026-12-03T23:28:49.5039023Z   Downloaded cranelift-bitset v0.137.1
+2026-12-03T23:28:49.5050316Z   Downloaded futures-task v0.3.34
+2026-12-03T23:28:49.5058266Z   Downloaded futures-sink v0.3.34
+2026-12-03T23:28:49.5063870Z   Downloaded proc-macro2 v1.0.107
+2026-12-03T23:28:49.5084119Z   Downloaded num-integer v0.1.47
+2026-12-03T23:28:49.5099206Z   Downloaded cranelift-codegen-shared v0.137.1
+2026-12-03T23:28:49.5105350Z   Downloaded futures-channel v0.3.34
+2026-12-03T23:28:49.5116063Z   Downloaded webpki v0.22.4
+2026-12-03T23:28:49.5145513Z   Downloaded iana-time-zone v0.1.65
+2026-12-03T23:28:49.5160413Z   Downloaded gif v0.14.2
+2026-12-03T23:28:49.5171314Z   Downloaded mysql v28.0.4
+2026-12-03T23:28:49.5197325Z   Downloaded base64 v0.23.1
+2026-12-03T23:28:49.5221602Z   Downloaded rayon-core v1.13.0
+2026-12-03T23:28:49.5242356Z   Downloaded icu_properties_data v2.3.0
+2026-12-03T23:28:49.5304328Z   Downloaded semver v1.0.28
+2026-12-03T23:28:49.5316966Z   Downloaded memfd v0.6.6
+2026-12-03T23:28:49.5326033Z   Downloaded ureq v2.12.1
+2026-12-03T23:28:49.5354315Z   Downloaded serde_spanned v1.1.2
+2026-12-03T23:28:49.5361662Z   Downloaded libm v0.2.16
+2026-12-03T23:28:49.5415717Z   Downloaded zeroize v1.9.1
+2026-12-03T23:28:49.5424338Z   Downloaded wasmtime-internal-unwinder v50.0.1
+2026-12-03T23:28:49.5435096Z   Downloaded wasmprinter v0.261.0
+2026-12-03T23:28:49.5451155Z   Downloaded cranelift-isle v0.137.1
+2026-12-03T23:28:49.5475427Z   Downloaded itertools v0.14.0
+2026-12-03T23:28:49.5513555Z   Downloaded futures-util v0.3.34
+2026-12-03T23:28:49.5575050Z   Downloaded open v5.4.5
+2026-12-03T23:28:49.5584325Z   Downloaded pbkdf2 v0.12.2
+2026-12-03T23:28:49.5593039Z   Downloaded num-bigint v0.4.8
+2026-12-03T23:28:49.5618722Z   Downloaded lru v0.18.5
+2026-12-03T23:28:49.5626430Z   Downloaded wgpu v30.0.1
+2026-12-03T23:28:49.5703867Z   Downloaded rand_chacha v0.3.1
+2026-12-03T23:28:49.5710803Z   Downloaded wasmtime-environ v50.0.1
+2026-12-03T23:28:49.5768631Z   Downloaded regex-automata v0.4.18
+2026-12-03T23:28:49.5858300Z   Downloaded asn1-rs v0.7.2
+2026-12-03T23:28:49.5893695Z   Downloaded dunce v1.0.5
+2026-12-03T23:28:49.5898608Z   Downloaded wasmtime-internal-cranelift v50.0.1
+2026-12-03T23:28:49.5941949Z   Downloaded memchr v2.8.3
+2026-12-03T23:28:49.5975808Z   Downloaded const-oid v0.9.6
+2026-12-03T23:28:49.5989321Z   Downloaded inotify v0.11.5
+2026-12-03T23:28:49.6001978Z   Downloaded weezl v0.1.12
+2026-12-03T23:28:49.6021228Z   Downloaded block-buffer v0.10.4
+2026-12-03T23:28:49.6026299Z   Downloaded cpufeatures v0.2.17
+2026-12-03T23:28:49.6034852Z   Downloaded chacha20 v0.10.2
+2026-12-03T23:28:49.6049013Z   Downloaded crossbeam-queue v0.3.14
+2026-12-03T23:28:49.6058696Z   Downloaded spirv v0.4.0+sdk-1.4.341.0
+2026-12-03T23:28:49.6066983Z   Downloaded scoped-tls v1.0.1
+2026-12-03T23:28:49.6072320Z   Downloaded toml v1.1.6+spec-1.1.0
+2026-12-03T23:28:49.6094467Z   Downloaded calloop-wayland-source v0.3.0
+2026-12-03T23:28:49.6101522Z   Downloaded cipher v0.4.4
+2026-12-03T23:28:49.6108990Z   Downloaded deranged v0.5.9
+2026-12-03T23:28:49.6118970Z   Downloaded rustls-pemfile v2.2.0
+2026-12-03T23:28:49.6131503Z   Downloaded tinyvec v1.13.3
+2026-12-03T23:28:49.6151782Z   Downloaded leb128fmt v0.1.0
+2026-12-03T23:28:49.6158330Z   Downloaded wasmtime v50.0.1
+2026-12-03T23:28:49.6333493Z   Downloaded pem v4.0.0
+2026-12-03T23:28:49.6342780Z   Downloaded regex-syntax v0.8.11
+2026-12-03T23:28:49.6395138Z   Downloaded byteorder v1.5.0
+2026-12-03T23:28:49.6402832Z   Downloaded wayland-sys v0.31.11
+2026-12-03T23:28:49.6408608Z   Downloaded flagset v0.4.7
+2026-12-03T23:28:49.6415563Z   Downloaded webpki-roots v0.26.11
+2026-12-03T23:28:49.6422671Z   Downloaded rand_core v0.10.1
+2026-12-03T23:28:49.6433865Z   Downloaded rand_pcg v0.10.2
+2026-12-03T23:28:49.6442401Z   Downloaded wasmtime-internal-versioned-export-macros v50.0.1
+2026-12-03T23:28:49.6445708Z   Downloaded aho-corasick v1.1.5
+2026-12-03T23:28:49.6476975Z   Downloaded cranelift-control v0.137.1
+2026-12-03T23:28:49.6482276Z   Downloaded wasmtime-internal-core v50.0.1
+2026-12-03T23:28:49.6499474Z   Downloaded getrandom v0.3.4
+2026-12-03T23:28:49.6517621Z   Downloaded crossbeam-epoch v0.9.21
+2026-12-03T23:28:49.6531136Z   Downloaded async-trait v0.1.92
+2026-12-03T23:28:49.6550375Z   Downloaded cranelift-bforest v0.137.1
+2026-12-03T23:28:49.6560192Z   Downloaded pulley-interpreter v50.0.1
+2026-12-03T23:28:49.6576244Z   Downloaded wasmparser v0.261.0
+2026-12-03T23:28:49.6629593Z   Downloaded serde v1.0.229
+2026-12-03T23:28:49.6649112Z   Downloaded digest v0.10.7
+2026-12-03T23:28:49.6658674Z   Downloaded bytemuck v1.25.2
+2026-12-03T23:28:49.6676053Z   Downloaded crossbeam-utils v0.8.23
+2026-12-03T23:28:49.6702506Z   Downloaded scopeguard v1.2.0
+2026-12-03T23:28:49.6708723Z   Downloaded libloading v0.8.9
+2026-12-03T23:28:49.6721721Z   Downloaded wasmtime-internal-fiber v50.0.1
+2026-12-03T23:28:49.6732862Z   Downloaded bitflags v2.13.2
+2026-12-03T23:28:49.6755721Z   Downloaded subtle v2.6.1
+2026-12-03T23:28:49.6761513Z   Downloaded maybe-owned v0.3.4
+2026-12-03T23:28:49.6767334Z   Downloaded wasm-encoder v0.261.0
+2026-12-03T23:28:49.6790010Z   Downloaded raw-window-handle v0.6.2
+2026-12-03T23:28:49.6799129Z   Downloaded derive_utils v0.16.0
+2026-12-03T23:28:49.6807204Z   Downloaded futures-io v0.3.34
+2026-12-03T23:28:49.6814737Z   Downloaded thiserror-impl v1.0.69
+2026-12-03T23:28:49.6824528Z   Downloaded cranelift-assembler-x64 v0.137.1
+2026-12-03T23:28:49.6836203Z   Downloaded cranelift-codegen v0.137.1
+2026-12-03T23:28:49.7022915Z   Downloaded base64 v0.22.1
+2026-12-03T23:28:49.7046236Z   Downloaded io-enum v1.3.0
+2026-12-03T23:28:49.7057187Z   Downloaded futures-core v0.3.34
+2026-12-03T23:28:49.7066077Z   Downloaded inotify-sys v0.1.8
+2026-12-03T23:28:49.7073811Z   Downloaded crossbeam-deque v0.8.8
+2026-12-03T23:28:49.7089872Z   Downloaded dlib v0.5.3
+2026-12-03T23:28:49.7095405Z   Downloaded tree_magic_mini v3.2.2
+2026-12-03T23:28:49.7105872Z   Downloaded zerofrom v0.1.8
+2026-12-03T23:28:49.7112206Z   Downloaded color_quant v1.1.0
+2026-12-03T23:28:49.7117516Z   Downloaded cranelift-srcgen v0.137.1
+2026-12-03T23:28:49.7125939Z   Downloaded cty v0.2.2
+2026-12-03T23:28:49.7131952Z   Downloaded yoke-derive v0.8.4
+2026-12-03T23:28:49.7142346Z   Downloaded ordered-float v5.5.0
+2026-12-03T23:28:49.7152736Z   Downloaded downcast-rs v1.2.1
+2026-12-03T23:28:49.7160733Z   Downloaded winresource v0.1.34
+2026-12-03T23:28:49.7172671Z   Downloaded pin-project-lite v0.2.17
+2026-12-03T23:28:49.7216568Z   Downloaded wasmtime-internal-jit-icache-coherence v50.0.1
+2026-12-03T23:28:49.7224390Z   Downloaded smol_str v0.2.2
+2026-12-03T23:28:49.7231229Z   Downloaded tiny-skia-path v0.11.4
+2026-12-03T23:28:49.7245003Z   Downloaded cranelift-frontend v0.137.1
+2026-12-03T23:28:49.7255905Z   Downloaded naga-types v30.0.1
+2026-12-03T23:28:49.7266744Z   Downloaded embedded-io v0.6.1
+2026-12-03T23:28:49.7272062Z   Downloaded writeable v0.6.4
+2026-12-03T23:28:49.7282913Z   Downloaded toml_edit v0.25.15+spec-1.1.0
+2026-12-03T23:28:49.7302633Z   Downloaded cpp_demangle v0.5.1
+2026-12-03T23:28:49.7318097Z   Downloaded rustix-linux-procfs v0.1.1
+2026-12-03T23:28:49.7323705Z   Downloaded cranelift-assembler-x64-meta v0.137.1
+2026-12-03T23:28:49.7341737Z   Downloaded p12-keystore v0.2.1
+2026-12-03T23:28:49.7354875Z   Downloaded quick-error v2.0.1
+2026-12-03T23:28:49.7361735Z   Downloaded rustls-webpki v0.103.16
+2026-12-03T23:28:49.7380691Z   Downloaded vcpkg v0.2.15
+2026-12-03T23:28:49.7603522Z   Downloaded wasmtime-internal-jit-debug v50.0.1
+2026-12-03T23:28:49.7608048Z   Downloaded siphasher v1.0.4
+2026-12-03T23:28:49.7614092Z   Downloaded crc32fast v1.5.2
+2026-12-03T23:28:49.7623836Z   Downloaded foldhash v0.1.5
+2026-12-03T23:28:49.7629770Z   Downloaded der v0.7.10
+2026-12-03T23:28:49.7653800Z   Downloaded cpufeatures v0.3.1
+2026-12-03T23:28:49.7660629Z   Downloaded untrusted v0.9.0
+2026-12-03T23:28:49.7667571Z   Downloaded prost-build v0.14.4
+2026-12-03T23:28:49.7683111Z   Downloaded wayland-protocols-wlr v0.3.12
+2026-12-03T23:28:49.7692919Z   Downloaded logos-codegen v0.16.1
+2026-12-03T23:28:49.7714621Z   Downloaded equivalent v1.0.2
+2026-12-03T23:28:49.7718889Z   Downloaded url v2.5.8
+2026-12-03T23:28:49.7733290Z   Downloaded cranelift-entity v0.137.1
+2026-12-03T23:28:49.7741281Z   Downloaded core_detect v1.0.0
+2026-12-03T23:28:49.7748612Z   Downloaded target-lexicon v0.13.5
+2026-12-03T23:28:49.7755829Z   Downloaded synstructure v0.13.2
+2026-12-03T23:28:49.7760946Z   Downloaded cbc v0.1.2
+2026-12-03T23:28:49.7767591Z   Downloaded sctk-adwaita v0.10.1
+2026-12-03T23:28:49.7779850Z   Downloaded socket2 v0.5.10
+2026-12-03T23:28:49.7789998Z   Downloaded synstructure v0.14.0
+2026-12-03T23:28:49.7794948Z   Downloaded x11rb v0.13.2
+2026-12-03T23:28:49.7838540Z   Downloaded bitflags v1.3.2
+2026-12-03T23:28:49.7852524Z   Downloaded asn1-rs-impl v0.2.0
+2026-12-03T23:28:49.7857314Z   Downloaded arcstr v1.2.0
+2026-12-03T23:28:49.7861062Z   Downloaded aes v0.8.4
+2026-12-03T23:28:49.7878551Z   Downloaded hidapi v2.6.7
+2026-12-03T23:28:49.7908999Z   Downloaded crypto-common v0.1.7
+2026-12-03T23:28:49.7913359Z   Downloaded generic-array v0.14.7
+2026-12-03T23:28:49.7919723Z   Downloaded combine v4.6.8
+2026-12-03T23:28:49.7939602Z   Downloaded rustversion v1.0.23
+2026-12-03T23:28:49.7951581Z   Downloaded wayland-backend v0.3.17
+2026-12-03T23:28:49.7970774Z   Downloaded time-core v0.1.9
+2026-12-03T23:28:49.7976539Z   Downloaded symphonia-format-ogg v0.5.5
+2026-12-03T23:28:49.7983603Z   Downloaded strict-num v0.1.1
+2026-12-03T23:28:49.7987900Z   Downloaded byteorder-lite v0.1.0
+2026-12-03T23:28:49.7992916Z   Downloaded wayland-protocols v0.32.13
+2026-12-03T23:28:49.8031815Z   Downloaded is-wsl v0.4.0
+2026-12-03T23:28:49.8036318Z   Downloaded rustc-hash v2.1.3
+2026-12-03T23:28:49.8042278Z   Downloaded futures v0.3.34
+2026-12-03T23:28:49.8066123Z   Downloaded unicode-ident v1.0.26
+2026-12-03T23:28:49.8079739Z   Downloaded toml_writer v1.1.3+spec-1.1.0
+2026-12-03T23:28:49.8086648Z   Downloaded getrandom v0.2.17
+2026-12-03T23:28:49.8100625Z   Downloaded num-traits v0.2.19
+2026-12-03T23:28:49.8113193Z   Downloaded khronos-egl v6.0.0
+2026-12-03T23:28:49.8122422Z   Downloaded protox v0.9.1
+2026-12-03T23:28:49.8140314Z   Downloaded spki v0.7.3
+2026-12-03T23:28:49.8148383Z   Downloaded find-msvc-tools v0.1.14
+2026-12-03T23:28:49.8156195Z   Downloaded memmap2 v0.9.11
+2026-12-03T23:28:49.8164693Z   Downloaded rayon v1.12.0
+2026-12-03T23:28:49.8210182Z   Downloaded rustc_version v0.4.1
+2026-12-03T23:28:49.8217001Z   Downloaded xkeysym v0.2.1
+2026-12-03T23:28:49.8231496Z   Downloaded hashbrown v0.15.5
+2026-12-03T23:28:49.8258205Z   Downloaded data-encoding v2.11.1
+2026-12-03T23:28:49.8263369Z   Downloaded smallvec v1.16.2
+2026-12-03T23:28:49.8269180Z   Downloaded id-arena v2.3.0
+2026-12-03T23:28:49.8274726Z   Downloaded postcard v1.1.3
+2026-12-03T23:28:49.8286029Z   Downloaded regalloc2 v0.15.2
+2026-12-03T23:28:49.8310789Z   Downloaded lazy_static v1.5.1
+2026-12-03T23:28:49.8318360Z   Downloaded logos-derive v0.15.1
+2026-12-03T23:28:49.8322763Z   Downloaded litrs v1.0.0
+2026-12-03T23:28:49.8337720Z   Downloaded as-raw-xcb-connection v1.0.1
+2026-12-03T23:28:49.8341217Z   Downloaded fs-set-times v0.20.3
+2026-12-03T23:28:49.8347539Z   Downloaded smithay-client-toolkit v0.19.2
+2026-12-03T23:28:49.8378832Z   Downloaded opaque-debug v0.3.1
+2026-12-03T23:28:49.8382834Z   Downloaded ryu v1.0.23
+2026-12-03T23:28:49.8397938Z   Downloaded gpu-allocator v0.28.0
+2026-12-03T23:28:49.8411973Z   Downloaded wayland-csd-frame v0.3.0
+2026-12-03T23:28:49.8416381Z   Downloaded icu_collections v2.3.0
+2026-12-03T23:28:49.8444966Z   Downloaded minimal-lexical v0.2.1
+2026-12-03T23:28:49.8467344Z   Downloaded icu_properties v2.3.0
+2026-12-03T23:28:49.8484727Z   Downloaded polling v3.11.0
+2026-12-03T23:28:49.8499809Z   Downloaded cpal v0.16.0
+2026-12-03T23:28:49.8525195Z   Downloaded alsa v0.9.1
+2026-12-03T23:28:49.8539409Z   Downloaded chrono v0.4.45
+2026-12-03T23:28:49.8578632Z   Downloaded mimalloc v0.1.52
+2026-12-03T23:28:49.8583028Z   Downloaded quinn-udp v0.5.16
+2026-12-03T23:28:49.8592203Z   Downloaded object v0.40.0
+2026-12-03T23:28:49.8662129Z   Downloaded hmac v0.12.1
+2026-12-03T23:28:49.8671614Z   Downloaded redis v1.8.1
+2026-12-03T23:28:49.8758040Z   Downloaded inout v0.1.4
+2026-12-03T23:28:49.8762688Z   Downloaded x11rb-protocol v0.13.2
+2026-12-03T23:28:49.8834187Z   Downloaded arrayref v0.3.9
+2026-12-03T23:28:49.8841258Z   Downloaded oid-registry v0.8.1
+2026-12-03T23:28:49.8845753Z   Downloaded bytes v1.12.1
+2026-12-03T23:28:49.8864733Z   Downloaded termcolor v1.4.1
+2026-12-03T23:28:49.8870968Z   Downloaded bit-vec v0.9.1
+2026-12-03T23:28:49.8879323Z   Downloaded unicode_names2 v2.0.0
+2026-12-03T23:28:49.8919715Z   Downloaded arraydeque v0.5.1
+2026-12-03T23:28:49.8925876Z   Downloaded wayland-protocols-plasma v0.3.12
+2026-12-03T23:28:49.8947639Z   Downloaded fixedbitset v0.5.7
+2026-12-03T23:28:49.8955163Z   Downloaded io-extras v0.18.4
+2026-12-03T23:28:49.8966101Z   Downloaded rusticata-macros v4.1.0
+2026-12-03T23:28:49.8973522Z   Downloaded pkg-config v0.3.34
+2026-12-03T23:28:49.8980587Z   Downloaded potential_utf v0.1.6
+2026-12-03T23:28:49.8986128Z   Downloaded zerovec-derive v0.11.6
+2026-12-03T23:28:49.8995205Z   Downloaded yasna v0.6.0
+2026-12-03T23:28:49.9006326Z   Downloaded framehop v0.16.0
+2026-12-03T23:28:49.9024109Z   Downloaded icu_normalizer_data v2.3.0
+2026-12-03T23:28:49.9036254Z   Downloaded tiny-skia v0.11.4
+2026-12-03T23:28:49.9093820Z   Downloaded wayland-scanner v0.31.11
+2026-12-03T23:28:49.9103991Z   Downloaded toml_datetime v1.1.1+spec-1.1.0
+2026-12-03T23:28:49.9111159Z   Downloaded zerofrom-derive v0.1.8
+2026-12-03T23:28:49.9116619Z   Downloaded salsa20 v0.10.2
+2026-12-03T23:28:49.9122720Z   Downloaded cursor-icon v1.2.0
+2026-12-03T23:28:49.9129159Z   Downloaded beef v0.5.2
+2026-12-03T23:28:49.9137248Z   Downloaded nix v0.31.3
+2026-12-03T23:28:49.9199152Z   Downloaded quinn v0.11.12
+2026-12-03T23:28:49.9218509Z   Downloaded profiling v1.0.18
+2026-12-03T23:28:49.9222801Z   Downloaded logos-derive v0.16.1
+2026-12-03T23:28:49.9227115Z   Downloaded if-addrs v0.15.0
+2026-12-03T23:28:49.9234588Z   Downloaded rc2 v0.8.1
+2026-12-03T23:28:49.9244899Z   Downloaded object v0.39.1
+2026-12-03T23:28:49.9305493Z   Downloaded shlex v2.0.1
+2026-12-03T23:28:49.9311934Z   Downloaded serde_derive v1.0.229
+2026-12-03T23:28:49.9327581Z   Downloaded zmij v1.0.23
+2026-12-03T23:28:49.9336593Z   Downloaded os_pipe v1.2.3
+2026-12-03T23:28:49.9343244Z   Downloaded thiserror v2.0.21
+2026-12-03T23:28:49.9370712Z   Downloaded symphonia-utils-xiph v0.5.5
+2026-12-03T23:28:49.9374408Z   Downloaded phf v0.11.3
+2026-12-03T23:28:49.9381112Z   Downloaded ab_glyph v0.2.32
+2026-12-03T23:28:49.9389074Z   Downloaded glow v0.17.0
+2026-12-03T23:28:49.9417361Z   Downloaded prost-derive v0.14.4
+2026-12-03T23:28:49.9422690Z   Downloaded petgraph v0.8.3
+2026-12-03T23:28:49.9534280Z   Downloaded form_urlencoded v1.2.2
+2026-12-03T23:28:49.9538330Z   Downloaded cap-fs-ext v3.4.6
+2026-12-03T23:28:49.9544999Z   Downloaded quinn-proto v0.11.19
+2026-12-03T23:28:49.9584946Z   Downloaded hashbrown v0.16.1
+2026-12-03T23:28:49.9613102Z   Downloaded encoding_rs v0.8.42
+2026-12-03T23:28:49.9678256Z   Downloaded x509-cert v0.2.5
+2026-12-03T23:28:49.9706669Z   Downloaded phf_generator v0.11.3
+2026-12-03T23:28:49.9712825Z   Downloaded gimli v0.33.0
+2026-12-03T23:28:49.9758509Z   Downloaded sha2 v0.10.9
+2026-12-03T23:28:49.9770955Z   Downloaded version_check v0.9.5
+2026-12-03T23:28:49.9778401Z   Downloaded autocfg v1.5.1
+2026-12-03T23:28:49.9785864Z   Downloaded unicode-width v0.1.14
+2026-12-03T23:28:49.9819274Z   Downloaded gethostname v1.1.0
+2026-12-03T23:28:49.9824264Z   Downloaded same-file v1.0.6
+2026-12-03T23:28:49.9830747Z   Downloaded rand v0.10.3
+2026-12-03T23:28:49.9851923Z   Downloaded rustls v0.23.46
+2026-12-03T23:28:49.9915655Z   Downloaded pollster v0.4.0
+2026-12-03T23:28:49.9921630Z   Downloaded libudev-sys v0.1.4
+2026-12-03T23:28:49.9925216Z   Downloaded adler2 v2.0.1
+2026-12-03T23:28:49.9931253Z   Downloaded symphonia v0.5.5
+2026-12-03T23:28:49.9937754Z   Downloaded gilrs-core v0.6.8
+2026-12-03T23:28:49.9953042Z   Downloaded multimap v0.10.1
+2026-12-03T23:28:49.9958496Z   Downloaded powerfmt v0.2.1
+2026-12-03T23:28:49.9965230Z   Downloaded hex v0.4.3
+2026-12-03T23:28:49.9973510Z   Downloaded logos v0.16.1
+2026-12-03T23:28:49.9982615Z   Downloaded quote v1.0.47
+2026-12-03T23:28:49.9995024Z   Downloaded fastrand v2.5.0
+2026-12-03T23:28:50.0002231Z   Downloaded ppv-lite86 v0.2.21
+2026-12-03T23:28:50.0009093Z   Downloaded percent-encoding v2.3.2
+2026-12-03T23:28:50.0013415Z   Downloaded glam v0.30.10
+2026-12-03T23:28:50.0150502Z   Downloaded fallible-iterator v0.3.0
+2026-12-03T23:28:50.0155480Z   Downloaded pp-rs v0.2.1
+2026-12-03T23:28:50.0163365Z   Downloaded filetime v0.2.29
+2026-12-03T23:28:50.0171059Z   Downloaded unicode_names2_generator v2.0.0
+2026-12-03T23:28:50.0176384Z   Downloaded embedded-io v0.4.0
+2026-12-03T23:28:50.0184160Z   Downloaded ab_glyph_rasterizer v0.1.10
+2026-12-03T23:28:50.0189703Z   Downloaded poly1305 v0.8.0
+2026-12-03T23:28:50.0201267Z   Downloaded litemap v0.8.3
+2026-12-03T23:28:50.0213801Z   Downloaded ambient-authority v0.0.2
+2026-12-03T23:28:50.0219869Z   Downloaded xcursor v0.3.11
+2026-12-03T23:28:50.0223819Z   Downloaded universal-hash v0.5.1
+2026-12-03T23:28:50.0227991Z   Downloaded parking_lot v0.12.5
+2026-12-03T23:28:50.0240517Z   Downloaded xkbcommon-dl v0.4.2
+2026-12-03T23:28:50.0245394Z   Downloaded rustc-hash v1.1.0
+2026-12-03T23:28:50.0249730Z   Downloaded fallible-streaming-iterator v0.1.9
+2026-12-03T23:28:50.0254323Z   Downloaded once_cell v1.21.4
+2026-12-03T23:28:50.0266311Z   Downloaded wayland-cursor v0.31.14
+2026-12-03T23:28:50.0271016Z   Downloaded zerovec v0.11.8
+2026-12-03T23:28:50.0302536Z   Downloaded dasp_sample v0.11.0
+2026-12-03T23:28:50.0307278Z   Downloaded errno v0.3.14
+2026-12-03T23:28:50.0314371Z   Downloaded unicode-xid v0.2.6
+2026-12-03T23:28:50.0319950Z   Downloaded symphonia-codec-vorbis v0.5.5
+2026-12-03T23:28:50.0326027Z   Downloaded spake2 v0.4.0
+2026-12-03T23:28:50.0333335Z   Downloaded scrypt v0.11.0
+2026-12-03T23:28:50.0340033Z   Downloaded typed-path v0.13.0
+2026-12-03T23:28:50.0372051Z   Downloaded wgpu-core v30.0.1
+2026-12-03T23:28:50.0430033Z   Downloaded cobs v0.3.0
+2026-12-03T23:28:50.0437222Z   Downloaded ipnet v2.12.2
+2026-12-03T23:28:50.0445720Z   Downloaded dpi v0.1.2
+2026-12-03T23:28:50.0451056Z   Downloaded rcgen v0.14.10
+2026-12-03T23:28:50.0463487Z   Downloaded pkcs12 v0.1.0
+2026-12-03T23:28:50.0480501Z   Downloaded tempfile v3.27.0
+2026-12-03T23:28:50.0493254Z   Downloaded addr2line v0.26.1
+2026-12-03T23:28:50.0503568Z   Downloaded calloop v0.13.0
+2026-12-03T23:28:50.0520538Z   Downloaded bit-set v0.10.0
+2026-12-03T23:28:50.0528003Z   Downloaded jobserver v0.1.35
+2026-12-03T23:28:50.0537715Z   Downloaded tinystr v0.8.4
+2026-12-03T23:28:50.0548135Z   Downloaded zune-core v0.4.12
+2026-12-03T23:28:50.0555560Z   Downloaded protox-parse v0.9.0
+2026-12-03T23:28:50.0566192Z   Downloaded thiserror v1.0.69
+2026-12-03T23:28:50.0589543Z   Downloaded unicode-bidi v0.3.18
+2026-12-03T23:28:50.0602435Z   Downloaded nom v7.1.3
+2026-12-03T23:28:50.0628668Z   Downloaded multiversion_no_op v1.0.0
+2026-12-03T23:28:50.0633089Z   Downloaded toml_parser v1.1.3+spec-1.1.0
+2026-12-03T23:28:50.0645287Z   Downloaded alsa-sys v0.3.1
+2026-12-03T23:28:50.0653125Z   Downloaded bumpalo v3.20.3
+2026-12-03T23:28:50.0668406Z   Downloaded serde_core v1.0.229
+2026-12-03T23:28:50.0683709Z   Downloaded lock_api v0.4.14
+2026-12-03T23:28:50.0691138Z   Downloaded document-features v0.2.12
+2026-12-03T23:28:50.0697853Z   Downloaded time v0.3.55
+2026-12-03T23:28:50.0767027Z   Downloaded xxhash-rust v0.8.19
+2026-12-03T23:28:50.0774643Z   Downloaded tar v0.4.46
+2026-12-03T23:28:50.0792423Z   Downloaded is-docker v0.2.0
+2026-12-03T23:28:50.0795938Z   Downloaded arrayvec v0.7.8
+2026-12-03T23:28:50.0805857Z   Downloaded ahash v0.8.12
+2026-12-03T23:28:50.0818415Z   Downloaded fs4 v1.1.0
+2026-12-03T23:28:50.0836927Z   Downloaded zerotrie v0.2.5
+2026-12-03T23:28:50.0857358Z   Downloaded der_derive v0.7.3
+2026-12-03T23:28:50.0865458Z   Downloaded displaydoc v0.2.7
+2026-12-03T23:28:50.0874804Z   Downloaded libsqlite3-sys v0.39.1
+2026-12-03T23:28:50.1125597Z   Downloaded chacha20 v0.9.1
+2026-12-03T23:28:50.1133997Z   Downloaded half v2.7.1
+2026-12-03T23:28:50.1148864Z   Downloaded getrandom v0.4.3
+2026-12-03T23:28:50.1166096Z   Downloaded owned_ttf_parser v0.25.1
+2026-12-03T23:28:50.1171189Z   Downloaded yoke v0.8.3
+2026-12-03T23:28:50.1181376Z   Downloaded symphonia-metadata v0.5.5
+2026-12-03T23:28:50.1188196Z   Downloaded prost v0.14.4
+2026-12-03T23:28:50.1196606Z   Downloaded rand v0.8.8
+2026-12-03T23:28:50.1213580Z   Downloaded snap v1.1.2
+2026-12-03T23:28:50.1224476Z   Downloaded fnv v1.0.7
+2026-12-03T23:28:50.1228907Z   Downloaded utf8_iter v1.0.4
+2026-12-03T23:28:50.1233220Z   Downloaded zopfli v0.8.4
+2026-12-03T23:28:50.1244944Z   Downloaded socket2 v0.6.5
+2026-12-03T23:28:50.1255745Z   Downloaded codespan-reporting v0.13.1
+2026-12-03T23:28:50.1288614Z   Downloaded cap-std v3.4.6
+2026-12-03T23:28:50.1302908Z   Downloaded icu_provider v2.3.1
+2026-12-03T23:28:50.1315377Z   Downloaded rustix v0.38.44
+2026-12-03T23:28:50.1431247Z   Downloaded des v0.8.1
+2026-12-03T23:28:50.1440168Z   Downloaded image-webp v0.2.4
+2026-12-03T23:28:50.1450687Z   Downloaded miniz_oxide v0.8.9
+2026-12-03T23:28:50.1464047Z   Downloaded prettyplease v0.2.37
+2026-12-03T23:28:50.1481286Z   Downloaded flate2 v1.1.10
+2026-12-03T23:28:50.1506646Z   Downloaded parking_lot_core v0.9.12
+2026-12-03T23:28:50.1516364Z   Downloaded wasm-encoder v0.263.0
+2026-12-03T23:28:50.1537689Z   Downloaded chacha20poly1305 v0.10.1
+2026-12-03T23:28:50.1545023Z   Downloaded indexmap v2.14.2
+2026-12-03T23:28:50.1566735Z   Downloaded xz4rust v0.2.3
+2026-12-03T23:28:50.1578628Z   Downloaded curve25519-dalek-derive v0.1.1
+2026-12-03T23:28:50.1583772Z   Downloaded vec_map v0.8.2
+2026-12-03T23:28:50.1588547Z   Downloaded yaml-rust2 v0.13.0
+2026-12-03T23:28:50.1605701Z   Downloaded mio v1.2.4
+2026-12-03T23:28:50.1635039Z   Downloaded anyhow v1.0.104
+2026-12-03T23:28:50.1657363Z   Downloaded rusqlite v0.41.1
+2026-12-03T23:28:50.1691695Z   Downloaded icu_locale_core v2.3.0
+2026-12-03T23:28:50.1722495Z   Downloaded zune-jpeg v0.4.21
+2026-12-03T23:28:50.1736495Z   Downloaded arboard v3.7.0
+2026-12-03T23:28:50.1750924Z   Downloaded nom v8.0.0
+2026-12-03T23:28:50.1779616Z   Downloaded cc v1.6.0
+2026-12-03T23:28:50.1798826Z   Downloaded idna v1.1.0
+2026-12-03T23:28:50.1820244Z   Downloaded idna_adapter v1.2.2
+2026-12-03T23:28:50.1823817Z   Downloaded symphonia-core v0.5.5
+2026-12-03T23:28:50.1841662Z   Downloaded logos-codegen v0.15.1
+2026-12-03T23:28:50.1864981Z   Downloaded cap-primitives v3.4.6
+2026-12-03T23:28:50.1911907Z   Downloaded lz4_flex v0.14.0
+2026-12-03T23:28:50.1922363Z   Downloaded tungstenite v0.30.0
+2026-12-03T23:28:50.1940461Z   Downloaded zerocopy-derive v0.8.60
+2026-12-03T23:28:50.1996086Z   Downloaded wgpu-core-deps-windows-linux-android v30.0.1
+2026-12-03T23:28:50.2001654Z   Downloaded wayland-client v0.31.15
+2026-12-03T23:28:50.2013939Z   Downloaded wast v263.0.0
+2026-12-03T23:28:50.2066255Z   Downloaded winnow v1.0.4
+2026-12-03T23:28:50.2115474Z   Downloaded png v0.18.1
+2026-12-03T23:28:50.2137698Z   Downloaded wit-parser v0.261.0
+2026-12-03T23:28:50.2312152Z   Downloaded tracing-core v0.1.36
+2026-12-03T23:28:50.2325618Z   Downloaded stable_deref_trait v1.2.1
+2026-12-03T23:28:50.2328520Z   Downloaded zerocopy v0.8.60
+2026-12-03T23:28:50.2427130Z   Downloaded tracing v0.1.44
+2026-12-03T23:28:50.2509531Z   Downloaded syn v2.0.119
+2026-12-03T23:28:50.2565098Z   Downloaded io-lifetimes v2.0.4
+2026-12-03T23:28:50.2573961Z   Downloaded serde_json v1.0.151
+2026-12-03T23:28:50.2610268Z   Downloaded prost-reflect v0.16.5
+2026-12-03T23:28:50.2676353Z   Downloaded simdutf8 v0.1.5
+2026-12-03T23:28:50.2686715Z   Downloaded x509-parser v0.18.1
+2026-12-03T23:28:50.2712203Z   Downloaded zip v9.1.3
+2026-12-03T23:28:50.2751074Z   Downloaded hashlink v0.12.2
+2026-12-03T23:28:50.2758873Z   Downloaded linux-raw-sys v0.4.15
+2026-12-03T23:28:50.3028837Z   Downloaded prost-types v0.14.4
+2026-12-03T23:28:50.3038359Z   Downloaded cms v0.2.3
+2026-12-03T23:28:50.3065378Z   Downloaded x11-dl v2.21.0
+2026-12-03T23:28:50.3080929Z   Downloaded hkdf v0.12.4
+2026-12-03T23:28:50.3094641Z   Downloaded time-macros v0.2.32
+2026-12-03T23:28:50.3106211Z   Downloaded zlib-rs v0.6.8
+2026-12-03T23:28:50.3137736Z   Downloaded ruzstd v0.9.1
+2026-12-03T23:28:50.3163736Z   Downloaded wl-clipboard-rs v0.9.4
+2026-12-03T23:28:50.3176743Z   Downloaded syn v3.0.6
+2026-12-03T23:28:50.3235464Z   Downloaded base64ct v1.8.3
+2026-12-03T23:28:50.3246117Z   Downloaded unicode-width v0.2.2
+2026-12-03T23:28:50.3281853Z   Downloaded curve25519-dalek v4.1.3
+2026-12-03T23:28:50.3327811Z   Downloaded pem-rfc7468 v0.7.0
+2026-12-03T23:28:50.3447843Z   Downloaded logos v0.15.1
+2026-12-03T23:28:50.3448317Z   Downloaded rustix v1.1.6
+2026-12-03T23:28:50.3513697Z   Downloaded ash v0.38.0+1.3.281
+2026-12-03T23:28:50.3596559Z   Downloaded miette v7.6.0
+2026-12-03T23:28:50.3620373Z   Downloaded winit v0.30.13
+2026-12-03T23:28:50.3730186Z   Downloaded icu_normalizer v2.3.0
+2026-12-03T23:28:50.3791838Z   Downloaded ring v0.17.14
+2026-12-03T23:28:50.4019713Z   Downloaded rusty-opus v1.0.2
+2026-12-03T23:28:50.4124624Z   Downloaded libc v0.2.190
+2026-12-03T23:28:50.4337936Z   Downloaded rustls-pki-types v1.15.1
+2026-12-03T23:28:50.4348687Z   Downloaded miette-derive v7.6.0
+2026-12-03T23:28:50.4354651Z   Downloaded der-parser v10.0.0
+2026-12-03T23:28:50.4371469Z   Downloaded aead v0.5.2
+2026-12-03T23:28:50.4377362Z   Downloaded block-padding v0.3.3
+2026-12-03T23:28:50.4381404Z   Downloaded presser v0.3.1
+2026-12-03T23:28:50.4389319Z   Downloaded rustc-demangle v0.1.28
+2026-12-03T23:28:50.4397705Z   Downloaded tokio v1.53.3
+2026-12-03T23:28:50.4611750Z   Downloaded quick-xml v0.41.0
+2026-12-03T23:28:50.4646534Z   Downloaded asn1-rs-derive v0.6.0
+2026-12-03T23:28:50.4651907Z   Downloaded linux-raw-sys v0.12.1
+2026-12-03T23:28:50.5024171Z   Downloaded ttf-parser v0.25.1
+2026-12-03T23:28:50.5071340Z   Downloaded heck v0.5.0
+2026-12-03T23:28:50.6206948Z ##[group]Run set -euo pipefail
+2026-12-03T23:28:50.6207285Z [36;1mset -euo pipefail[0m
+2026-12-03T23:28:50.6208017Z [36;1mpython3 integration/check_full.py "$HORIZON_PIN" --scratch "$HORIZON_SCRATCH" \[0m
+2026-12-03T23:28:50.6208579Z [36;1m  --target x86_64-unknown-linux-gnu --minimum-build-free-gib 6 \[0m
+2026-12-03T23:28:50.6208973Z [36;1m  2>&1 | tee ci-evidence/full-driver.txt[0m
+2026-12-03T23:28:50.6249632Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-03T23:28:50.6250015Z env:
+2026-12-03T23:28:50.6250232Z   CARGO_TERM_COLOR: never
+2026-12-03T23:28:50.6250471Z   CARGO_INCREMENTAL: 0
+2026-12-03T23:28:50.6250715Z   CARGO_BUILD_JOBS: 2
+2026-12-03T23:28:50.6250952Z   CARGO_PROFILE_DEV_DEBUG: 0
+2026-12-03T23:28:50.6251207Z   CARGO_PROFILE_TEST_DEBUG: 0
+2026-12-03T23:28:50.6251690Z   CARGO_HOME: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../neoforge-cargo
+2026-12-03T23:28:50.6252567Z   HORIZON_PIN: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-pin
+2026-12-03T23:28:50.6253266Z   HORIZON_SCRATCH: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-full
+2026-12-03T23:28:50.6253781Z   HORIZON_TELEMETRY_URL: off
+2026-12-03T23:28:50.6254043Z   RUSTFLAGS: -C debuginfo=0
+2026-12-03T23:28:50.6254302Z ##[endgroup]
+2026-12-03T23:28:50.6712686Z Disk preflight: 93,181,288,448 free bytes; reservation 6,442,450,944 bytes; additional source copy 0 bytes
+2026-12-03T23:28:50.9652371Z PASS: HEAD ae632edf48f6cae3ba52a5c81523ec712488c9cc, 14 provenance hashes + 15 integration hashes
+2026-12-03T23:28:50.9653034Z Preflight: 12354 verified source blobs, 0 missing; 189,381,347 materialized source bytes
+2026-12-03T23:28:50.9653773Z Disk preflight: 93,181,284,352 free bytes; reservation 6,442,450,944 bytes; additional source copy 189,381,347 bytes
+2026-12-03T23:28:51.5945223Z + cargo check --target x86_64-unknown-linux-gnu --locked -p horizon-client-lib --no-default-features
+2026-12-03T23:32:34.0015925Z + cargo check --target x86_64-unknown-linux-gnu --offline -p horizon-client-lib --no-default-features
+2026-12-03T23:33:19.1938990Z + cargo tree --target x86_64-unknown-linux-gnu --offline --locked -p horizon-client-lib --no-default-features -e normal -i horizon-neoforge-compat -f {p} [{f}]
+2026-12-03T23:33:19.4006677Z + cargo tree --target x86_64-unknown-linux-gnu --offline --locked -p horizon-client-lib --no-default-features -e normal,dev -i horizon-neoforge-compat -f {p} [{f}]
+2026-12-03T23:33:19.6198168Z + cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib neoforge_compat_bridge::tests::
+2026-12-03T23:40:27.2006578Z + cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib early_configuration
+2026-12-03T23:40:27.5895343Z + cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib ordered_owner_tests
+2026-12-03T23:40:37.8993359Z + cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-protocol --no-default-features --lib neoforge_configuration_framing_tests
+2026-12-03T23:41:21.1675937Z + cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-protocol --no-default-features --lib neoforge_command_tree_tests
+2026-12-03T23:41:21.3456285Z + cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-protocol --no-default-features --lib neoforge_attribute_tests
+2026-12-03T23:41:21.5231107Z + cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::tests::
+2026-12-03T23:41:22.5975140Z PASS: HEAD ae632edf48f6cae3ba52a5c81523ec712488c9cc, 14 provenance hashes + 15 integration hashes
+2026-12-03T23:41:22.5976449Z PASS: full patched client + actual companion typecheck, engine/TCP/vanilla-Horizon tests, test-profile isolated to the unit-test build, scripted stock peer reaches the actual play route and a scripted mod peer exchanges one plug channel with a test-only mod there, in the unit-test build only. NOT a NeoForge server join or semantic content validation.
+2026-12-03T23:41:22.6108527Z ##[group]Run mkdir -p ci-evidence
+2026-12-03T23:41:22.6108773Z [36;1mmkdir -p ci-evidence[0m
+2026-12-03T23:41:22.6108992Z [36;1mif [ -f "$HORIZON_SCRATCH/full-check.log" ]; then[0m
+2026-12-03T23:41:22.6109281Z [36;1m  cp "$HORIZON_SCRATCH/full-check.log" ci-evidence/full-check.txt[0m
+2026-12-03T23:41:22.6109526Z [36;1mfi[0m
+2026-12-03T23:41:22.6109707Z [36;1mdf -h "$RUNNER_TEMP" > ci-evidence/disk-after.txt[0m
+2026-12-03T23:41:22.6109972Z [36;1mprintf '%s\n' "Commit: $GITHUB_SHA" "Run: $GITHUB_RUN_ID" \[0m
+2026-12-03T23:41:22.6110317Z [36;1m  'This job does not test a NeoForge server join or semantic content application.' \[0m
+2026-12-03T23:41:22.6110607Z [36;1m  > ci-evidence/scope.txt[0m
+2026-12-03T23:41:22.6139170Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-03T23:41:22.6139414Z env:
+2026-12-03T23:41:22.6139573Z   CARGO_TERM_COLOR: never
+2026-12-03T23:41:22.6139747Z   CARGO_INCREMENTAL: 0
+2026-12-03T23:41:22.6139910Z   CARGO_BUILD_JOBS: 2
+2026-12-03T23:41:22.6140129Z   CARGO_PROFILE_DEV_DEBUG: 0
+2026-12-03T23:41:22.6140305Z   CARGO_PROFILE_TEST_DEBUG: 0
+2026-12-03T23:41:22.6140619Z   CARGO_HOME: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../neoforge-cargo
+2026-12-03T23:41:22.6141083Z   HORIZON_PIN: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-pin
+2026-12-03T23:41:22.6141541Z   HORIZON_SCRATCH: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-full
+2026-12-03T23:41:22.6141875Z   HORIZON_TELEMETRY_URL: off
+2026-12-03T23:41:22.6142068Z   RUSTFLAGS: -C debuginfo=0
+2026-12-03T23:41:22.6142245Z ##[endgroup]
+2026-12-03T23:41:22.6253098Z ##[group]Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+2026-12-03T23:41:22.6253386Z with:
+2026-12-03T23:41:22.6253596Z   name: horizon-full-60749037af53009c8fe5b6b1e8f3f40408860800-1
+2026-12-03T23:41:22.6253845Z   path: ci-evidence/*.txt
+2026-12-03T23:41:22.6254016Z   retention-days: 7
+2026-12-03T23:41:22.6254216Z   if-no-files-found: warn
+2026-12-03T23:41:22.6254385Z   compression-level: 6
+2026-12-03T23:41:22.6254543Z   overwrite: false
+2026-12-03T23:41:22.6254701Z   include-hidden-files: false
+2026-12-03T23:41:22.6254872Z env:
+2026-12-03T23:41:22.6255020Z   CARGO_TERM_COLOR: never
+2026-12-03T23:41:22.6255173Z   CARGO_INCREMENTAL: 0
+2026-12-03T23:41:22.6255320Z   CARGO_BUILD_JOBS: 2
+2026-12-03T23:41:22.6255472Z   CARGO_PROFILE_DEV_DEBUG: 0
+2026-12-03T23:41:22.6255638Z   CARGO_PROFILE_TEST_DEBUG: 0
+2026-12-03T23:41:22.6255931Z   CARGO_HOME: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../neoforge-cargo
+2026-12-03T23:41:22.6256421Z   HORIZON_PIN: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-pin
+2026-12-03T23:41:22.6256853Z   HORIZON_SCRATCH: /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat/../horizon-full
+2026-12-03T23:41:22.6257172Z   HORIZON_TELEMETRY_URL: off
+2026-12-03T23:41:22.6257345Z   RUSTFLAGS: -C debuginfo=0
+2026-12-03T23:41:22.6257670Z ##[endgroup]
+2026-12-03T23:41:22.7572196Z (node:15800) [DEP0040] DeprecationWarning: The `punycode` module is deprecated. Please use a userland alternative instead.
+2026-12-03T23:41:22.7573020Z (Use `node --trace-deprecation ...` to show where the warning was created)
+2026-12-03T23:41:22.7687217Z With the provided path, there will be 12 files uploaded
+2026-12-03T23:41:22.7688118Z Artifact name is valid!
+2026-12-03T23:41:22.7689103Z Root directory input is valid!
+2026-12-03T23:41:23.2267172Z Beginning upload of artifact content to blob storage
+2026-12-03T23:41:23.3617705Z (node:15800) [DEP0169] DeprecationWarning: `url.parse()` behavior is not standardized and prone to errors that have security implications. Use the WHATWG URL API instead. CVEs are not issued for `url.parse()` vulnerabilities.
+2026-12-03T23:41:23.4334404Z Uploaded bytes 29036
+2026-12-03T23:41:23.4488124Z Finished uploading artifact content to blob storage!
+2026-12-03T23:41:23.4488682Z SHA256 digest of uploaded artifact zip is f66502351946891ffa1eb44abb6940783978250ad3a04e0752e80372760227c3
+2026-12-03T23:41:23.4489348Z Finalizing artifact upload
+2026-12-03T23:41:23.7573178Z Artifact horizon-full-60749037af53009c8fe5b6b1e8f3f40408860800-1.zip successfully finalized. Artifact ID 15784757711
+2026-12-03T23:41:23.7574241Z Artifact horizon-full-60749037af53009c8fe5b6b1e8f3f40408860800-1 has been successfully uploaded! Final size is 29036 bytes. Artifact ID is 15784757711
+2026-12-03T23:41:23.7579633Z Artifact download URL: https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/47226488216/artifacts/15784757711
+2026-12-03T23:41:23.7769483Z Post job cleanup.
+2026-12-03T23:41:23.8456211Z [command]/usr/bin/git version
+2026-12-03T23:41:23.8477854Z git version 2.56.1
+2026-12-03T23:41:23.8503220Z Temporarily overriding HOME='/home/runner/work/_temp/882ee861-720a-4b8f-908d-a001ba559f25' before making global git config changes
+2026-12-03T23:41:23.8504139Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-03T23:41:23.8507199Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat
+2026-12-03T23:41:23.8535850Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-03T23:41:23.8561576Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-03T23:41:23.8762202Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-03T23:41:23.8788031Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-03T23:41:23.8968506Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-03T23:41:23.8996759Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-03T23:41:23.9298478Z Cleaning up orphan processes
+2026-12-03T23:41:23.9539743Z ##[warning]Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@11d5960a326750d5838078e36cf38b85af677262, actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/

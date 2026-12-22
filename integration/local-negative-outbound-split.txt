@@ -1,0 +1,51 @@
+Local negative checks for negotiated serverbound split emission (worker, 2026-11-29T22:20:28Z).
+Source: patched Horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc + integration/horizon-early-configuration.patch (this commit).
+Each mutation undoes one mechanism; the targeted companion outbound-split tests must FAIL; the source is restored afterwards.
+Mutations: unsplit = never split (emit oversized originals as-is); grant = admit over-limit replies without an outbound grant
+(net/early_configuration.rs); verify = ignore fragment verification failures; revoke = ignore a serverbound grant withdrawn
+in the epoch; raw = let a bridge reply on neoforge:split through. Not discriminated: re-sync of the grant immediately before
+emission (asynchronous revocation; defence in depth).
+
+== baseline (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_raw_split_replies_and_revoked_serverbound_grant_refuse ... ok
+test net::ordered_owner_tests::companion::owner_oversized_reply_is_split_once_under_a_negotiated_serverbound_grant ... ok
+test net::ordered_owner_tests::companion::owner_oversized_reply_without_serverbound_grant_refuses_before_any_write ... ok
+test net::ordered_owner_tests::companion::owner_verifies_split_encoding_and_admits_nothing_on_failure ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 4670 filtered out; finished in 0.01s
+== unsplit (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_oversized_reply_is_split_once_under_a_negotiated_serverbound_grant ... FAILED
+test net::ordered_owner_tests::companion::owner_verifies_split_encoding_and_admits_nothing_on_failure ... FAILED
+test net::ordered_owner_tests::companion::owner_raw_split_replies_and_revoked_serverbound_grant_refuse ... FAILED
+test net::ordered_owner_tests::companion::owner_oversized_reply_without_serverbound_grant_refuses_before_any_write ... ok
+test result: FAILED. 8 passed; 3 failed; 0 ignored; 0 measured; 4670 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== grant (net/early_configuration.rs)
+test net::ordered_owner_tests::companion::owner_raw_split_replies_and_revoked_serverbound_grant_refuse ... ok
+test net::ordered_owner_tests::companion::owner_oversized_reply_is_split_once_under_a_negotiated_serverbound_grant ... ok
+test net::ordered_owner_tests::companion::owner_verifies_split_encoding_and_admits_nothing_on_failure ... ok
+test net::ordered_owner_tests::companion::owner_oversized_reply_without_serverbound_grant_refuses_before_any_write ... FAILED
+test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 4670 filtered out; finished in 10.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== verify (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_raw_split_replies_and_revoked_serverbound_grant_refuse ... ok
+test net::ordered_owner_tests::companion::owner_oversized_reply_is_split_once_under_a_negotiated_serverbound_grant ... ok
+test net::ordered_owner_tests::companion::owner_oversized_reply_without_serverbound_grant_refuses_before_any_write ... ok
+test net::ordered_owner_tests::companion::owner_verifies_split_encoding_and_admits_nothing_on_failure ... FAILED
+test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 4670 filtered out; finished in 10.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== revoke (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_oversized_reply_is_split_once_under_a_negotiated_serverbound_grant ... ok
+test net::ordered_owner_tests::companion::owner_oversized_reply_without_serverbound_grant_refuses_before_any_write ... ok
+test net::ordered_owner_tests::companion::owner_verifies_split_encoding_and_admits_nothing_on_failure ... ok
+test net::ordered_owner_tests::companion::owner_raw_split_replies_and_revoked_serverbound_grant_refuse ... FAILED
+test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 4670 filtered out; finished in 10.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== raw (net/early_configuration.rs)
+test net::ordered_owner_tests::companion::owner_oversized_reply_is_split_once_under_a_negotiated_serverbound_grant ... ok
+test net::ordered_owner_tests::companion::owner_oversized_reply_without_serverbound_grant_refuses_before_any_write ... ok
+test net::ordered_owner_tests::companion::owner_verifies_split_encoding_and_admits_nothing_on_failure ... ok
+test net::ordered_owner_tests::companion::owner_raw_split_replies_and_revoked_serverbound_grant_refuse ... FAILED
+test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 4670 filtered out; finished in 10.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+RESTORED
+ALLDONE

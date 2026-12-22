@@ -1,0 +1,17 @@
+# Local validation, enum inventory (worker sandbox, Linux x86_64)
+Wed Dec  2 17:37:55 UTC 2026
+7a13417896cfcd0f36f04074341b978182e843d3
+Base (7a13417, rust 1.85.1 cargo test --locked): 208 passed across all targets, 0 failed
+FMT_OK
+debug passed: 214
+0
+release passed: 214
+    Checking horizon-neoforge-compat v0.1.0 (/workspace/horizon-neoforge-compat)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.73s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.00s
+   Generated /workspace/horizon-neoforge-compat/target/doc/horizon_neoforge_compat/index.html and 2 other files
+
+Mutation: Rarity -> CLIENTBOUND: 2 of 6 inventory tests FAILED (expected). Removing Boat$Type: 2 of 6 FAILED (expected).
+Scratch consumer crate with path dependency: lock entry dependency-free; calling new_test_profile_stock_enums -> E0599 (not compiled without feature).
+Verified extensible-enum-inventory-21.1.248.json against pinned NeoForge 21.1.248 userdev and sources artifacts
+Note: rust 1.85.1 clippy flags pre-existing src/bin/codec-reference.rs format_collect; 1.97.0 (hosted) does not.

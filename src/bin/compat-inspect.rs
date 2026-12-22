@@ -1,6 +1,6 @@
 //! Offline payload inspection only. Never connects to a server.
 use horizon_neoforge_compat::{
-    codec::*, extension::Extensions, registry::Snapshot, session::Session, Error, Result,
+    codec::*, extension::Extensions, launcher, registry::Snapshot, session::Session, Error, Result,
 };
 use std::{fs::File, io::Read};
 fn run() -> Result<()> {
@@ -23,8 +23,24 @@ fn run() -> Result<()> {
     }
     if args.len() != 2 {
         return Err(Error::Invalid(
-            "usage: compat-inspect common-demo | (version|register|dinnerbone|frozen) FILE",
+            "usage: compat-inspect common-demo | (version|register|dinnerbone|frozen|launcher-profile) FILE",
         ));
+    }
+    if args[0] == "launcher-profile" {
+        let file =
+            File::open(&args[1]).map_err(|e| Error::Handler(format!("open profile: {e}")))?;
+        let mut bytes = Vec::new();
+        file.take((launcher::MAX_PROFILE_TEXT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| Error::Handler(format!("read profile: {e}")))?;
+        if bytes.len() > launcher::MAX_PROFILE_TEXT_BYTES {
+            return Err(Error::Limit("launch profile text bytes"));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::Utf8)?;
+        let profile = launcher::LaunchProfile::parse_kv(text)?;
+        println!("{}", profile.summary());
+        println!("NOT joined; production finish refusals remain");
+        return Ok(());
     }
     let file = File::open(&args[1]).map_err(|e| Error::Handler(format!("open fixture: {e}")))?;
     let mut bytes = Vec::new();

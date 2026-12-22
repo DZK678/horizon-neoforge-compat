@@ -1,0 +1,145 @@
+# Local validation — stock empty world (GOAL.md step 6), one bounded isolated run
+# Worker: medium, Rust 1.97.0, Horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc, NeoForge 21.1.248 server, no mods
+# Test-profile, unit-test build only. Production still CANNOT JOIN (finish refusals unchanged).
+
+## client (cargo test ... live_stock_empty_world_stays_through_spawn -- --ignored --exact)
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::live_stock_empty_world_stays_through_spawn ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4702 filtered out; finished in 40.03s
+HORIZON_WORLD result=connected at deadline, closed by client elapsed_ms=40028
+HORIZON_WORLD joined=true login_player=Some(1) first_chunk=Some((0, 0))
+HORIZON_WORLD counts={"ChangeDifficulty": 1, "ChunkBatchFinished": 1, "ChunkBatchStart": 1, "ContainerSetContent": 1, "CustomPayload": 2, "EntityEvent": 1, "GameEvent": 1, "InitializeBorder": 1, "LevelChunkWithLight": 9, "Login": 1, "PlayerAbilities": 1, "PlayerInfoUpdate": 3, "PlayerPosition": 1, "RecipeBookAdd": 2, "RecipeBookSettings": 2, "ServerData": 1, "SetChunkCacheCenter": 1, "SetDefaultSpawnPosition": 1, "SetEntityData": 1, "SetExperience": 1, "SetHealth": 1, "SetHeldSlot": 1, "SetTime": 41, "TickingState": 1, "TickingStep": 1, "UpdateAdvancements": 1, "UpdateAttributes": 1, "UpdateRecipes": 1}
+HORIZON_WORLD entities=[]
+HORIZON_WORLD attributes=[(1, [13, 26, 8, 28])]
+HORIZON_WORLD containers=[(0, 46, 0)]
+HORIZON_WORLD unknown_ids={}
+HORIZON_WORLD decode_error=commands: Server sent an impossible command tree
+
+## server log excerpt (startup, join/leave only)
+[02Dec2026 20:42:11.756] [main/INFO] [cpw.mods.modlauncher.Launcher/MODLAUNCHER]: ModLauncher running: args [--launchTarget, forgeserver, --fml.neoForgeVersion, 21.1.248, --fml.fmlVersion, 4.0.43, --fml.mcVersion, 1.21.1, --fml.neoFormVersion, 20240808.144430, nogui]
+[02Dec2026 20:42:11.758] [main/INFO] [cpw.mods.modlauncher.Launcher/MODLAUNCHER]: ModLauncher 11.0.5+main.901c6ea8 starting: java version 21.0.13.1 by Eclipse Adoptium; OS Linux arch amd64 version 7.3.4
+[02Dec2026 20:42:11.825] [main/INFO] [mixin/]: SpongePowered MIXIN Subsystem Version=0.8.7 Source=union:<server-dir>/libraries/net/fabricmc/sponge-mixin/0.15.2+mixin.0.8.7/sponge-mixin-0.15.2+mixin.0.8.7.jar%2373!/ Service=ModLauncher Env=SERVER
+		NeoForge 21.1.248 (neoforge)
+[02Dec2026 20:42:14.878] [modloading-worker-0/INFO] [net.neoforged.neoforge.common.NeoForgeMod/NEOFORGE-MOD]: NeoForge mod loading, version 21.1.248, for MC 1.21.1
+[02Dec2026 20:42:16.066] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Starting minecraft server version 1.21.1
+[02Dec2026 20:42:16.184] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Preparing level "world"
+[02Dec2026 20:42:16.464] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Preparing start region for dimension minecraft:overworld
+[02Dec2026 20:42:16.477] [Worker-Main-13/INFO] [net.minecraft.server.level.progress.LoggerChunkProgressListener/]: Preparing spawn area: 2%
+[02Dec2026 20:42:16.557] [Server thread/INFO] [net.minecraft.server.dedicated.DedicatedServer/]: Done (0.392s)! For help, type "help"
+[02Dec2026 20:42:18.093] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Tester joined the game
+[02Dec2026 20:42:57.933] [Server thread/INFO] [net.minecraft.server.network.ServerGamePacketListenerImpl/]: Tester lost connection: Disconnected
+[02Dec2026 20:42:57.933] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Tester left the game
+[02Dec2026 20:42:59.987] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Stopping the server
+[02Dec2026 20:43:00.033] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Stopping server
+
+## teardown
+listeners before:
+server ready=1 after 6s
+listeners while up:
+tcp 0100007F 25565
+java procs after: 0
+listeners after:
+mods in server dir: 0
+
+Fresh full check_full of the edited tree (Rust 1.97.0), 2026-12-02T20:54:50Z:
+PASS: full patched client + actual companion typecheck, engine/TCP/vanilla-Horizon tests, test-profile isolated to the unit-test build, scripted stock peer reaches the actual play route and a scripted mod peer exchanges one plug channel with a test-only mod there, in the unit-test build only. NOT a NeoForge server join or semantic content validation.
+RC=0
+
+# ---------------------------------------------------------------------------
+# Re-run after the test-profile command-tree prune (same exact server, no mods,
+# fresh world, loopback, offline; Capy's existing EULA agreement recorded only in
+# the isolated server dir). Commit: see git log. 2026-12-02 21:09-21:11 UTC.
+# An earlier attempt at 21:04 got the same tree and /list reply but FAILED its own
+# reply assertion (it searched NBT Debug output, where strings print as bytes);
+# the observer now searches the NBT's printable bytes. Nothing else changed.
+
+## client (cargo test ... live_stock_empty_world_stays_through_spawn -- --ignored --exact)
+test net::ordered_owner_tests::test_only_play::tests::live_stock_empty_world_stays_through_spawn ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4702 filtered out; finished in 40.04s
+HORIZON_WORLD result=connected at deadline, closed by client elapsed_ms=40033
+HORIZON_WORLD joined=true login_player=Some(1) first_chunk=Some((0, -1))
+HORIZON_WORLD counts={"ChangeDifficulty": 1, "ChunkBatchFinished": 1, "ChunkBatchStart": 1, "Commands": 1, "ContainerSetContent": 1, "CustomPayload": 2, "EntityEvent": 1, "GameEvent": 1, "InitializeBorder": 1, "LevelChunkWithLight": 9, "Login": 1, "PlayerAbilities": 1, "PlayerInfoUpdate": 3, "PlayerPosition": 1, "RecipeBookAdd": 2, "RecipeBookSettings": 2, "ServerData": 1, "SetChunkCacheCenter": 1, "SetDefaultSpawnPosition": 1, "SetEntityData": 1, "SetExperience": 1, "SetHealth": 1, "SetHeldSlot": 1, "SetTime": 41, "SystemChat": 1, "TickingState": 1, "TickingStep": 1, "UpdateAdvancements": 1, 
+HORIZON_WORLD entities=[]
+HORIZON_WORLD attributes=[(1, [13, 26, 8, 28])]
+HORIZON_WORLD containers=[(0, 46, 0)]
+HORIZON_WORLD unknown_ids={}
+HORIZON_WORLD commands nodes=39 root_children=12 showfile_children=Some([])
+HORIZON_WORLD commands root=["me", "help", "list", "msg", "tell", "w", "random", "teammsg", "tm", "trigger", "neoforge", "config"]
+HORIZON_WORLD command_sent=Some("/list: Ok(())")
+HORIZON_WORLD system_chat=....translate..commands.list.players...with........................clickEvent...action..suggest_command...value../tell Tester ....extra.......Tester...hoverEvent...action..show_entity...contents...id........r%<...-........name..Tester...type..minecraft:player.....insertion..Tester...text....
+
+## server log excerpt (join/leave and ERROR lines only)
+[02Dec2026 21:09:21.023] [main/ERROR] [net.minecraft.server.dedicated.DedicatedServerProperties/]: No key layers in MapLike[{}]
+[02Dec2026 21:10:23.975] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Tester joined the game
+[02Dec2026 21:11:03.744] [Server thread/INFO] [net.minecraft.server.network.ServerGamePacketListenerImpl/]: Tester lost connection: Disconnected
+[02Dec2026 21:11:03.745] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Tester left the game
+
+## teardown
+server ready=1 after 6s
+listeners while up:
+tcp 0100007F 25565
+java procs after: 0
+listeners after:
+mods in server dir: 0
+
+# ---------------------------------------------------------------------------
+# Content run (HORIZON_WORLD_EXPECT=content), same exact server, no mods, fresh
+# world, loopback, offline; operator-local console commands after the join.
+# 2026-12-02 21:35-21:37 UTC, with the attribute filter. The run before it
+# (21:29, before the filter and the bundle tally) showed, from the same commands:
+HORIZON_WORLD entities=[]
+HORIZON_WORLD attributes=[(1, [(28, 0.0), (13, 3.0), (8, 4.5), (26, 0.10000000149011612)]), (1, [(31, 0.45)]), (1, [(31, 1.25)]), (1, [(32, 33.0)]), (1, [(33, 1.0)])]
+# i.e. NeoForge swim_speed 1.25 under pinned 31 (= sneaking_speed), nametag 33
+# under 32, creative_flight 1 under 33; and its observer missed the pig because
+# AddEntity travels inside Event::Bundle. It failed on the pig assertion.
+
+## raw 1.21.1 ids (that server jar's own data reports)
+# vanilla 1.21.1 server jar --reports (raw protocol ids)
+minecraft:air [(0, None)]
+minecraft:bedrock [(79, None)]
+minecraft:dirt [(10, None)]
+minecraft:grass_block [(8, {'snowy': 'true'}), (9, {'snowy': 'false'})]
+minecraft:gold_block [(2091, None)]
+entity minecraft:pig 77
+item minecraft:crafting_table 300
+attributes 31 ; sneaking_speed 25 spawn_reinforcements 26 step_height 27
+e3bc55693e93cda0188f2e60aea28113fc647c5e85a15fa3d1b347349231b4bb  <server-dir>/libraries/net/minecraft/server/1.21.1/server-1.21.1.jar
+
+## client
+test net::ordered_owner_tests::test_only_play::tests::live_stock_empty_world_stays_through_spawn ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4702 filtered out; finished in 40.03s
+HORIZON_WORLD result=connected at deadline, closed by client elapsed_ms=40028
+HORIZON_WORLD joined=true login_player=Some(1) first_chunk=Some((-1, -1))
+HORIZON_WORLD counts={"AddEntity": 2, "BlockUpdate": 1, "ChangeDifficulty": 1, "ChunkBatchFinished": 1, "ChunkBatchStart": 1, "Commands": 1, "ContainerSetContent": 1, "ContainerSetSlot": 1, "CustomPayload": 2, "EntityEvent": 1, "GameEvent": 1, "InitializeBorder": 1, "LevelChunkWithLight": 9, "LightUpdate": 1, "Login": 1, "MoveEntityPos": 2, "PlayerAbilities": 1, "PlayerInfoUpdate": 4, "PlayerPosition": 1, "RecipeBookAdd": 2, "RecipeBookSettings": 2, "RemoveEntities": 2, "ServerData": 1, "SetChunkCacheCenter": 1, "SetDefaultSpawnPosition": 1, "SetEntityData": 5, "SetEntityMotion": 1, "SetExperience": 2, "SetHealth": 1, "SetHeldSlot": 1, "SetTime": 41, "Sound": 1, "SystemChat": 1, "TickingState": 1, "TickingStep": 1, "UpdateAdvancements": 2, "UpdateAttributes": 5, "UpdateRecipes": 1}
+HORIZON_WORLD entities=[(2, 101, [5.5, -60.0, 5.5]), (3, 72, [-7.5, -58.68000000715256, -3.5])] bundles=2
+HORIZON_WORLD chunk_0_0_section_0_column=Some(([88, 10, 10, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], true))
+HORIZON_WORLD block_updates=[([3, -60, 3], 3830)]
+HORIZON_WORLD slots=[(0, 36, 405, 3)]
+HORIZON_WORLD attributes=[(1, [(8, 4.5), (28, 0.0), (13, 3.0), (26, 0.10000000149011612)]), (1, [(31, 0.45)]), (1, []), (1, []), (1, [])]
+HORIZON_WORLD containers=[(0, 46, 0)]
+HORIZON_WORLD unknown_ids={}
+HORIZON_WORLD commands nodes=39 root_children=12 showfile_children=Some([])
+HORIZON_WORLD commands root=["me", "help", "list", "msg", "tell", "w", "random", "teammsg", "tm", "trigger", "neoforge", "config"]
+HORIZON_WORLD command_sent=Some("/list: Ok(())")
+HORIZON_WORLD system_chat=....translate..commands.list.players...with........................clickEvent...action..suggest_command...value../tell Tester ....extra.......Tester...hoverEvent...action..show_entity...contents...id........r%<...-........name..Tester...type..minecraft:player.....insertion..Tester...text....
+
+## server log excerpt
+[02Dec2026 21:35:33.760] [main/ERROR] [net.minecraft.server.dedicated.DedicatedServerProperties/]: No key layers in MapLike[{}]
+[02Dec2026 21:37:01.195] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Tester joined the game
+[02Dec2026 21:37:04.363] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Changed the block at 3, -60, 3
+[02Dec2026 21:37:05.362] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Summoned new Pig
+[02Dec2026 21:37:06.360] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Gave 3 [Crafting Table] to Tester
+[02Dec2026 21:37:07.353] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Base value for attribute Sneaking Speed for entity Tester set to 0.45
+[02Dec2026 21:37:08.352] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Base value for attribute Swim Speed for entity Tester set to 1.25
+[02Dec2026 21:37:09.352] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Base value for attribute Nametag Render Distance for entity Tester set to 33.0
+[02Dec2026 21:37:10.352] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Base value for attribute Creative Flight for entity Tester set to 1.0
+[02Dec2026 21:37:41.052] [Server thread/INFO] [net.minecraft.server.network.ServerGamePacketListenerImpl/]: Tester lost connection: Disconnected
+[02Dec2026 21:37:41.053] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: Tester left the game
+
+## teardown
+java procs after: 0
+listeners after: (none)
+mods in server dir: 0
+Pointed tests after the change: horizon-protocol `neoforge_` filter 35 passed
+(command tree 8, attributes 4, framing 22, +1); client lib test build OK;
+integration/check.py PASS; unittests OK. Full check_full NOT re-run for this commit.

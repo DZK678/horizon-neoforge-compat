@@ -1,0 +1,75 @@
+   Compiling horizon-neoforge-compat v0.1.0 (/home/runner/work/horizon-neoforge-compat/horizon-neoforge-compat)
+    Finished `dev` profile [unoptimized] target(s) in 0.82s
+warning: method `plug_route` is never used
+   --> /tmp/compat-bridge-wgjhqiap/endpoint_include.rs:555:19
+    |
+431 | impl Profile {
+    | ------------ method in this implementation
+...
+555 |     pub(crate) fn plug_route(&self) -> Option<&Arc<dyn PlugRoute>> {
+    |                   ^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: methods `outbound_split_ready`, `split_grant`, `play_split_grant`, and `committed_play_split_grant` are never used
+   --> /tmp/compat-bridge-wgjhqiap/endpoint_include.rs:679:19
+    |
+607 | impl Endpoint<'_> {
+    | ----------------- methods in this implementation
+...
+679 |     pub(crate) fn outbound_split_ready(&self) -> bool {
+    |                   ^^^^^^^^^^^^^^^^^^^^
+...
+692 |     pub(crate) fn split_grant(&self) -> SplitGrant {
+    |                   ^^^^^^^^^^^
+...
+699 |     pub(crate) fn play_split_grant(&self) -> SplitGrant {
+    |                   ^^^^^^^^^^^^^^^^
+...
+708 |     pub(crate) fn committed_play_split_grant(&self) -> SplitGrant {
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: 2 warnings emitted
+
+
+running 36 tests
+test compat_bridge::tests::actual_bridge_reset_is_terminal_and_new_factory_epoch_is_independent ... ok
+test compat_bridge::tests::actual_wire_query_setup_common_then_finish_refusal ... ok
+test compat_bridge::tests::failure_payload_never_becomes_success ... ok
+test compat_bridge::tests::inventory_is_checked_before_registration_provider_runs ... ok
+test compat_bridge::tests::inventory_mismatch_never_constructs_loader_state ... ok
+test compat_bridge::tests::companion_split_handler_round_trips_serverbound_originals ... ok
+test compat_bridge::tests::companion_split_handler_round_trips_serverbound_play_originals ... ok
+test compat_bridge::tests::peer_announcements_cannot_enable_unimplemented_required_tasks ... ok
+test compat_bridge::tests::peer_setup_cannot_select_a_feature_inventory_the_host_never_attested ... ok
+test compat_bridge::tests::compat_bridge_split_grants_follow_loader_unregister_failure_and_announcements ... ok
+test compat_bridge::tests::peer_setup_cannot_select_enum_channels_the_host_never_attested ... ok
+test compat_bridge::tests::play_split_grant_requires_selected_play_channel_and_not_configuration_alone ... ok
+test compat_bridge::tests::production_factory_never_finishes_even_with_the_engine_opt_in ... ok
+test compat_bridge::tests::plug_channel_the_server_did_not_select_is_refused_not_delivered ... ok
+test compat_bridge::tests::serverbound_split_registration_grants_only_outbound_split ... ok
+test compat_bridge::tests::plug_activates_only_after_the_test_finish_and_delivers_its_channel ... ok
+test compat_bridge::tests::split_registrations_for_matches_exact_installed_host_handlers ... ok
+test compat_bridge::tests::split_grant_follows_the_selected_setup_of_a_handler_backed_registration ... ok
+test compat_bridge::tests::test_play_factory_checks_inventory_and_starts_fresh_epochs ... ok
+test compat_bridge::tests::test_play_bridge_without_the_engine_opt_in_keeps_the_latch ... ok
+test compat_bridge::tests::unavailable_host_inventory_never_offers_feature_or_split_support ... ok
+test compat_bridge::tests::unknown_required_task_and_reconnect_cleanup ... ok
+test compat_bridge::tests::test_play_endpoint_finishes_after_every_stock_task ... ok
+test net::early_configuration::tests::configuration_policy_can_only_tighten_bounded_defaults ... ok
+test net::early_configuration::tests::early_loader_delivery_preserves_body_and_replies_without_an_accepted_horizon_epoch ... ok
+test net::early_configuration::tests::finish_refuses_pending_tasks_and_drop_resets_before_next_epoch ... ok
+test net::early_configuration::tests::invalid_batch_is_rejected_whole_and_even_optimistic_bridge_cannot_enter_play ... ok
+test net::early_configuration::tests::payload_refusal_diagnostics_do_not_reflect_invalid_or_unbounded_identifiers ... ok
+test net::early_configuration::tests::profile_rejects_wrong_baselines_and_reserved_or_duplicate_adapters ... ok
+test net::early_configuration::tests::successful_host_completions_remain_in_begin_order ... ok
+test net::early_configuration::tests::undeclared_or_oversized_payloads_never_reach_bridge ... ok
+test net::early_configuration::tests::unsupported_neoforge_tasks_poison_the_epoch_and_cannot_finish ... ok
+test net::early_configuration::tests::unwinding_external_bridge_panic_poisoned_epoch_cannot_resume_or_finish ... ok
+test compat_bridge::tests::test_play_refuses_until_every_stock_task_completed ... ok
+test compat_bridge::tests::plug_never_activates_without_the_engine_opt_in_or_every_stock_task ... ok
+test net::early_configuration::tests::later_host_failure_bypasses_blocked_fifo_without_emitting_success ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+PASS: actual library/companion/patched-endpoint contract; NOT full Horizon or sockets

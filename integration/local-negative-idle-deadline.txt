@@ -1,0 +1,42 @@
+Local negative checks for the idle deadline on the actual route (worker, 2026-11-30).
+Source: patched Horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc + integration/horizon-early-configuration.patch (this commit).
+Target: net::ordered_owner_tests::companion::owner_idle_deadline_is_absolute_and_replaced_per_assembly
+(actual configure_with_profile over Pipe and loopback TCP compression off/on x encryption off/on; five cases:
+silent, ordinary_traffic, more_fragments, duplicate_first, replaced; real Reassembler with only its clock scaled
+x100, so the production 30 s MAX_ASSEMBLY_MILLIS arithmetic expires after 300 ms of wall time).
+Each mutation breaks one thing; the source is rebuilt and restored afterwards (cmp-verified: RESTORED).
+Mutations and outcomes:
+  no_idle_poll = neither the read-timeout wake ("configuration/idle:") nor the loop-top poll
+      ("configuration/deadline:") calls OrderedOwner::poll_idle (net.rs)                       -> FAILED (detected):
+      "Pipe silent: configuration lifetime exceeded" - with no further packet the partial assembly
+      is never expired and only the 10 s lifetime ends the connection.
+  no_receive_poll = OrderedOwner::receive no longer calls poll_idle before handling ordinary traffic
+      (net/ordered_owner.rs)                                                                  -> NOT DETECTED (recorded honestly):
+      the loop-top poll in net.rs runs before every receive on this route, so the receive-side poll is
+      redundant here; it remains as defence for callers that drive the owner directly.
+  sliding_clock = the owner's clock base restarts on every split packet while an assembly is pending, i.e. an
+      idle deadline that traffic can extend (net/ordered_owner.rs)                            -> FAILED (detected):
+      "Pipe more_fragments: ... State("split clock moved backwards")" - the real Reassembler refuses
+      the non-monotonic clock before the extended deadline could be honoured. Detected through a
+      production guard rather than through the timeout assertion itself.
+
+== baseline
+test net::ordered_owner_tests::companion::owner_idle_deadline_is_absolute_and_replaced_per_assembly ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4683 filtered out; finished in 10.05s
+== no_idle_poll
+thread 'net::ordered_owner_tests::companion::owner_idle_deadline_is_absolute_and_replaced_per_assembly' (1676) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:1195:17:
+Pipe silent: configuration lifetime exceeded
+test net::ordered_owner_tests::companion::owner_idle_deadline_is_absolute_and_replaced_per_assembly ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4683 filtered out; finished in 10.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== no_receive_poll
+test net::ordered_owner_tests::companion::owner_idle_deadline_is_absolute_and_replaced_per_assembly ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4683 filtered out; finished in 10.22s
+== sliding_clock
+thread 'net::ordered_owner_tests::companion::owner_idle_deadline_is_absolute_and_replaced_per_assembly' (1870) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:1195:17:
+Pipe more_fragments: configuration/neoforge:split: NeoForge compatibility milestone: State("split clock moved backwards")
+test net::ordered_owner_tests::companion::owner_idle_deadline_is_absolute_and_replaced_per_assembly ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4683 filtered out; finished in 0.91s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+RESTORED
+DONE

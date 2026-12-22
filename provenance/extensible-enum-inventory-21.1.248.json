@@ -1,0 +1,71 @@
+{
+  "baseline": "NeoForge 21.1.248 / Minecraft 1.21.1 / protocol 767",
+  "scope": "Test profile only. Stock client: minecraft + neoforge mod files, no enum extensions. Not a Horizon host scan; production Loader::new still refuses the channel.",
+  "userdev_artifact": "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.248/neoforge-21.1.248-userdev.jar",
+  "userdev_sha256": "9278d08154a82927391ed5257481f56d6d0fcb147822c6a79ec9b5129799e79a",
+  "sources_artifact": "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.248/neoforge-21.1.248-sources.jar",
+  "sources_sha256": "b4b912457549ff586873ce78b39b08af96f11a0e3a54c6b77576c6a25907083f",
+  "neoforge_sources_networked_enum_references": [
+    "net/neoforged/neoforge/network/configuration/CheckExtensibleEnums.java"
+  ],
+  "annotated_patch_sha256": {
+    "patches/net/minecraft/world/damagesource/DamageEffects.java.patch": "3e141c096da007bf29477d6a1f237ef9b2e5abb2ee2b6dd8e4a460fc22c97480",
+    "patches/net/minecraft/world/damagesource/DamageScaling.java.patch": "a4a87afe30a7880c88e8b1954964ab6c6cf5a08aa4a0035d1540b12b1c9965e6",
+    "patches/net/minecraft/world/damagesource/DeathMessageType.java.patch": "73bdcc43df8991be6b66b7b75983b4f0d75e6a1599fd38f107f188d83c9e22d6",
+    "patches/net/minecraft/world/entity/vehicle/Boat.java.patch": "32a60cb5bb21cfff02aa996b7608910e7401c5292b2bed4977a6fdebd5069714",
+    "patches/net/minecraft/world/inventory/RecipeBookType.java.patch": "61634bd1ddb1daee26c181686006ec6eafcabc83cc98f2b808380d22b3e58246",
+    "patches/net/minecraft/world/item/ItemDisplayContext.java.patch": "a82e4529bcf7aee677e93cbc2a8fd72e8449ebc4301f29868255fd6ceb6aa6d4",
+    "patches/net/minecraft/world/item/Rarity.java.patch": "3615d6c24c6ffca08323efeb6890805351442eb48fafefe46aa058c71e8cf0a4",
+    "patches/net/minecraft/world/item/component/FireworkExplosion.java.patch": "269ddfab880fd315babd5a50cd38c3632cab7e801747300994a59c5b7690d781",
+    "patches/net/minecraft/world/level/biome/BiomeSpecialEffects.java.patch": "e82900caeb283d9e15af45712f25b4ae6a0c71e381685c5007cbf677f8237b88"
+  },
+  "entries": [
+    {
+      "class": "net.minecraft.world.damagesource.DamageEffects",
+      "network_check": "CLIENTBOUND",
+      "extended": false
+    },
+    {
+      "class": "net.minecraft.world.damagesource.DamageScaling",
+      "network_check": "CLIENTBOUND",
+      "extended": false
+    },
+    {
+      "class": "net.minecraft.world.damagesource.DeathMessageType",
+      "network_check": "CLIENTBOUND",
+      "extended": false
+    },
+    {
+      "class": "net.minecraft.world.entity.vehicle.Boat$Type",
+      "network_check": "CLIENTBOUND",
+      "extended": false
+    },
+    {
+      "class": "net.minecraft.world.inventory.RecipeBookType",
+      "network_check": "CLIENTBOUND",
+      "extended": false
+    },
+    {
+      "class": "net.minecraft.world.item.ItemDisplayContext",
+      "network_check": "CLIENTBOUND",
+      "extended": false
+    },
+    {
+      "class": "net.minecraft.world.item.Rarity",
+      "network_check": "BIDIRECTIONAL",
+      "extended": false
+    },
+    {
+      "class": "net.minecraft.world.item.component.FireworkExplosion$Shape",
+      "network_check": "BIDIRECTIONAL",
+      "extended": false
+    },
+    {
+      "class": "net.minecraft.world.level.biome.BiomeSpecialEffects$GrassColorModifier",
+      "network_check": "CLIENTBOUND",
+      "extended": false
+    }
+  ],
+  "wire_body_hex": "092e6e65742e6d696e6563726166742e776f726c642e64616d616765736f757263652e44616d616765456666656374730b434c49454e54424f554e44002e6e65742e6d696e6563726166742e776f726c642e64616d616765736f757263652e44616d6167655363616c696e670b434c49454e54424f554e4400316e65742e6d696e6563726166742e776f726c642e64616d616765736f757263652e44656174684d657373616765547970650b434c49454e54424f554e44002c6e65742e6d696e6563726166742e776f726c642e656e746974792e76656869636c652e426f617424547970650b434c49454e54424f554e44002c6e65742e6d696e6563726166742e776f726c642e696e76656e746f72792e526563697065426f6f6b547970650b434c49454e54424f554e44002b6e65742e6d696e6563726166742e776f726c642e6974656d2e4974656d446973706c6179436f6e746578740b434c49454e54424f554e44001f6e65742e6d696e6563726166742e776f726c642e6974656d2e5261726974790d4249444952454354494f4e414c003a6e65742e6d696e6563726166742e776f726c642e6974656d2e636f6d706f6e656e742e46697265776f726b4578706c6f73696f6e2453686170650d4249444952454354494f4e414c00466e65742e6d696e6563726166742e776f726c642e6c6576656c2e62696f6d652e42696f6d655370656369616c45666665637473244772617373436f6c6f724d6f6469666965720b434c49454e54424f554e4400",
+  "wire_body_sha256": "cdc55759ccf8c6a76b3d53e386d522a1ce60192245e8f47cc98f6b7405507515"
+}

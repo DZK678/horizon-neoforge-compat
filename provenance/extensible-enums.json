@@ -1,0 +1,16 @@
+{
+  "baseline": "NeoForge 21.1.248 / Minecraft 1.21.1 / protocol 767",
+  "neoforge_sources_sha256": "b4b912457549ff586873ce78b39b08af96f11a0e3a54c6b77576c6a25907083f",
+  "fml_loader_sources": {
+    "artifact": "net.neoforged.fancymodloader:loader:4.0.43:sources",
+    "sha256": "e40201588b63cd475fe044894ab17fd0e9673bd4a9854eb19dc64678966f1dd3"
+  },
+  "source_files": {
+    "net/neoforged/neoforge/network/configuration/CheckExtensibleEnums.java": "40061dc46499dce92eb9aed2f94f36a075251295d29e8a7d3124f7a0d55ce559",
+    "net/neoforged/neoforge/network/payload/ExtensibleEnumDataPayload.java": "f4c7f52643db0d6aa813cc635ef44d7241e4a89dde5a16506b36a4ee92750549",
+    "net/neoforged/neoforge/network/payload/ExtensibleEnumAcknowledgePayload.java": "125cd7b89c8dddc317598bd6b0b16d46bb4fc0a841d08c7cd4b44bb826bda4e8",
+    "net/neoforged/neoforge/network/NetworkInitialization.java": "b321425176641f7c90864055e3895919364f2397bf0284e00b9a13909750d570",
+    "net/neoforged/fml/common/asm/enumextension/NetworkedEnum.java": "ac6924c980c662404db2cc0438f6021a82d9355b2b5d81aaa9bdb4f1aea5e2e7"
+  },
+  "notes": "Publisher .sha256 values matched both source jars. NetworkedEnum lives in FancyModLoader, not the NeoForge sources jar. No Java codec was executed."
+}

@@ -1,0 +1,1154 @@
+{
+  "schema_version": 1,
+  "rubric_version": 1,
+  "updated": "2026-12-22",
+  "baseline": {
+    "minecraft": "1.21.1",
+    "protocol": 767,
+    "neoforge": "21.1.248",
+    "horizon": "ae632edf48f6cae3ba52a5c81523ec712488c9cc"
+  },
+  "last_engine_validation": {
+    "tested_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0",
+    "run_url": "https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/actions/runs/50815126506",
+    "retained_evidence": "integration/hosted-50815126506-full-check.txt"
+  },
+  "sections": [
+    {
+      "id": "foundation",
+      "title": "Exact baseline and reproducibility",
+      "tasks": [
+        {
+          "id": "pins",
+          "title": "Exact source and version pins",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Exact loader, Minecraft ordinals and Horizon sources are identified, checksummed and reproducibly verified.",
+          "evidence": [
+            {
+              "path": "provenance/neoforge-21.1.248.json",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "provenance/horizon.json",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "integration/hosted-46087704109-full-check.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "licenses",
+          "title": "License separation and attribution",
+          "weight": 1,
+          "status": "complete",
+          "acceptance": "Existing core/patch/reference provenance, notices and AI commit policy are recorded; review new imports separately.",
+          "evidence": [
+            {
+              "path": "THIRD_PARTY_NOTICES.md",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "integration/NOTICE.md",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "reproduction",
+          "title": "Bounded reproducible validation",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Resource preflight, pin/lock audit and core/full-engine validation run with retained exact-SHA results.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "integration/hosted-46087704109-full-check.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": [
+            "pins"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "negotiation",
+      "title": "Negotiation, routing and diagnostics",
+      "tasks": [
+        {
+          "id": "codecs",
+          "title": "Bounded query/setup and common codecs",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Bounded common/query/setup codecs and negative/truncation regressions pass.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "docs/WIRE.md",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "java-query",
+          "title": "Independent Java query/setup comparison",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Actual pinned Java/Rust query/setup comparison executes; policy differences are documented. Does NOT cover split transport.",
+          "evidence": [
+            {
+              "path": "tests/reference/results.json",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "tests/reference/validation.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": [
+            "codecs"
+          ]
+        },
+        {
+          "id": "selection",
+          "title": "Handler-backed selection and fail-closed Loader",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Exact phase/version/direction selection, ordering, epoch cleanup and finish refusal are tested.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "tests/loader.rs",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "tests/negotiation.rs",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": [
+            "codecs"
+          ]
+        },
+        {
+          "id": "diagnostics",
+          "title": "Safe actionable failure diagnostics",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Decode and safely expose bounded Component/NBT failure semantics with phase/channel context; raw NBT alone is insufficient.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46210216727-core.txt",
+              "checkpoint_sha": "c45155f7f0cb0614be111191926bb6904ee9b5f3"
+            },
+            {
+              "path": "src/component.rs",
+              "checkpoint_sha": "c45155f7f0cb0614be111191926bb6904ee9b5f3"
+            },
+            {
+              "path": "tests/component.rs",
+              "checkpoint_sha": "c45155f7f0cb0614be111191926bb6904ee9b5f3"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "routing",
+          "title": "Complete required payload routing inventory",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Audit every baseline required payload/task and both directions; registration never supplies authority; unsupported required behavior terminates.",
+          "evidence": [
+            {
+              "path": "docs/PAYLOAD_ROUTING.md",
+              "checkpoint_sha": "60749037af53009c8fe5b6b1e8f3f40408860800"
+            },
+            {
+              "path": "fixtures/routing.tsv",
+              "checkpoint_sha": "60749037af53009c8fe5b6b1e8f3f40408860800"
+            },
+            {
+              "path": "tests/routing.rs",
+              "checkpoint_sha": "60749037af53009c8fe5b6b1e8f3f40408860800"
+            },
+            {
+              "path": "docs/validation-routing-hosted.md",
+              "checkpoint_sha": "60749037af53009c8fe5b6b1e8f3f40408860800"
+            },
+            {
+              "path": "integration/hosted-47226488216-job-tail.txt",
+              "checkpoint_sha": "60749037af53009c8fe5b6b1e8f3f40408860800"
+            }
+          ],
+          "depends_on": []
+        }
+      ]
+    },
+    {
+      "id": "transport",
+      "title": "Ordered production transport and split support",
+      "tasks": [
+        {
+          "id": "assembly",
+          "title": "Bounded inbound split primitive",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Fallible bounded reassembly, deadlines and lifecycle tests execute. This is not production ingress.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "src/split.rs",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "splitter",
+          "title": "Bounded outbound split primitive",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Original/envelope limits, capacity and split boundary tests execute. This is not production emission.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "tests/split.rs",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "adapter-seams",
+          "title": "Actual adapter and TCP split seams",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Actual preparation/decoder and TCP compression/encryption matrix passes without queue/cipher side effects; not a production route.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-full-check.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "docs/horizon-split-outbound-seam.md",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "owner",
+          "title": "Single live ordered connection owner",
+          "weight": 4,
+          "status": "complete",
+          "acceptance": "One owner serializes both phase transitions, Loader epoch, ingress, preparation, queued writes and close/reset; idle timer cannot race them.",
+          "evidence": [
+            {
+              "path": "docs/validation-owner-hosted.md",
+              "checkpoint_sha": "732425a1b823cbb77cf732af766f08cfe32a8c16"
+            },
+            {
+              "path": "integration/hosted-47715098048-full-check.txt",
+              "checkpoint_sha": "732425a1b823cbb77cf732af766f08cfe32a8c16"
+            },
+            {
+              "path": "integration/hosted-47715098048-companion-isolated.txt",
+              "checkpoint_sha": "732425a1b823cbb77cf732af766f08cfe32a8c16"
+            },
+            {
+              "path": "integration/hosted-47715098048-core.txt",
+              "checkpoint_sha": "732425a1b823cbb77cf732af766f08cfe32a8c16"
+            },
+            {
+              "path": "integration/hosted-47715098048-patch.txt",
+              "checkpoint_sha": "732425a1b823cbb77cf732af766f08cfe32a8c16"
+            },
+            {
+              "path": "integration/local-negative-play-owner.txt",
+              "checkpoint_sha": "732425a1b823cbb77cf732af766f08cfe32a8c16"
+            }
+          ],
+          "depends_on": [
+            "adapter-seams",
+            "selection"
+          ]
+        },
+        {
+          "id": "split-authority",
+          "title": "Negotiated bidirectional split authority",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Actual selected setup plus real host handlers grants both needed directions per epoch; no registration/threshold inference.",
+          "evidence": [
+            {
+              "path": "docs/validation-split-authority-hosted.md",
+              "checkpoint_sha": "4e314d2903bff96b3590d400722ccac59388b33a"
+            },
+            {
+              "path": "integration/hosted-47733949661-full-check.txt",
+              "checkpoint_sha": "4e314d2903bff96b3590d400722ccac59388b33a"
+            },
+            {
+              "path": "integration/hosted-47733949661-companion-isolated.txt",
+              "checkpoint_sha": "4e314d2903bff96b3590d400722ccac59388b33a"
+            },
+            {
+              "path": "integration/hosted-47733949661-core.txt",
+              "checkpoint_sha": "4e314d2903bff96b3590d400722ccac59388b33a"
+            },
+            {
+              "path": "integration/hosted-47733949661-patch.txt",
+              "checkpoint_sha": "4e314d2903bff96b3590d400722ccac59388b33a"
+            },
+            {
+              "path": "integration/local-negative-split-authority-play.txt",
+              "checkpoint_sha": "4e314d2903bff96b3590d400722ccac59388b33a"
+            }
+          ],
+          "depends_on": [
+            "owner"
+          ]
+        },
+        {
+          "id": "transport-budgets",
+          "title": "Connection-wide bounded admission and idle expiry",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Whole-traffic/pending budgets, idle assembly deadline, fallible whole-batch atomic admission and serialized output are enforced by real owner.",
+          "evidence": [
+            {
+              "path": "docs/validation-transport-budgets-hosted.md",
+              "checkpoint_sha": "bd64518e8237ffb5a71a046892df945f17e2c600"
+            },
+            {
+              "path": "integration/hosted-47811163134-full-check.txt",
+              "checkpoint_sha": "bd64518e8237ffb5a71a046892df945f17e2c600"
+            },
+            {
+              "path": "integration/hosted-47811163134-companion-isolated.txt",
+              "checkpoint_sha": "bd64518e8237ffb5a71a046892df945f17e2c600"
+            },
+            {
+              "path": "integration/hosted-47811163134-core.txt",
+              "checkpoint_sha": "bd64518e8237ffb5a71a046892df945f17e2c600"
+            },
+            {
+              "path": "integration/hosted-47811163134-patch.txt",
+              "checkpoint_sha": "bd64518e8237ffb5a71a046892df945f17e2c600"
+            },
+            {
+              "path": "integration/local-negative-transport-budgets.txt",
+              "checkpoint_sha": "bd64518e8237ffb5a71a046892df945f17e2c600"
+            }
+          ],
+          "depends_on": [
+            "owner",
+            "assembly",
+            "splitter"
+          ]
+        },
+        {
+          "id": "transport-runtime",
+          "title": "Production ingress/emission and awaited completion",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Actual ingress and direct framing route are enabled only with authority; dispatch/write completion is awaited; failures close socket and reset Loader without ack.",
+          "evidence": [
+            {
+              "path": "docs/validation-transport-runtime-hosted.md",
+              "checkpoint_sha": "9f38a483f7a71dc25b0c8ce8285b3c8b7625a373"
+            },
+            {
+              "path": "integration/hosted-48773459781-full-check.txt",
+              "checkpoint_sha": "9f38a483f7a71dc25b0c8ce8285b3c8b7625a373"
+            },
+            {
+              "path": "integration/hosted-48773459781-companion-isolated.txt",
+              "checkpoint_sha": "9f38a483f7a71dc25b0c8ce8285b3c8b7625a373"
+            },
+            {
+              "path": "integration/hosted-48773459781-core.txt",
+              "checkpoint_sha": "9f38a483f7a71dc25b0c8ce8285b3c8b7625a373"
+            },
+            {
+              "path": "integration/hosted-48773459781-patch.txt",
+              "checkpoint_sha": "9f38a483f7a71dc25b0c8ce8285b3c8b7625a373"
+            }
+          ],
+          "depends_on": [
+            "split-authority",
+            "transport-budgets"
+          ]
+        },
+        {
+          "id": "java-split",
+          "title": "Java split codec/transport interoperability",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Pinned independent Java split reference and malformed/limit/threshold cases validate both directions against Rust.",
+          "evidence": [
+            {
+              "path": "tests/reference/split-results.json",
+              "checkpoint_sha": "4eab2df0edacc292c601e36ac950130c50f80387"
+            },
+            {
+              "path": "tests/reference/split-validation.txt",
+              "checkpoint_sha": "4eab2df0edacc292c601e36ac950130c50f80387"
+            },
+            {
+              "path": "docs/java-split-reference.md",
+              "checkpoint_sha": "4eab2df0edacc292c601e36ac950130c50f80387"
+            }
+          ],
+          "depends_on": []
+        }
+      ]
+    },
+    {
+      "id": "tasks",
+      "title": "Required configuration tasks and host behavior",
+      "tasks": [
+        {
+          "id": "staging",
+          "title": "Registry staging and semantic commit barrier",
+          "weight": 1,
+          "status": "complete",
+          "acceptance": "Bounded epoch staging and mandatory semantic validation/atomic commit barriers pass synthetic-host tests; no real content host claimed.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "tests/registry_sync.rs",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "flag-primitive",
+          "title": "Opt-in feature-flag equality primitive",
+          "weight": 1,
+          "status": "complete",
+          "acceptance": "Bounded equality and negotiated data/ack task routing tests pass; default stays off without genuine host inventory.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "tests/feature_flags_loader.rs",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "config-files",
+          "title": "Config-file task and enforced host config",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Exact bounded config task codecs/order and actual host enforcement/ack behavior are independently tested, with explicit refusal for unsupported semantics.",
+          "evidence": [
+            {
+              "path": "docs/validation-config-files-hosted.md",
+              "checkpoint_sha": "93f4c1662bbdca7aef023b0feb35bd773fe47c1e"
+            },
+            {
+              "path": "integration/hosted-48906740172-core.txt",
+              "checkpoint_sha": "93f4c1662bbdca7aef023b0feb35bd773fe47c1e"
+            },
+            {
+              "path": "src/config_files.rs",
+              "checkpoint_sha": "93f4c1662bbdca7aef023b0feb35bd773fe47c1e"
+            },
+            {
+              "path": "tests/config_files.rs",
+              "checkpoint_sha": "93f4c1662bbdca7aef023b0feb35bd773fe47c1e"
+            },
+            {
+              "path": "provenance/config-files.json",
+              "checkpoint_sha": "93f4c1662bbdca7aef023b0feb35bd773fe47c1e"
+            },
+            {
+              "path": "docs/CONFIG_FILES.md",
+              "checkpoint_sha": "93f4c1662bbdca7aef023b0feb35bd773fe47c1e"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "data-maps",
+          "title": "Registry data-map tasks",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Exact baseline data-map inventory/codecs and host semantic apply/ack behavior are implemented and tested.",
+          "evidence": [
+            {
+              "path": "docs/validation-data-maps-hosted.md",
+              "checkpoint_sha": "0937b8bec6b33eb6697fecd4716f3a33c7609cbf"
+            },
+            {
+              "path": "integration/hosted-48958436817-core.txt",
+              "checkpoint_sha": "0937b8bec6b33eb6697fecd4716f3a33c7609cbf"
+            },
+            {
+              "path": "src/data_maps.rs",
+              "checkpoint_sha": "0937b8bec6b33eb6697fecd4716f3a33c7609cbf"
+            },
+            {
+              "path": "tests/data_maps.rs",
+              "checkpoint_sha": "0937b8bec6b33eb6697fecd4716f3a33c7609cbf"
+            },
+            {
+              "path": "provenance/data-maps.json",
+              "checkpoint_sha": "0937b8bec6b33eb6697fecd4716f3a33c7609cbf"
+            },
+            {
+              "path": "docs/DATA_MAPS.md",
+              "checkpoint_sha": "0937b8bec6b33eb6697fecd4716f3a33c7609cbf"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "enums",
+          "title": "Extensible-enum task",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Exact enum codec/order and actual host enum semantics/equality are implemented and tested; no invented empty inventory.",
+          "evidence": [
+            {
+              "path": "docs/validation-extensible-enums-hosted.md",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "integration/hosted-48959252916-core.txt",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "src/extensible_enums.rs",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "tests/extensible_enums_host.rs",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "tests/extensible_enums.rs",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "tests/extensible_enums_loader.rs",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "provenance/extensible-enums.json",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "docs/EXTENSIBLE_ENUMS.md",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "host-flags",
+          "title": "Host-owned implemented-feature inventory",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Capability/profile inventory is tied to implementation lifetime, enforced by host behavior and wired to real flag task; enabled peer/world names are not evidence.",
+          "evidence": [
+            {
+              "path": "docs/validation-host-flags-hosted.md",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "integration/hosted-48959252916-core.txt",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "src/feature_flags.rs",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "tests/host_flags.rs",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "provenance/feature-flags.json",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            },
+            {
+              "path": "docs/FEATURE_FLAGS.md",
+              "checkpoint_sha": "9a4f22d92c1b546bbc59d5ce6dcb0ae1fc501f78"
+            }
+          ],
+          "depends_on": [
+            "flag-primitive",
+            "owner"
+          ]
+        },
+        {
+          "id": "task-order",
+          "title": "Complete task ordering and reconnect lifecycle",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Real baseline task graph, required-handler failure, duplicate/out-of-order/timeout and epoch reset cases execute without silent acknowledgment.",
+          "evidence": [
+            {
+              "path": "docs/validation-task-order-hosted.md",
+              "checkpoint_sha": "9a524a527a51e9299822db2df7a8ae376088206a"
+            },
+            {
+              "path": "integration/hosted-48981374910-core.txt",
+              "checkpoint_sha": "9a524a527a51e9299822db2df7a8ae376088206a"
+            },
+            {
+              "path": "src/task_order.rs",
+              "checkpoint_sha": "9a524a527a51e9299822db2df7a8ae376088206a"
+            },
+            {
+              "path": "tests/task_order.rs",
+              "checkpoint_sha": "9a524a527a51e9299822db2df7a8ae376088206a"
+            },
+            {
+              "path": "provenance/stock-configuration-21.1.248.json",
+              "checkpoint_sha": "9a524a527a51e9299822db2df7a8ae376088206a"
+            },
+            {
+              "path": "docs/TASK_ORDER.md",
+              "checkpoint_sha": "9a524a527a51e9299822db2df7a8ae376088206a"
+            }
+          ],
+          "depends_on": [
+            "routing",
+            "config-files",
+            "data-maps",
+            "enums",
+            "host-flags",
+            "transport-runtime"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "content",
+      "title": "Atomic bidirectional semantic content compatibility",
+      "tasks": [
+        {
+          "id": "numeric-maps",
+          "title": "Explicit bidirectional numeric-map infrastructure",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Sparse IDs, aliases and atomic map construction tested; not semantic registry publication.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "tests/core.rs",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "content-transaction",
+          "title": "Real host inventory and atomic publication",
+          "weight": 4,
+          "status": "complete",
+          "acceptance": "Define supported content inventory and implement transactional both-way semantic validation/publication across real host packet paths, with rollback/refusal.",
+          "evidence": [
+            {
+              "path": "docs/validation-content-transaction-hosted.md",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "integration/hosted-49037604786-core.txt",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "src/content_transaction.rs",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "tests/content_transaction.rs",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "src/registry_sync.rs",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            },
+            {
+              "path": "docs/CONTENT_TRANSACTION.md",
+              "checkpoint_sha": "ee72094c8da1762b91f079d8128766d7a240c11d"
+            }
+          ],
+          "depends_on": [
+            "staging",
+            "numeric-maps",
+            "owner"
+          ]
+        },
+        {
+          "id": "items",
+          "title": "Items and data components",
+          "weight": 4,
+          "status": "complete",
+          "acceptance": "Real inbound/outbound item stacks, components and nested content are translated semantically with independent/round-trip tests.",
+          "evidence": [
+            {
+              "path": "docs/validation-items-hosted.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "integration/hosted-49053906774-core.txt",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "src/items.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "tests/items.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "docs/ITEMS.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            }
+          ],
+          "depends_on": [
+            "content-transaction"
+          ]
+        },
+        {
+          "id": "blocks",
+          "title": "Blocks, states, chunks and palettes",
+          "weight": 5,
+          "status": "complete",
+          "acceptance": "Real block/state/chunk/palette paths apply semantic mappings in both directions, including unsupported-content failures.",
+          "evidence": [
+            {
+              "path": "docs/validation-blocks-hosted.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "integration/hosted-49053906774-core.txt",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "src/blocks.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "tests/blocks.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "docs/BLOCKS.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            }
+          ],
+          "depends_on": [
+            "content-transaction"
+          ]
+        },
+        {
+          "id": "entities",
+          "title": "Entities and serializers",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Real entity types, metadata serializers and payload paths use verified semantic adapters both ways.",
+          "evidence": [
+            {
+              "path": "docs/validation-entities-hosted.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "integration/hosted-49053906774-core.txt",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "src/entities.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "tests/entities.rs",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            },
+            {
+              "path": "docs/ENTITIES.md",
+              "checkpoint_sha": "7e676cd23fc2bc294aa306ae3a3ddce0b209d287"
+            }
+          ],
+          "depends_on": [
+            "content-transaction"
+          ]
+        },
+        {
+          "id": "recipes-tags",
+          "title": "Recipes, tags and remaining content-bearing paths",
+          "weight": 4,
+          "status": "complete",
+          "acceptance": "Audit complete packet/content surface; recipes, tags, menus and remaining relevant IDs/semantics are implemented or explicitly rejected before finish.",
+          "evidence": [
+            {
+              "path": "docs/validation-recipes-tags-hosted.md",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "integration/hosted-50767358683-core.txt",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "src/recipes_tags.rs",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "tests/recipes_tags.rs",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "docs/RECIPES_TAGS.md",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            }
+          ],
+          "depends_on": [
+            "content-transaction",
+            "items",
+            "blocks",
+            "entities"
+          ]
+        },
+        {
+          "id": "resource-semantics",
+          "title": "Resource and datapack semantic parity",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Known-pack/resource/datapack claims correspond to actual implemented host semantics, not hash/name equality or forged pack support.",
+          "evidence": [
+            {
+              "path": "docs/validation-resource-semantics-hosted.md",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "integration/hosted-50767358683-core.txt",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "src/resource_semantics.rs",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "tests/resource_semantics.rs",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            },
+            {
+              "path": "docs/RESOURCE_SEMANTICS.md",
+              "checkpoint_sha": "50c6e7e91acd04410094e90898b140c5201a8e75"
+            }
+          ],
+          "depends_on": [
+            "content-transaction"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "engine",
+      "title": "Actual engine validation and usable integration",
+      "tasks": [
+        {
+          "id": "engine-build",
+          "title": "Full patched actual-client and companion typecheck",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Full pinned actual client and wired companion typecheck; upstream locked graph unchanged except local dependency-free core.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-full-check.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "engine-tests",
+          "title": "Selected actual-engine TCP and lifecycle regressions",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Recorded selected suites execute: 16 companion, 9 early, 14 protocol, 81 network-filter passed/3 ignored; not all upstream tests.",
+          "evidence": [
+            {
+              "path": "integration/hosted-46087704109-full-check.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            },
+            {
+              "path": "integration/hosted-46087704109-core.txt",
+              "checkpoint_sha": "fb0294b4976bd78d4ee4cbfce44a6f049e0a4307"
+            }
+          ],
+          "depends_on": []
+        },
+        {
+          "id": "launcher",
+          "title": "Usable opt-in launcher/runtime wiring",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Reproducible real entry-point/profile wiring with ownership and cleanup is exercised; not merely a standalone checker/patch. Preserve/renegotiate explicit profile on reconnect, transfer and reconfiguration; no vanilla fallback.",
+          "evidence": [
+            {
+              "path": "docs/validation-launcher-hosted.md",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "integration/hosted-50815126506-full-check.txt",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "integration/hosted-50815126506-companion-isolated.txt",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "integration/hosted-50815126506-core.txt",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "src/launcher.rs",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "tests/launcher.rs",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "integration/compat_bridge.rs",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            },
+            {
+              "path": "docs/LAUNCHER.md",
+              "checkpoint_sha": "24a8c444eeb23c92cd5c6e78b07d34b74177a1b0"
+            }
+          ],
+          "depends_on": [
+            "owner",
+            "transport-runtime",
+            "task-order"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "live",
+      "title": "Isolated live interoperability and completion proof",
+      "tasks": [
+        {
+          "id": "baseline-join",
+          "title": "Isolated exact NeoForge baseline join",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Only after all prerequisites: exact 21.1.248 isolated server completes real configuration and representative play with retained sanitized logs and exact versions.",
+          "evidence": [
+            {
+              "path": "docs/validation-baseline-join-live.md",
+              "checkpoint_sha": "b992e433af89a135047b4519c910f3b059d90c19"
+            },
+            {
+              "path": "integration/live-baseline-join-21.1.248.txt",
+              "checkpoint_sha": "b992e433af89a135047b4519c910f3b059d90c19"
+            }
+          ],
+          "depends_on": [
+            "task-order",
+            "java-split",
+            "diagnostics",
+            "items",
+            "blocks",
+            "entities",
+            "recipes-tags",
+            "resource-semantics",
+            "launcher"
+          ]
+        },
+        {
+          "id": "fixture-join",
+          "title": "Minimal fixture-mod join and content round trips",
+          "weight": 3,
+          "status": "complete",
+          "acceptance": "Small licensed fixture exercises required payloads/tasks and semantic content in both directions on isolated server; no production-first testing.",
+          "evidence": [
+            {
+              "path": "docs/validation-fixture-join-live.md",
+              "checkpoint_sha": "009683d47a37418c33b5292b72ca512796fc1f2a"
+            },
+            {
+              "path": "integration/live-fixture-join-21.1.248.txt",
+              "checkpoint_sha": "009683d47a37418c33b5292b72ca512796fc1f2a"
+            }
+          ],
+          "depends_on": [
+            "baseline-join"
+          ]
+        },
+        {
+          "id": "live-lifecycle",
+          "title": "Real disconnect, failure and reconnect matrix",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Timeout, malformed/unsupported/mismatch, mid-write failure and clean reconnect produce terminal cleanup and no stale state; compression/encryption covered.",
+          "evidence": [
+            {
+              "path": "docs/validation-live-lifecycle.md",
+              "checkpoint_sha": "4a85c7df709cd6962ec63f4d5a9300ae617a49f1"
+            },
+            {
+              "path": "integration/live-lifecycle-21.1.248.txt",
+              "checkpoint_sha": "4a85c7df709cd6962ec63f4d5a9300ae617a49f1"
+            }
+          ],
+          "depends_on": [
+            "baseline-join"
+          ]
+        },
+        {
+          "id": "finish-proof",
+          "title": "Reviewed completion gate and end-to-end repeatability",
+          "weight": 2,
+          "status": "complete",
+          "acceptance": "Review both finish refusals only after actual complete prerequisites; replace with proven gating, rerun regressions and live matrix on exact final source SHA. No unconditional unlock.",
+          "evidence": [
+            {
+              "path": "docs/validation-finish-proof-live.md",
+              "checkpoint_sha": "e232a57669050cde6656ee22470c973ed64408d2"
+            },
+            {
+              "path": "integration/live-finish-proof-21.1.248.txt",
+              "checkpoint_sha": "e232a57669050cde6656ee22470c973ed64408d2"
+            }
+          ],
+          "depends_on": [
+            "fixture-join",
+            "live-lifecycle"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rewrite-readiness",
+      "title": "Readiness to BEGIN separate mod rewrites",
+      "tasks": [
+        {
+          "id": "adapter-api",
+          "title": "Stable reusable adapter contract",
+          "weight": 1,
+          "status": "complete",
+          "acceptance": "Document and exercise a stable extension API with per-connection state, negotiated sends/replies, configuration AND play routing, lifecycle/reset hooks, async completion barriers, budgets, diagnostics and exact supported/rejected content/version constraints.",
+          "evidence": [
+            {
+              "path": "src/adapter.rs",
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
+            },
+            {
+              "path": "tests/adapter_api.rs",
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
+            },
+            {
+              "path": "docs/ADAPTER_API.md",
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
+            }
+          ],
+          "depends_on": [
+            "finish-proof"
+          ]
+        },
+        {
+          "id": "fixture-example",
+          "title": "Minimal reusable extension example",
+          "weight": 1,
+          "status": "complete",
+          "acceptance": "Publish a tested minimal fixture/example showing a real handler/content extension without claiming any real mod rewritten.",
+          "evidence": [
+            {
+              "path": "examples/minimal_adapter.rs",
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
+            },
+            {
+              "path": "tests/fixture_example.rs",
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
+            },
+            {
+              "path": "docs/FIXTURE_EXAMPLE.md",
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
+            }
+          ],
+          "depends_on": [
+            "fixture-join",
+            "adapter-api"
+          ]
+        },
+        {
+          "id": "release-repro",
+          "title": "Reproducible installation and diagnostics",
+          "weight": 1,
+          "status": "complete",
+          "acceptance": "Document installation/build/profile selection, isolated test procedure, failure triage and tested release SHA; no user credentials/game assets.",
+          "evidence": [
+            {
+              "path": "docs/RELEASE_REPRO.md",
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
+            }
+          ],
+          "depends_on": [
+            "finish-proof",
+            "launcher"
+          ]
+        },
+        {
+          "id": "scope-review",
+          "title": "Final support/license and rewrite handoff review",
+          "weight": 1,
+          "status": "complete",
+          "acceptance": "Review all acceptance evidence, supported baseline and exclusions; record explicit readiness to start separate mod projects with per-mod source/license/version review. No universal 70-mod claim.",
+          "evidence": [
+            {
+              "path": "docs/SCOPE_AND_READINESS_REVIEW.md",
+              "checkpoint_sha": "8e849c39679f03562cd390b4cac04b9b238eb722"
+            }
+          ],
+          "depends_on": [
+            "adapter-api",
+            "fixture-example",
+            "release-repro"
+          ]
+        }
+      ]
+    }
+  ]
+}

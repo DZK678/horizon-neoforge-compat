@@ -1,0 +1,832 @@
+Local negative mutation checks for ordered connection owner (play half, Step 9)
+Scratch workspace: /tmp/horizon-full-verify (horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc)
+
+========================================================================
+Mutation 1: Return SplitGrant::None from OrderedOwner::play_split_grant (losing committed grant after Endpoint::finish())
+File: crates/horizon-client/src/net/ordered_owner.rs
+--- original ---
+        if self.terminated {
+            super::early_configuration::SplitGrant::None
+        } else {
+            self.committed_play_split
+        }
++++ mutated +++
+        let _ = self.committed_play_split;
+        super::early_configuration::SplitGrant::None
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once
+exit_code=101
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/tmp/horizon-full-verify/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:5119:17
+     |
+5119 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `split_server_after_login` is never used
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3271:12
+     |
+3271 |         fn split_server_after_login(
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 4 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 1m 16s
+     Running unittests ../horizon-client/src/client_lib.rs (/tmp/horizon-mut-target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-198005f92bfb24a6)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once' (92369) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3765:17:
+scripted split peer should close normally: play/split: split_not_negotiated
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4715 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch
+exit_code=101
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:5119:17
+     |
+5119 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `split_server_after_login` is never used
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3271:12
+     |
+3271 |         fn split_server_after_login(
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 4 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 4.27s
+     Running unittests ../horizon-client/src/client_lib.rs (/tmp/horizon-mut-target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-198005f92bfb24a6)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch' (92386) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3784:17:
+scripted split peer should close normally: play/plug: reply_split_not_negotiated
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4715 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+
+========================================================================
+Mutation 2: Encode pinned packet id (22) instead of 1.21.1 wire id (18) in serverbound_play_original
+File: crates/horizon-client/src/net/ordered_owner.rs
+--- original ---
+    let wire = ServerVersion::V1_21_1
+        .serverbound_id(State::Play, sb::CUSTOM_PAYLOAD)
+        .ok_or_else(|| Error::new("split_play_original_unmapped"))?;
++++ mutated +++
+    let _ = ServerVersion::V1_21_1;
+    let wire = sb::CUSTOM_PAYLOAD;
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch
+exit_code=101
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/tmp/horizon-full-verify/crates/horizon-client-lib)
+warning: unused import: `State`
+  --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner.rs:85:9
+   |
+85 |         State, adapter::ServerVersion, buf::Writer, ids::play::serverbound as sb,
+   |         ^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:5119:17
+     |
+5119 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `split_server_after_login` is never used
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3271:12
+     |
+3271 |         fn split_server_after_login(
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 5 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 3 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 1m 26s
+     Running unittests ../horizon-client/src/client_lib.rs (/tmp/horizon-mut-target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-198005f92bfb24a6)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch stdout ----
+
+thread '<unnamed>' (93178) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3395:13:
+assertion `left == right` failed: expected 1.21.1 serverbound play custom payload wire id
+  left: 22
+ right: 18
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch' (93177) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3540:37:
+called `Result::unwrap()` on an `Err` value: Any { .. }
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4715 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+
+========================================================================
+Mutation 3: Bypass ConnReader::decode_reassembled_play and decode raw reassembled bytes without adapter translation
+File: crates/horizon-client/src/net.rs
+--- original ---
+                    let (orig_id, orig_payload) = reader
+                        .decode_reassembled_play(original)
+                        .map_err(|error| Reason::plain(format!("play/split: {error}")))?;
++++ mutated +++
+                    let mut raw_reader = horizon_protocol::buf::Reader::new(&original);
+                    let orig_id = raw_reader
+                        .varint()
+                        .map_err(|error| Reason::plain(format!("play/split: {error}")))?;
+                    let orig_payload = raw_reader.rest().to_vec();
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once
+exit_code=101
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/tmp/horizon-full-verify/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:5119:17
+     |
+5119 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `split_server_after_login` is never used
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3271:12
+     |
+3271 |         fn split_server_after_login(
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 4 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 1m 30s
+     Running unittests ../horizon-client/src/client_lib.rs (/tmp/horizon-mut-target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-198005f92bfb24a6)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once' (93456) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3765:17:
+scripted split peer should close normally: play/split: packet 25 (Clientbound) was larger than expected: 69989 extra bytes
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4715 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_play_split_refuses_wrong_phase_direction_recursive_and_phase_change
+exit_code=101
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:5119:17
+     |
+5119 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `split_server_after_login` is never used
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3271:12
+     |
+3271 |         fn split_server_after_login(
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 4 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 3.52s
+     Running unittests ../horizon-client/src/client_lib.rs (/tmp/horizon-mut-target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-198005f92bfb24a6)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_play_split_refuses_wrong_phase_direction_recursive_and_phase_change ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_play_split_refuses_wrong_phase_direction_recursive_and_phase_change stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_play_split_refuses_wrong_phase_direction_recursive_and_phase_change' (93466) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:4211:13:
+play/split: packet 25 (Clientbound) was larger than expected: 26 extra bytes
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_play_split_refuses_wrong_phase_direction_recursive_and_phase_change
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4715 filtered out; finished in 0.04s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+
+========================================================================
+Mutation 4: Skip incomplete play split assembly check on StartConfiguration
+File: crates/horizon-client/src/net.rs
+--- original ---
+                if play_reassembler.pending() {
+                    return Err(Reason::plain(
+                        "play/split: incomplete_split_at_reconfiguration",
+                    ));
+                }
++++ mutated +++
+                if false && play_reassembler.pending() {
+                    return Err(Reason::plain(
+                        "play/split: incomplete_split_at_reconfiguration",
+                    ));
+                }
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_and_reconfiguration_reset
+exit_code=101
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/tmp/horizon-full-verify/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:5119:17
+     |
+5119 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `split_server_after_login` is never used
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3271:12
+     |
+3271 |         fn split_server_after_login(
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 4 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 1m 25s
+     Running unittests ../horizon-client/src/client_lib.rs (/tmp/horizon-mut-target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-198005f92bfb24a6)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_and_reconfiguration_reset ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_and_reconfiguration_reset stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_and_reconfiguration_reset' (94295) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:4423:13:
+disconnect.endOfStream
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_and_reconfiguration_reset
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4715 filtered out; finished in 21.06s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+
+========================================================================
+Mutation 5: Skip ledger.charge_play in QueuedWriter::prepare_job
+File: crates/horizon-client/src/net/queued_writer.rs
+--- original ---
+        if let (Some(ledger), Some(bytes)) = (play_ledger.as_ref(), play_charge)
+            && let Err(error) = ledger.charge_play(1, bytes)
++++ mutated +++
+        if false
+            && let (Some(ledger), Some(bytes)) = (play_ledger.as_ref(), play_charge)
+            && let Err(error) = ledger.charge_play(1, bytes)
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_generic_play_jobs_are_phase_fenced_and_accounted_on_tcp_matrix
+exit_code=101
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/tmp/horizon-full-verify/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:5119:17
+     |
+5119 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `split_server_after_login` is never used
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3271:12
+     |
+3271 |         fn split_server_after_login(
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 4 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 1m 23s
+     Running unittests ../horizon-client/src/client_lib.rs (/tmp/horizon-mut-target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-198005f92bfb24a6)
+
+running 1 test
+test net::ordered_owner_tests::test_only_play::tests::owner_generic_play_jobs_are_phase_fenced_and_accounted_on_tcp_matrix ... FAILED
+
+failures:
+
+---- net::ordered_owner_tests::test_only_play::tests::owner_generic_play_jobs_are_phase_fenced_and_accounted_on_tcp_matrix stdout ----
+
+thread 'net::ordered_owner_tests::test_only_play::tests::owner_generic_play_jobs_are_phase_fenced_and_accounted_on_tcp_matrix' (94586) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3869:17:
+assertion `left == right` failed: Tcp { compressed: false, encrypted: false }: prepared API charge
+  left: (2, 18)
+ right: (3, 27)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    net::ordered_owner_tests::test_only_play::tests::owner_generic_play_jobs_are_phase_fenced_and_accounted_on_tcp_matrix
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4715 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+
+========================================================================
+Post-restore verification (all mutated files byte-identical to /tmp/horizon-edit):
+$ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::ordered_owner_tests::test_only_play::tests::owner_
+exit_code=0
+warning: function `answering` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:25:8
+   |
+25 | pub fn answering<K: AsRef<str>>(keys: &[K], body: &str) -> String {
+   |        ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: function `import_name` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:53:8
+   |
+53 | pub fn import_name(owner: &str, method: &str) -> Option<&'static str> {
+   |        ^^^^^^^^^^^
+
+warning: function `host_shim` is never used
+  --> crates/horizon-mod-wasm/src/calls.rs:62:8
+   |
+62 | pub fn host_shim(calls: &[(&str, &str)]) -> (String, String) {
+   |        ^^^^^^^^^
+
+warning: function `shim_keys` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:103:8
+    |
+103 | pub fn shim_keys(calls: &[(&str, &str)]) -> Vec<&'static str> {
+    |        ^^^^^^^^^
+
+warning: function `shim_name` is never used
+   --> crates/horizon-mod-wasm/src/calls.rs:111:4
+    |
+111 | fn shim_name(owner: &str, method: &str) -> &'static str {
+    |    ^^^^^^^^^
+
+warning: `horizon-mod-wasm` (lib) generated 5 warnings
+   Compiling horizon-client-lib v0.1.0 (/tmp/horizon-full-verify/crates/horizon-client-lib)
+warning: unexpected `cfg` condition name: `compat_isolated`
+   --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:300:11
+    |
+300 | #[cfg(not(compat_isolated))]
+    |           ^^^^^^^^^^^^^^^
+    |
+    = help: expected names are: `docsrs`, `feature`, and `test` and 32 more
+    = help: consider using a Cargo feature instead
+    = help: or consider adding in `Cargo.toml` the `check-cfg` lint config for the lint:
+             [lints.rust]
+             unexpected_cfgs = { level = "warn", check-cfg = ['cfg(compat_isolated)'] }
+    = help: or consider adding `println!("cargo::rustc-check-cfg=cfg(compat_isolated)");` to the top of the `build.rs`
+    = note: see <https://doc.rust-lang.org/nightly/rustc/check-cfg/cargo-specifics.html> for more information about checking conditional configuration
+    = note: `#[warn(unexpected_cfgs)]` on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3549:17
+     |
+3549 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `crate::net::early_configuration::SplitGrant`
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:5119:17
+     |
+5119 |             use crate::net::early_configuration::SplitGrant;
+     |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: function `split_server_after_login` is never used
+    --> crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3271:12
+     |
+3271 |         fn split_server_after_login(
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `horizon-client-lib` (lib test) generated 4 warnings (run `cargo fix --lib -p horizon-client-lib --tests` to apply 2 suggestions)
+    Finished `test` profile [unoptimized] target(s) in 1m 24s
+     Running unittests ../horizon-client/src/client_lib.rs (/tmp/horizon-mut-target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-198005f92bfb24a6)
+
+running 6 tests
+test net::ordered_owner_tests::test_only_play::tests::owner_play_split_both_directions_cross_tcp_compression_encryption_matrix ... ok
+test net::ordered_owner_tests::test_only_play::tests::owner_generic_play_jobs_are_phase_fenced_and_accounted_on_tcp_matrix ... ok
+test net::ordered_owner_tests::test_only_play::tests::owner_play_split_refuses_wrong_phase_direction_recursive_and_phase_change ... ok
+test net::ordered_owner_tests::test_only_play::tests::owner_reassembles_negotiated_clientbound_play_split_once ... ok
+test net::ordered_owner_tests::test_only_play::tests::owner_splits_negotiated_serverbound_play_reply_as_one_batch ... ok
+test net::ordered_owner_tests::test_only_play::tests::owner_play_split_idle_deadline_and_reconfiguration_reset ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 4710 filtered out; finished in 0.91s

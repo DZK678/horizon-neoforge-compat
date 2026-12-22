@@ -1,0 +1,42 @@
+Local negative checks for the connection-wide explicit ledger (scratch tree of Horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc with integration/horizon-early-configuration.patch applied; worker sandbox, not hosted).
+Each mutation edits crates/horizon-client/src/net.rs once, runs the six ledger tests, then restores the file.
+login: charge_login(len+5) -> poll()   admit: admit_configuration() -> poll()   fresh: new ConnectionLedger per epoch   deadline: login read deadline -> None
+
+== login
+test net::ordered_owner_tests::owner_connection_ledger_charges_atomically_with_the_epoch ... ok
+test net::ordered_owner_tests::owner_connection_epoch_limit_refuses_reentry_before_any_bridge ... ok
+test net::ordered_owner_tests::owner_connection_ledger_spans_login_and_configuration ... FAILED
+test net::ordered_owner_tests::owner_connection_ledger_login_lifetime_expires_without_traffic ... ok
+test net::ordered_owner_tests::owner_connection_ledger_bounds_explicit_login_ingress ... FAILED
+test result: FAILED. 3 passed; 2 failed; 0 ignored; 0 measured; 4660 filtered out; finished in 10.10s
+test net::ordered_owner_tests::owner_reentered_epoch_charges_remaining_connection_allowance ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4664 filtered out; finished in 0.00s
+== admit
+test net::ordered_owner_tests::owner_connection_ledger_charges_atomically_with_the_epoch ... ok
+test net::ordered_owner_tests::owner_connection_ledger_bounds_explicit_login_ingress ... ok
+test net::ordered_owner_tests::owner_connection_ledger_spans_login_and_configuration ... ok
+test net::ordered_owner_tests::owner_connection_ledger_login_lifetime_expires_without_traffic ... ok
+test net::ordered_owner_tests::owner_connection_epoch_limit_refuses_reentry_before_any_bridge ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 4660 filtered out; finished in 120.00s
+test net::ordered_owner_tests::owner_reentered_epoch_charges_remaining_connection_allowance ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4664 filtered out; finished in 0.00s
+== fresh
+test net::ordered_owner_tests::owner_connection_ledger_charges_atomically_with_the_epoch ... ok
+test net::ordered_owner_tests::owner_connection_epoch_limit_refuses_reentry_before_any_bridge ... ok
+test net::ordered_owner_tests::owner_connection_ledger_bounds_explicit_login_ingress ... ok
+test net::ordered_owner_tests::owner_connection_ledger_spans_login_and_configuration ... FAILED
+test net::ordered_owner_tests::owner_connection_ledger_login_lifetime_expires_without_traffic ... ok
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 4660 filtered out; finished in 1.52s
+test net::ordered_owner_tests::owner_reentered_epoch_charges_remaining_connection_allowance ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4664 filtered out; finished in 0.00s
+== deadline
+test net::ordered_owner_tests::owner_connection_ledger_charges_atomically_with_the_epoch ... ok
+test net::ordered_owner_tests::owner_connection_epoch_limit_refuses_reentry_before_any_bridge ... ok
+test net::ordered_owner_tests::owner_connection_ledger_bounds_explicit_login_ingress ... ok
+test net::ordered_owner_tests::owner_connection_ledger_spans_login_and_configuration ... ok
+test net::ordered_owner_tests::owner_connection_ledger_login_lifetime_expires_without_traffic ... FAILED
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 4660 filtered out; finished in 10.06s
+test net::ordered_owner_tests::owner_reentered_epoch_charges_remaining_connection_allowance ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4664 filtered out; finished in 0.00s
+RESTORED
+ALLDONE

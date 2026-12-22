@@ -1,0 +1,39 @@
+Local negative checks for awaited asynchronous host completion (worker, scratch tree at the Horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc plus this patch).
+Each case applies one mutation to the scratch source, runs cargo test -p horizon-client-lib --lib ordered_owner_tests::owner_, records host-test outcomes, then restores.
+drain: net.rs loop ignores owner.host_completions(); park: immediate replies not parked behind outstanding host work;
+finish: pending_host_work refusal removed; dropclose: Endpoint Drop no longer closes the host sink before bridge reset.
+
+== drain (net.rs)
+test net::ordered_owner_tests::owner_finish_refuses_pending_host_work_and_late_completion_is_stale ... ok
+test net::ordered_owner_tests::owner_host_work_is_bounded_and_expires_with_the_epoch ... ok
+test net::ordered_owner_tests::owner_failed_abandoned_or_invalid_host_work_terminates_before_effects ... ok
+test net::ordered_owner_tests::owner_awaits_async_host_completion_without_further_traffic ... FAILED
+test net::ordered_owner_tests::owner_immediate_replies_never_overtake_pending_host_work ... FAILED
+test result: FAILED. 28 passed; 2 failed; 0 ignored; 0 measured; 4640 filtered out; finished in 10.01s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== park (net/early_configuration.rs)
+test net::ordered_owner_tests::owner_finish_refuses_pending_host_work_and_late_completion_is_stale ... ok
+test net::ordered_owner_tests::owner_awaits_async_host_completion_without_further_traffic ... ok
+test net::ordered_owner_tests::owner_host_work_is_bounded_and_expires_with_the_epoch ... ok
+test net::ordered_owner_tests::owner_failed_abandoned_or_invalid_host_work_terminates_before_effects ... ok
+test net::ordered_owner_tests::owner_immediate_replies_never_overtake_pending_host_work ... FAILED
+test result: FAILED. 29 passed; 1 failed; 0 ignored; 0 measured; 4640 filtered out; finished in 10.01s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== finish (net/early_configuration.rs)
+test net::ordered_owner_tests::owner_finish_refuses_pending_host_work_and_late_completion_is_stale ... FAILED
+test net::ordered_owner_tests::owner_awaits_async_host_completion_without_further_traffic ... ok
+test net::ordered_owner_tests::owner_immediate_replies_never_overtake_pending_host_work ... ok
+test net::ordered_owner_tests::owner_host_work_is_bounded_and_expires_with_the_epoch ... ok
+test net::ordered_owner_tests::owner_failed_abandoned_or_invalid_host_work_terminates_before_effects ... ok
+test result: FAILED. 29 passed; 1 failed; 0 ignored; 0 measured; 4640 filtered out; finished in 1.52s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== dropclose (net/early_configuration.rs)
+test net::ordered_owner_tests::owner_finish_refuses_pending_host_work_and_late_completion_is_stale ... FAILED
+test net::ordered_owner_tests::owner_awaits_async_host_completion_without_further_traffic ... ok
+test net::ordered_owner_tests::owner_immediate_replies_never_overtake_pending_host_work ... ok
+test net::ordered_owner_tests::owner_host_work_is_bounded_and_expires_with_the_epoch ... ok
+test net::ordered_owner_tests::owner_failed_abandoned_or_invalid_host_work_terminates_before_effects ... ok
+test result: FAILED. 29 passed; 1 failed; 0 ignored; 0 measured; 4640 filtered out; finished in 1.54s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+RESTORED
+ALLDONE

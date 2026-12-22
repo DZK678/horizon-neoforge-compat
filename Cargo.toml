@@ -4,6 +4,15 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Non-loadable, transport-independent bounded NeoForge common networking codec milestone"
+description = "Non-loadable bounded NeoForge negotiation and registry lifecycle infrastructure"
+
+[features]
+# Test-only stock NeoForge 21.1.248 networked-enum inventory (GOAL.md step 1).
+# Off by default so a production client cannot select it; tests enable it
+# through the self dev-dependency below.
+test-profile = []
 
 [dependencies]
+
+[dev-dependencies]
+horizon-neoforge-compat = { path = ".", features = ["test-profile"] }

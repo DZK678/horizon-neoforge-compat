@@ -1,0 +1,62 @@
+Local negative checks for negotiated configuration split authority (worker, 2026-11-29T21:48:27Z).
+Source: patched Horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc + integration/horizon-early-configuration.patch (this commit).
+Each mutation undoes one mechanism in net/ordered_owner.rs; targeted companion split tests must FAIL; source restored afterwards.
+Mutations: install = never install the reassembler from a grant; direction = ignore the inbound direction of the grant;
+bridge_route = pre-change behaviour (ungranted split forwarded to the bridge); revoke = keep the reassembler after revocation;
+reuse = reinstall after revocation. Not discriminated: pre-fragment re-sync (asynchronous revocation; defence in depth).
+
+== baseline (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_without_authority_never_reassembles_split ... ok
+test net::ordered_owner_tests::companion::owner_reassembles_split_then_dispatches_exactly_once ... ok
+test net::ordered_owner_tests::companion::owner_split_grant_and_partial_assembly_never_cross_epochs ... ok
+test net::ordered_owner_tests::companion::owner_revoked_split_grant_is_dropped_and_never_reused ... ok
+test net::ordered_owner_tests::companion::owner_negotiated_split_grant_reassembles_on_the_actual_route ... ok
+test net::ordered_owner_tests::companion::owner_split_without_negotiated_inbound_grant_refuses_before_effects ... ok
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 4667 filtered out; finished in 0.00s
+== install (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_without_authority_never_reassembles_split ... ok
+test net::ordered_owner_tests::companion::owner_reassembles_split_then_dispatches_exactly_once ... ok
+test net::ordered_owner_tests::companion::owner_split_grant_and_partial_assembly_never_cross_epochs ... FAILED
+test net::ordered_owner_tests::companion::owner_negotiated_split_grant_reassembles_on_the_actual_route ... FAILED
+test net::ordered_owner_tests::companion::owner_revoked_split_grant_is_dropped_and_never_reused ... FAILED
+test net::ordered_owner_tests::companion::owner_split_without_negotiated_inbound_grant_refuses_before_effects ... ok
+test result: FAILED. 4 passed; 3 failed; 0 ignored; 0 measured; 4667 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== direction (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_without_authority_never_reassembles_split ... ok
+test net::ordered_owner_tests::companion::owner_reassembles_split_then_dispatches_exactly_once ... ok
+test net::ordered_owner_tests::companion::owner_split_grant_and_partial_assembly_never_cross_epochs ... ok
+test net::ordered_owner_tests::companion::owner_revoked_split_grant_is_dropped_and_never_reused ... ok
+test net::ordered_owner_tests::companion::owner_negotiated_split_grant_reassembles_on_the_actual_route ... ok
+test net::ordered_owner_tests::companion::owner_split_without_negotiated_inbound_grant_refuses_before_effects ... FAILED
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 4667 filtered out; finished in 10.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== bridge_route (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_without_authority_never_reassembles_split ... ok
+test net::ordered_owner_tests::companion::owner_reassembles_split_then_dispatches_exactly_once ... ok
+test net::ordered_owner_tests::companion::owner_split_grant_and_partial_assembly_never_cross_epochs ... ok
+test net::ordered_owner_tests::companion::owner_split_without_negotiated_inbound_grant_refuses_before_effects ... FAILED
+test net::ordered_owner_tests::companion::owner_revoked_split_grant_is_dropped_and_never_reused ... FAILED
+test net::ordered_owner_tests::companion::owner_negotiated_split_grant_reassembles_on_the_actual_route ... ok
+test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 4667 filtered out; finished in 0.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== revoke (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_without_authority_never_reassembles_split ... ok
+test net::ordered_owner_tests::companion::owner_reassembles_split_then_dispatches_exactly_once ... ok
+test net::ordered_owner_tests::companion::owner_split_grant_and_partial_assembly_never_cross_epochs ... ok
+test net::ordered_owner_tests::companion::owner_negotiated_split_grant_reassembles_on_the_actual_route ... ok
+test net::ordered_owner_tests::companion::owner_split_without_negotiated_inbound_grant_refuses_before_effects ... ok
+test net::ordered_owner_tests::companion::owner_revoked_split_grant_is_dropped_and_never_reused ... FAILED
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 4667 filtered out; finished in 10.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== reuse (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_without_authority_never_reassembles_split ... ok
+test net::ordered_owner_tests::companion::owner_reassembles_split_then_dispatches_exactly_once ... ok
+test net::ordered_owner_tests::companion::owner_split_grant_and_partial_assembly_never_cross_epochs ... ok
+test net::ordered_owner_tests::companion::owner_negotiated_split_grant_reassembles_on_the_actual_route ... ok
+test net::ordered_owner_tests::companion::owner_split_without_negotiated_inbound_grant_refuses_before_effects ... ok
+test net::ordered_owner_tests::companion::owner_revoked_split_grant_is_dropped_and_never_reused ... FAILED
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 4667 filtered out; finished in 10.00s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+RESTORED
+ALLDONE

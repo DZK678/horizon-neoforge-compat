@@ -1,0 +1,28 @@
+{
+  "purpose": "GOAL.md step 5 isolated loopback test server inputs (tests/loopback). Tests only; never a real server.",
+  "neoforge_installer": {
+    "url": "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.248/neoforge-21.1.248-installer.jar",
+    "sha256": "68eeab77059ba53df1812f1afa5bf530ab2566a3cdcd5f924aa6e71be42e410c",
+    "sha1": "e818014b2ef9cdaa76dc9fedddaf17f46ade8fce",
+    "checked_against": "publisher maven .sha256 and .sha1"
+  },
+  "jdk": {
+    "name": "Eclipse Temurin 21.0.13.1+2 (x64 linux hotspot)",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+    "sha256": "bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e",
+    "checked_against": "publisher .sha256.txt"
+  },
+  "installer_outputs_observed": {
+    "note": "Produced by --installServer on the worker; for comparison, not pinned inputs (the installer verifies its own downloads).",
+    "libraries/net/minecraft/server/1.21.1/server-1.21.1.jar": "e3bc55693e93cda0188f2e60aea28113fc647c5e85a15fa3d1b347349231b4bb",
+    "libraries/net/neoforged/neoforge/21.1.248/neoforge-21.1.248-server.jar": "1808fab692dc44b2d474295d1cdd9f1fe8a7dceab4f594210873646fafdf1359",
+    "libraries/net/neoforged/neoforge/21.1.248/neoforge-21.1.248-universal.jar": "90a56f70425711b4e1a4b94ff0c2904ae9f6d74ca6478b3b2152ac794a07b8e5",
+    "libraries/net/minecraft/server/1.21.1-20240808.144430/server-1.21.1-20240808.144430-srg.jar": "26ca9c40d7e1681190b428583c38816852218e78df3f8bdb60a59a78503aec71"
+  },
+  "echo_mod_jar": {
+    "built_by": "tests/loopback/build_echo_mod.sh (javac --release 21, jar --date=2024-08-08T00:00:00Z)",
+    "file": "horizon-loopback-echo-0.0.0.jar",
+    "sha256": "d7f4bb8a558c1a8ee1ea2c47ac66702e530eb95851689e60b93ddebab00aa2dc",
+    "reproducible": "two clean builds gave the same hash with the JDK above"
+  }
+}

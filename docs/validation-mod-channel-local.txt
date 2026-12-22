@@ -1,0 +1,133 @@
+# Local validation — the plug (GOAL.md steps 4 and 5, scripted peers)
+# Worker: 4 CPU / 8 GB, Rust 1.97.0, Horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc
+# Not a hosted CI run. Not a NeoForge server join. 32/100, CANNOT JOIN.
+
+## final run (fmt, check.py, unittests, check_bridge, core suite, clippy, doc)
+9955865 Route plug channels on the test-only play path and prove the scripted pair
+9d85247 Add the plug: a public play-channel API for later Horizon mods
+6803cac Document test-only play and record local validation
+rustc 1.97.0 (2d8144b78 2026-07-07)
+fmt OK
+Ran 14 tests in 0.002s
+OK
+PASS: HEAD ae632edf48f6cae3ba52a5c81523ec712488c9cc, 14 provenance hashes + 15 integration hashes
+PASS: clean application, reverse check, duplicate application refused
+PASS: exact restoration after reverse application
+PASS: HEAD ae632edf48f6cae3ba52a5c81523ec712488c9cc, 14 provenance hashes + 15 integration hashes
+check.py rc=0
+Ran 40 tests in 0.015s
+
+OK
+
+OK
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+PASS: actual library/companion/patched-endpoint contract; NOT full Horizon or sockets
+check_bridge rc=0
+core tests passed: 237, failed: 0
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.97s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.00s
+   Generated /work2/core-target/doc/horizon_neoforge_compat/index.html and 2 other files
+Wed Dec  2 19:30:55 UTC 2026
+
+## core slice (9d85247)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+## fresh check_full of the exact pin (scratch /work2/full-1)
+Disk preflight: 533,096,263,680 free bytes; reservation 6,442,450,944 bytes; additional source copy 0 bytes
+PASS: HEAD ae632edf48f6cae3ba52a5c81523ec712488c9cc, 14 provenance hashes + 15 integration hashes
+Preflight: 12354 verified source blobs, 0 missing; 189,381,347 materialized source bytes
+Disk preflight: 533,096,259,584 free bytes; reservation 6,442,450,944 bytes; additional source copy 189,381,347 bytes
++ cargo check --target x86_64-unknown-linux-gnu --locked -p horizon-client-lib --no-default-features
++ cargo check --target x86_64-unknown-linux-gnu --offline -p horizon-client-lib --no-default-features
++ cargo tree --target x86_64-unknown-linux-gnu --offline --locked -p horizon-client-lib --no-default-features -e normal -i horizon-neoforge-compat -f {p} [{f}]
++ cargo tree --target x86_64-unknown-linux-gnu --offline --locked -p horizon-client-lib --no-default-features -e normal,dev -i horizon-neoforge-compat -f {p} [{f}]
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib neoforge_compat_bridge::tests::
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib early_configuration
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib ordered_owner_tests
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-protocol --no-default-features --lib neoforge_configuration_framing_tests
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::tests::
+PASS: HEAD ae632edf48f6cae3ba52a5c81523ec712488c9cc, 14 provenance hashes + 15 integration hashes
+PASS: full patched client + actual companion typecheck, engine/TCP/vanilla-Horizon tests, test-profile isolated to the unit-test build, scripted stock peer reaches the actual play route and a scripted mod peer exchanges one plug channel with a test-only mod there, in the unit-test build only. NOT a NeoForge server join or semantic content validation.
++ cargo check --target x86_64-unknown-linux-gnu --locked -p horizon-client-lib --no-default-features
++ cargo check --target x86_64-unknown-linux-gnu --offline -p horizon-client-lib --no-default-features
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib neoforge_compat_bridge::tests::
+test neoforge_compat_bridge::tests::plug_activates_only_after_the_test_finish_and_delivers_its_channel ... ok
+test neoforge_compat_bridge::tests::plug_channel_the_server_did_not_select_is_refused_not_delivered ... ok
+test neoforge_compat_bridge::tests::plug_never_activates_without_the_engine_opt_in_or_every_stock_task ... ok
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 4671 filtered out; finished in 0.01s
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib early_configuration
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 4689 filtered out; finished in 0.00s
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib ordered_owner_tests
+test net::ordered_owner_tests::test_only_play::tests::a_server_without_the_mod_sending_on_its_channel_ends_the_connection ... ok
+test net::ordered_owner_tests::test_only_play::tests::without_the_plug_the_same_payload_is_only_passthrough_framing ... ok
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 4649 filtered out; finished in 10.06s
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-protocol --no-default-features --lib neoforge_configuration_framing_tests
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 592 filtered out; finished in 0.10s
++ cargo test --target x86_64-unknown-linux-gnu --locked --offline -p horizon-client-lib --no-default-features --lib net::tests::
+test result: ok. 81 passed; 0 failed; 3 ignored; 0 measured; 4615 filtered out; finished in 0.30s
+
+## mutations (each reverted; scratch and repo restored)
+== M2 drop negotiation check in ActivePlug::deliver: rc=101 (KILLED)
+test a_server_without_the_mod_leaves_the_optional_channel_inactive ... FAILED
+thread 'a_server_without_the_mod_leaves_the_optional_channel_inactive' (20437) panicked at tests/mod_channel.rs:511:5:
+test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+error: test failed, to rerun pass `--test mod_channel`
+== M3 drop State::Play check in Plug::activate: rc=101 (KILLED)
+test negotiation_failures_are_the_servers_and_never_reach_play ... FAILED
+test the_plug_is_offered_in_the_query_but_never_active_outside_play ... FAILED
+thread 'negotiation_failures_are_the_servers_and_never_reach_play' (20901) panicked at tests/mod_channel.rs:555:9:
+thread 'the_plug_is_offered_in_the_query_but_never_active_outside_play' (20907) panicked at tests/mod_channel.rs:601:5:
+test result: FAILED. 7 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+error: test failed, to rerun pass `--test mod_channel`
+== M1 disable the net.rs plug play-loop arm: rc=101 (KILLED)
+test net::ordered_owner_tests::test_only_play::tests::a_server_without_the_mod_sending_on_its_channel_ends_the_connection ... FAILED
+test net::ordered_owner_tests::test_only_play::tests::scripted_mod_peer_and_example_mod_exchange_one_channel_on_the_play_route ... FAILED
+thread 'net::ordered_owner_tests::test_only_play::tests::a_server_without_the_mod_sending_on_its_channel_ends_the_connection' (21132) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3487:38:
+thread 'net::ordered_owner_tests::test_only_play::tests::scripted_mod_peer_and_example_mod_exchange_one_channel_on_the_play_route' (21134) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:3455:13:
+test result: FAILED. 4 passed; 2 failed; 0 ignored; 0 measured; 4693 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== M4 install plug on finish instead of play_committed: rc=0 (SURVIVED)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 4699 filtered out; finished in 0.00s
+repo status after revert: clean
+== core re-run after revert rc=0
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+== rerun of M4 with the check_full filter (first M4 matched 0 tests)
+== M4 install plug on finish instead of play_committed: rc=101 (KILLED)
+test neoforge_compat_bridge::tests::plug_never_activates_without_the_engine_opt_in_or_every_stock_task ... FAILED
+thread 'neoforge_compat_bridge::tests::plug_never_activates_without_the_engine_opt_in_or_every_stock_task' (22049) panicked at /work2/full-1/_neoforge_companion/bridge_contract_tests.rs:564:5:
+test result: FAILED. 27 passed; 1 failed; 0 ignored; 0 measured; 4671 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== M4b (ordered_owner) install plug on finish instead of play_committed: rc=0 (SURVIVED)
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 4693 filtered out; finished in 0.01s
+# M4b note: the TCP path always commits play, so installing at finish is
+# indistinguishable there; the companion latch test is the one that kills M4.

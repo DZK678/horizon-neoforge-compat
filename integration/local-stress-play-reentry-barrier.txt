@@ -1,0 +1,7 @@
+Local 1-CPU stress evidence for the play re-entry race (hosted run 46288014584 on f269c9f).
+Worker: taskset -c 0 with 3 CPU hog processes; same test binary build flags as the CI mirror.
+WITHOUT writer barrier (temporarily disabled):
+bin=target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-20ff4f9883ac9a37 test=net::ordered_owner_tests::owner_play_reconfiguration_renegotiates_explicit_profile_with_fresh_epoch taskset=cpu0 hogs=3 runs=50 pass=1 fail=49
+WITH writer barrier (this commit):
+bin=target/x86_64-unknown-linux-gnu/debug/deps/horizon_client_lib-20ff4f9883ac9a37 test=net::ordered_owner_tests::owner_play_reconfiguration_renegotiates_explicit_profile_with_fresh_epoch taskset=cpu0 hogs=3 runs=200 pass=200 fail=0
+Failure message without barrier: configuration/order: ordered configuration requires both protocol 767 phases

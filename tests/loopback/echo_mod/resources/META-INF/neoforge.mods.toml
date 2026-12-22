@@ -1,0 +1,24 @@
+# GOAL.md step 5, TESTS ONLY. Never put this on a server people play on.
+modLoader = "javafml"
+loaderVersion = "[4,)"
+license = "MIT OR Apache-2.0"
+
+[[mods]]
+modId = "example_mod"
+version = "0.0.0-loopback-test"
+displayName = "Horizon loopback echo (tests only)"
+description = "Throwaway server copy of the made-up example_mod for the isolated loopback plug proof."
+
+[[dependencies.example_mod]]
+modId = "neoforge"
+type = "required"
+versionRange = "[21.1.248]"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.example_mod]]
+modId = "minecraft"
+type = "required"
+versionRange = "[1.21.1]"
+ordering = "NONE"
+side = "BOTH"

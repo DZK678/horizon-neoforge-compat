@@ -1,0 +1,28 @@
+Local negative checks for split over the TCP compression x encryption matrix (worker, 2026-11-29).
+Source: patched Horizon pin ae632edf48f6cae3ba52a5c81523ec712488c9cc + integration/horizon-early-configuration.patch (this commit).
+Target: net::ordered_owner_tests::companion::owner_split_both_directions_over_tcp_compression_encryption_matrix (actual configure_with_profile over loopback TCP).
+Each mutation breaks one thing; the targeted test must FAIL; the source is restored afterwards.
+Mutations: cipher_desync = client encrypts with a different key than the server (proves encryption is really on the wire);
+compress_one_side = client compression disabled while the server compresses (proves compression is really on the wire);
+unsplit = the owner never splits (net/ordered_owner.rs: oversized originals emitted as-is).
+
+== baseline (net/ordered_owner_tests.rs)
+test net::ordered_owner_tests::companion::owner_split_both_directions_over_tcp_compression_encryption_matrix ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4681 filtered out; finished in 0.10s
+== cipher_desync (net/ordered_owner_tests.rs)
+test net::ordered_owner_tests::companion::owner_split_both_directions_over_tcp_compression_encryption_matrix ... FAILED
+thread 'net::ordered_owner_tests::companion::owner_split_both_directions_over_tcp_compression_encryption_matrix' (18155) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:142:17:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4681 filtered out; finished in 5.20s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== compress_one_side (net/ordered_owner_tests.rs)
+test net::ordered_owner_tests::companion::owner_split_both_directions_over_tcp_compression_encryption_matrix ... FAILED
+thread 'net::ordered_owner_tests::companion::owner_split_both_directions_over_tcp_compression_encryption_matrix' (18267) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:148:17:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4681 filtered out; finished in 0.03s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+== unsplit (net/ordered_owner.rs)
+test net::ordered_owner_tests::companion::owner_split_both_directions_over_tcp_compression_encryption_matrix ... FAILED
+thread 'net::ordered_owner_tests::companion::owner_split_both_directions_over_tcp_compression_encryption_matrix' (18382) panicked at crates/horizon-client-lib/../horizon-client/src/net/ordered_owner_tests.rs:2342:35:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4681 filtered out; finished in 0.01s
+error: test failed, to rerun pass `-p horizon-client-lib --lib`
+RESTORED
+ALLDONE
