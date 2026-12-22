@@ -1402,7 +1402,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
  fn configure(
      reader: &mut ConnReader,
      writer: &Arc<Mutex<Option<QueuedWriter>>>,
-@@ -1750,18 +2833,153 @@
+@@ -1750,18 +2833,155 @@
      // The connection's first configuration, not a reconfiguration from play.
      initial: bool,
  ) -> Result<Dynamic, Reason> {
@@ -1436,8 +1436,10 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +    let early_profile = explicit.map(|explicit| explicit.profile);
 +    if let Some(explicit) = explicit {
 +        // A reconfiguration gets a new setup selection. Revoke the previous
-+        // epoch's split authority before any work in its successor begins.
++        // epoch's split authority and plug ownership before any work in its
++        // successor begins.
 +        explicit.set_play_split_grant(early_configuration::SplitGrant::None);
++        explicit.clear_play_plug();
 +    }
 +    // Construct the guard BEFORE checking writer availability: a concurrently
 +    // removed writer must not strand the still-owned reader/socket or its buffer.
@@ -1560,7 +1562,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              None => Err(Reason::plain("Disconnected")),
          }
      };
-@@ -1793,19 +3011,179 @@
+@@ -1793,19 +3013,179 @@
      };
      // With only engine declarations the client waits for the server's query, so a vanilla
      // server is sent nothing new.
@@ -1747,7 +1749,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              cfg::Clientbound::CustomPayload(p) if p.channel == crate::build_mismatch::CHANNEL => {
                  server_build = crate::build_mismatch::decode(&p.data);
              }
-@@ -1939,12 +3317,54 @@
+@@ -1939,12 +3319,54 @@
                  }))?
              }
              cfg::Clientbound::StoreCookie(p) => {
@@ -1803,7 +1805,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  let _ = send.send(Event::Transfer {
                      host: p.host,
                      port: p.port,
-@@ -1953,6 +3373,21 @@
+@@ -1953,6 +3375,22 @@
              }
              cfg::Clientbound::Disconnect(d) => return Err(Reason::tag(&d.reason, lang)),
              cfg::Clientbound::FinishConfiguration(_) => {
@@ -1816,6 +1818,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
 +                    }
 +                    if let Some(explicit) = explicit {
 +                        explicit.set_play_split_grant(owner.play_split_grant());
++                        explicit.set_play_plug_token(owner.play_plug_token());
 +                    }
 +                    // Only a verified-baseline profile (GOAL.md step 29) or a
 +                    // unit-test test-only-play profile (step 3) gets here: it
@@ -1825,7 +1828,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
                  // A Horizon server that never sent on horizon:payloads predates the
                  // negotiation: play on with nothing negotiated, as on a vanilla server.
                  // Only on the first configuration: a server that goes silent when it
-@@ -1994,7 +3429,36 @@
+@@ -1994,7 +3432,36 @@
                          Ok(())
                      })
                      .map_err(Reason::plain)?;
@@ -1862,7 +1865,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              }
              _ => {}
          }
-@@ -3504,6 +4968,9 @@
+@@ -3504,6 +4971,9 @@
                  recorder: Arc::new(Mutex::new(None)),
                  serial: next_serial(),
                  reached: Arc::default(),
@@ -1872,7 +1875,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
              };
              let started = std::time::Instant::now();
              if explicit_disconnect {
-@@ -3918,6 +5385,9 @@
+@@ -3918,6 +5388,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1882,7 +1885,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
          };
          let mut server = Connection::local(server);
          let payload = |size| {
-@@ -3963,6 +5433,9 @@
+@@ -3963,6 +5436,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1892,7 +1895,7 @@ diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
          };
          let (thread_writer, thread_configuring, thread_recorder) = (
              session.writer.clone(),
-@@ -4266,6 +5739,9 @@
+@@ -4266,6 +5742,9 @@
              recorder: Arc::new(Mutex::new(None)),
              serial: next_serial(),
              reached: Arc::default(),
@@ -1906,7 +1909,7 @@ diff --git a/crates/horizon-client/src/net/early_configuration.rs b/crates/horiz
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/early_configuration.rs
-@@ -0,0 +1,1084 @@
+@@ -0,0 +1,1099 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine-owned, explicitly selected configuration endpoint. No global registration,
 +//! Horizon negotiation, play delivery, or implicit permission from channel lists.
@@ -2150,6 +2153,12 @@ new file mode 100644
 +    /// once; a latched finish never calls it, so nothing a bridge activates
 +    /// here outlives a refusal.
 +    fn play_committed(&mut self) {}
++    /// Optional per-activation ownership token minted on play commit for
++    /// the profile's [`PlugRoute`], so connection teardown revokes only
++    /// the session that activated it.
++    fn play_route_token(&self) -> Option<u64> {
++        None
++    }
 +    /// Discard all epoch state, including staged maps/work. Called on EVERY exit.
 +    fn reset(&mut self);
 +}
@@ -2170,6 +2179,12 @@ new file mode 100644
 +    fn deliver(&self, channel: &str, body: &[u8]) -> Result<Vec<Reply>>;
 +    /// Revoke any active epoch plug when the connection disconnects or closes.
 +    fn clear(&self) {}
++    /// Revoke the active epoch plug only if its activation token matches
++    /// `token`. Defaults to [`PlugRoute::clear`] for routes without tokens.
++    fn clear_if_token(&self, token: u64) {
++        let _ = token;
++        self.clear();
++    }
 +}
 +
 +/// Server-relative direction of a negotiated `neoforge:split` channel grant.
@@ -2926,6 +2941,9 @@ new file mode 100644
 +    /// not revoke play split during completion.
 +    pub(crate) fn committed_play_split_grant(&self) -> SplitGrant {
 +        self.bridge.play_split_grant()
++    }
++    pub(crate) fn committed_plug_token(&self) -> Option<u64> {
++        self.bridge.play_route_token()
 +    }
 +    pub(crate) fn host_ready(&self) -> bool {
 +        self.host.ready()
@@ -3808,7 +3826,7 @@ diff --git a/crates/horizon-client/src/net/ordered_owner.rs b/crates/horizon-cli
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner.rs
-@@ -0,0 +1,1096 @@
+@@ -0,0 +1,1118 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Partial ordered early-configuration owner, not a connection-wide actor.
 +//!
@@ -4060,6 +4078,7 @@ new file mode 100644
 +    /// Play split grant captured immediately before `Endpoint::finish()` poisons
 +    /// the endpoint; empty unless `OrderedOwner::finish()` succeeds.
 +    committed_play_split: super::early_configuration::SplitGrant,
++    committed_plug_token: Option<u64>,
 +    /// The adapter incarnation this epoch began in, once bound by the runtime.
 +    /// Loader work and reply admission are valid only while it stays current.
 +    fence: Option<ConfigurationFence>,
@@ -4104,6 +4123,7 @@ new file mode 100644
 +            play_outbound_seen: false,
 +            play_outbound_revoked: false,
 +            committed_play_split: super::early_configuration::SplitGrant::None,
++            committed_plug_token: None,
 +            fence: None,
 +            base,
 +            task_timeout: profile.limits.task_timeout,
@@ -4459,6 +4479,7 @@ new file mode 100644
 +                effective = effective.without_outbound();
 +            }
 +            self.committed_play_split = effective;
++            self.committed_plug_token = endpoint.committed_plug_token();
 +        }
 +        result.map_err(|error| self.fail(Error::new(format!("{:?}", error.0))))
 +    }
@@ -4473,6 +4494,14 @@ new file mode 100644
 +        }
 +    }
 +
++    pub(crate) fn play_plug_token(&self) -> Option<u64> {
++        if self.terminated {
++            None
++        } else {
++            self.committed_plug_token
++        }
++    }
++
 +    pub(crate) fn has_pending_split(&self) -> bool {
 +        self.reassembly.as_ref().is_some_and(|r| r.pending())
 +    }
@@ -4482,6 +4511,7 @@ new file mode 100644
 +    pub(crate) fn terminate(&mut self) {
 +        self.terminated = true;
 +        self.committed_play_split = super::early_configuration::SplitGrant::None;
++        self.committed_plug_token = None;
 +        // Reset the bridge now, not only when a caller eventually drops us.
 +        // Taking it also makes repeated terminate/Drop exactly-once.
 +        self.endpoint.take();
@@ -4510,6 +4540,7 @@ new file mode 100644
 +    pub(crate) profile: &'a Profile,
 +    pub(crate) ledger: ConnectionLedger,
 +    play_split_grant: Cell<SplitGrant>,
++    play_plug_token: Cell<Option<u64>>,
 +    transfer_hops: u8,
 +    pending_transfer:
 +        Option<Arc<Mutex<Option<super::early_configuration::PendingTransfer>>>>,
@@ -4520,6 +4551,7 @@ new file mode 100644
 +            profile,
 +            ledger: ConnectionLedger::new(profile.connection),
 +            play_split_grant: Cell::new(SplitGrant::None),
++            play_plug_token: Cell::new(None),
 +            transfer_hops: 0,
 +            pending_transfer: None,
 +        }
@@ -4546,6 +4578,16 @@ new file mode 100644
 +    }
 +    pub(crate) fn set_play_split_grant(&self, grant: SplitGrant) {
 +        self.play_split_grant.set(grant);
++    }
++    pub(crate) fn set_play_plug_token(&self, token: Option<u64>) {
++        self.play_plug_token.set(token);
++    }
++    pub(crate) fn clear_play_plug(&self) {
++        if let Some(token) = self.play_plug_token.take()
++            && let Some(route) = self.profile.plug_route()
++        {
++            route.clear_if_token(token);
++        }
 +    }
 +
 +    /// Bounded play-phase Dinnerbone (`minecraft:register` / `minecraft:unregister`)
@@ -4900,16 +4942,14 @@ new file mode 100644
 +
 +impl Drop for ExplicitConnection<'_> {
 +    fn drop(&mut self) {
-+        if let Some(route) = self.profile.plug_route() {
-+            route.clear();
-+        }
++        self.clear_play_plug();
 +    }
 +}
 diff --git a/crates/horizon-client/src/net/ordered_owner_tests.rs b/crates/horizon-client/src/net/ordered_owner_tests.rs
 new file mode 100644
 --- /dev/null
 +++ b/crates/horizon-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,10966 @@
+@@ -0,0 +1,10960 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -12001,14 +12041,10 @@ new file mode 100644
 +            let mut managed = ManagedSession::launch(cfg).unwrap();
 +            let deadline = std::time::Instant::now() + Duration::from_secs(30);
 +            let mut joined = false;
-+            let mut route_was_active = false;
 +            let mut passthrough_echo_packets = 0usize;
 +            let mut decode_errors = Vec::new();
 +            let mut ended_reason = None;
 +            while std::time::Instant::now() < deadline {
-+                if route.active() {
-+                    route_was_active = true;
-+                }
 +                for ev in managed.poll(std::time::Instant::now()) {
 +                    match ev {
 +                        ManagedEvent::SessionEvent(Event::Joined { .. }) => joined = true,
@@ -12032,6 +12068,7 @@ new file mode 100644
 +            managed.close();
 +            let _ = std::fs::remove_dir_all(&root);
 +
++            let route_was_active = route.activations() > 0;
 +            let obs = observer.lock().unwrap().clone();
 +            let seen_bodies = seen.lock().unwrap().clone();
 +            println!(
@@ -13337,15 +13374,11 @@ new file mode 100644
 +            let start = std::time::Instant::now();
 +            let deadline = start + Duration::from_secs(stay);
 +            let mut tally = WorldTally::default();
-+            let mut route_was_active = false;
 +            let mut passthrough_echo = 0usize;
 +            let mut carried_sent = false;
 +            let mut echo_sent = false;
 +            let mut ended = None;
 +            while std::time::Instant::now() < deadline {
-+                if route.active() {
-+                    route_was_active = true;
-+                }
 +                for ev in managed.poll(std::time::Instant::now()) {
 +                    match ev {
 +                        ManagedEvent::SessionEvent(sev) => {
@@ -13393,6 +13426,7 @@ new file mode 100644
 +            }
 +            managed.close();
 +            let _ = std::fs::remove_dir_all(&root);
++            let route_was_active = route.activations() > 0;
 +            let obs = observer.lock().unwrap().clone().expect("s29 fixture obs");
 +            let seen_bodies = seen.lock().unwrap().clone();
 +            println!(

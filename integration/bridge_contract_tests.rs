@@ -2175,4 +2175,38 @@ fn baseline_fixture_live_test_profile_completes_real_tasks_and_activates_plug_on
     // Next epoch revokes prior activation immediately.
     let _next = profile.begin().unwrap();
     assert!(!route.active());
+    assert_eq!(route.activations(), 1);
+}
+
+#[test]
+fn plug_route_clear_if_token_only_revokes_matching_activation() {
+    let (profile, route, _seen) = plug_profile(true);
+    assert_eq!(route.activations(), 0);
+
+    let mut ep1 = profile.begin().unwrap();
+    stock_epoch_with(&mut ep1, 4, ECHO_ON_SERVER);
+    assert_eq!(ep1.finish(), Ok(()));
+    let tok1 = ep1.committed_plug_token().expect("epoch 1 token");
+    drop(ep1);
+    assert!(route.active());
+    assert_eq!(route.activations(), 1);
+
+    let mut ep2 = profile.begin().unwrap();
+    assert!(!route.active());
+    stock_epoch_with(&mut ep2, 4, ECHO_ON_SERVER);
+    assert_eq!(ep2.finish(), Ok(()));
+    let tok2 = ep2.committed_plug_token().expect("epoch 2 token");
+    drop(ep2);
+    assert_ne!(tok1, tok2);
+    assert!(route.active());
+    assert_eq!(route.activations(), 2);
+
+    // A stale teardown from epoch 1 must not clear epoch 2's active plug.
+    PlugRoute::clear_if_token(route.as_ref(), tok1);
+    assert!(route.active() && route.owns(super::example_mod::ECHO));
+
+    // Matching teardown for epoch 2 clears the route while keeping activations.
+    PlugRoute::clear_if_token(route.as_ref(), tok2);
+    assert!(!route.active());
+    assert_eq!(route.activations(), 2);
 }

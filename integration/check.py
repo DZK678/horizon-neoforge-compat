@@ -394,14 +394,17 @@ def main():
                 self.assertEqual(net.count('plug_route()'), 2)
                 for needle in ['pub trait PlugRoute: Send + Sync {',
                                'fn clear(&self) {}',
+                               'fn clear_if_token(&self, token: u64)',
                                'plug_route: Option<Arc<dyn PlugRoute>>,',
                                'plug_route: None,',
                                'pub fn with_plug_route(',
                                'pub fn plug_route(&self)',
-                               'fn play_committed(&mut self) {}']:
+                               'fn play_committed(&mut self) {}',
+                               'fn play_route_token(&self) -> Option<u64>']:
                     self.assertIn(needle, early)
                 self.assertIn("impl Drop for ExplicitConnection<'_>", owner_src)
-                self.assertIn('route.clear();', owner_src)
+                self.assertIn('self.clear_play_plug();', owner_src)
+                self.assertIn('route.clear_if_token(token);', owner_src)
                 self.assertEqual(early.count('plug_route'), 6)
                 self.assertEqual(early.count('play_committed'), 3)
                 finish = early[early.index('pub(crate) fn finish(&mut self) -> Result<()> {'):]

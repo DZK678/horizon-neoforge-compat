@@ -185,6 +185,7 @@ impl Factory for TestPlayFactory {
             },
             plug: None,
             activated: None,
+            committed_token: None,
         }))
     }
 }
@@ -197,6 +198,7 @@ struct TestPlayBridge {
     inner: CompatBridge,
     plug: Option<(Plug, Arc<TestPlugRoute>)>,
     activated: Option<(ActivePlug, Arc<TestPlugRoute>)>,
+    committed_token: Option<u64>,
 }
 #[cfg(test)]
 impl Bridge for TestPlayBridge {
@@ -228,14 +230,19 @@ impl Bridge for TestPlayBridge {
     }
     fn play_committed(&mut self) {
         if let Some((active, route)) = self.activated.take() {
-            route.install(active);
+            self.committed_token = Some(route.install(active));
         }
     }
+    fn play_route_token(&self) -> Option<u64> {
+        self.committed_token
+    }
     fn reset(&mut self) {
-        // A committed epoch's plug lives on the route until the next epoch's
-        // `create`; an uncommitted activation is dropped here.
+        // A committed epoch's plug lives on the route until play disconnects
+        // (`ExplicitConnection::drop`) or the next epoch's `create`; an
+        // uncommitted activation is dropped here.
         self.plug = None;
         self.activated = None;
+        self.committed_token = None;
         self.inner.reset();
     }
 }
@@ -273,25 +280,49 @@ impl Factory for TestPlugFactory {
             },
             plug: Some((plug, self.route.clone())),
             activated: None,
+            committed_token: None,
         }))
     }
+}
+
+#[derive(Default)]
+struct PlugRouteState {
+    active: Option<ActivePlug>,
+    generation: u64,
 }
 
 /// Production [`PlugRoute`] over one activated [`ActivePlug`] (`GOAL.md`
 /// Step 29). Owns nothing until a verified finished epoch installs a plug; any
 /// delivery error is terminal for that epoch.
 #[derive(Default)]
-pub struct ProductionPlugRoute(std::sync::Mutex<Option<ActivePlug>>);
+pub struct ProductionPlugRoute(std::sync::Mutex<PlugRouteState>);
 impl ProductionPlugRoute {
-    fn install(&self, active: ActivePlug) {
-        *self.0.lock().unwrap() = Some(active);
+    fn install(&self, active: ActivePlug) -> u64 {
+        let mut state = self.0.lock().unwrap();
+        state.generation = state.generation.wrapping_add(1);
+        if state.generation == 0 {
+            state.generation = 1;
+        }
+        state.active = Some(active);
+        state.generation
     }
     fn clear(&self) {
-        *self.0.lock().unwrap() = None;
+        self.0.lock().unwrap().active = None;
+    }
+    fn clear_if_token(&self, token: u64) {
+        let mut state = self.0.lock().unwrap();
+        if state.generation == token {
+            state.active = None;
+        }
     }
     /// Whether a verified finished epoch's plug is installed.
     pub fn active(&self) -> bool {
-        self.0.lock().unwrap().is_some()
+        self.0.lock().unwrap().active.is_some()
+    }
+    /// Monotonic count of verified finished epochs that have installed a plug
+    /// on this route (never reset by `clear`).
+    pub fn activations(&self) -> u64 {
+        self.0.lock().unwrap().generation
     }
     /// Validate and encode a mod-initiated serverbound payload on an active
     /// negotiated plug channel.
@@ -300,8 +331,8 @@ impl ProductionPlugRoute {
         channel: &horizon_neoforge_compat::plug::ChannelHandle,
         body: Vec<u8>,
     ) -> Result<Reply> {
-        let active = self.0.lock().unwrap();
-        let active = active.as_ref().ok_or(Failure("plug_not_active"))?;
+        let state = self.0.lock().unwrap();
+        let active = state.active.as_ref().ok_or(Failure("plug_not_active"))?;
         let out = active
             .send(channel, body)
             .map_err(|_| Failure("plug_send_refused"))?;
@@ -316,12 +347,13 @@ impl PlugRoute for ProductionPlugRoute {
         self.0
             .lock()
             .unwrap()
+            .active
             .as_ref()
             .is_some_and(|active| active.owns(channel))
     }
     fn deliver(&self, channel: &str, body: &[u8]) -> Result<Vec<Reply>> {
-        let mut active = self.0.lock().unwrap();
-        let active = active.as_mut().ok_or(Failure("plug_not_active"))?;
+        let mut state = self.0.lock().unwrap();
+        let active = state.active.as_mut().ok_or(Failure("plug_not_active"))?;
         match active.receive(channel, body) {
             Ok(Routed::Delivered(out)) => Ok(out
                 .into_iter()
@@ -336,6 +368,9 @@ impl PlugRoute for ProductionPlugRoute {
     }
     fn clear(&self) {
         ProductionPlugRoute::clear(self);
+    }
+    fn clear_if_token(&self, token: u64) {
+        ProductionPlugRoute::clear_if_token(self, token);
     }
 }
 
@@ -1356,6 +1391,7 @@ struct BaselineStockBridge {
     handle: Option<std::thread::JoinHandle<()>>,
     route: Option<Arc<ProductionPlugRoute>>,
     activated: Option<(ActivePlug, Arc<ProductionPlugRoute>)>,
+    committed_token: Option<u64>,
 }
 impl BaselineStockBridge {
     #[allow(clippy::too_many_arguments)]
@@ -1537,6 +1573,7 @@ impl BaselineStockBridge {
                 handle: Some(handle),
                 route,
                 activated: None,
+                committed_token: None,
             }),
             Ok(Err(err)) => {
                 let _ = handle.join();
@@ -1609,14 +1646,18 @@ impl Bridge for BaselineStockBridge {
     }
     fn play_committed(&mut self) {
         if let Some((active, route)) = self.activated.take() {
-            route.install(active);
+            self.committed_token = Some(route.install(active));
         }
+    }
+    fn play_route_token(&self) -> Option<u64> {
+        self.committed_token
     }
     fn reset(&mut self) {
         // A committed epoch's plug lives on the route until play disconnects
         // (`ExplicitConnection::drop`) or the next epoch's `create`; any
         // uncommitted activation is dropped here.
         self.activated = None;
+        self.committed_token = None;
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(RunnerCmd::Close);
         }
