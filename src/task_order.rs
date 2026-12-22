@@ -851,6 +851,42 @@ impl ConfigurationTaskRunner {
         })
     }
 
+    /// Admit one adapter-owned configuration payload through the runner's
+    /// active-task ordering, deadline, and `Loader` cumulative traffic limits.
+    pub(crate) fn admit_adapter_configuration(
+        &mut self,
+        body_len: usize,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.run_guarded(|this| {
+            this.check_deadlines(now_ms)?;
+            this.require_configuring()?;
+            if let Some(active) = this.in_progress {
+                return Err(Error::State(match active {
+                    ConfigurationTaskId::SyncRegistries => "interleaved task during SyncRegistries",
+                    ConfigurationTaskId::CommonRegister => {
+                        "common register task skipped before later task"
+                    }
+                    _ => "interleaved configuration task",
+                }));
+            }
+            this.loader.admit_adapter_configuration_traffic(body_len)?;
+            this.step_started_ms = now_ms;
+            Ok(())
+        })
+    }
+
+    /// Terminally poison the configuration epoch after an adapter failure.
+    pub(crate) fn poison_from_adapter(&mut self) {
+        if matches!(
+            self.state,
+            TaskRunnerState::Closed | TaskRunnerState::Failed
+        ) {
+            return;
+        }
+        self.poison_internal(Some(Error::State("adapter configuration failure")));
+    }
+
     /// Explicitly commit staged `SyncConfig` files if `neoforge:config_file`
     /// was negotiated and has not yet committed. Returns `Ok(None)` if
     /// `SyncConfig` was not negotiated.

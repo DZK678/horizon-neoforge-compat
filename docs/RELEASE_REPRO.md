@@ -43,11 +43,19 @@ The compatibility bridge and Horizon patch live under `integration/` (LGPL-3.0-o
      python3 integration/check_bridge.py
      ```
      Builds and tests `integration/compat_bridge.rs` + `integration/bridge_contract_tests.rs` in an isolated temporary Cargo harness; does **not** build the full Horizon engine.
-   - **Full patched Horizon workspace build & selected engine suites** (mirrors `.github/workflows/horizon-full.yml`, requires upstream Horizon checkout at `ae632edf48f6cae3ba52a5c81523ec712488c9cc` or network access):
+   - **Full patched Horizon workspace build & selected engine suites** (mirrors `.github/workflows/horizon-full.yml`; `check_full.py` never clones upstream Horizon itself and requires an existing pinned source checkout plus a separate, non-existent `--scratch` directory):
      ```bash
-     python3 integration/check_full.py --keep-dir /path/to/patched-horizon
+     # 1. Obtain the exact pinned Horizon source checkout and locked dependencies:
+     git init /path/to/horizon-pin
+     git -C /path/to/horizon-pin remote add origin https://github.com/rdbtCVS/horizon.git
+     git -C /path/to/horizon-pin fetch --depth 1 origin ae632edf48f6cae3ba52a5c81523ec712488c9cc
+     git -C /path/to/horizon-pin checkout --detach FETCH_HEAD
+     cargo fetch --manifest-path /path/to/horizon-pin/Cargo.toml --locked
+
+     # 2. Build and verify in a NEW, separate scratch directory (retained after the run):
+     python3 integration/check_full.py /path/to/horizon-pin --scratch /path/to/patched-horizon
      ```
-     Clones/patches the pinned Horizon workspace, installs `neoforge_compat_bridge`, and runs the selected engine suites (`neoforge_compat_bridge::tests::`, `early_configuration`, `ordered_owner_tests`, `launcher_runtime_tests`, and the 4-way TCP compression×encryption matrix).
+     Copies and patches the pinned Horizon workspace into `/path/to/patched-horizon`, wires `neoforge_compat_bridge`, and runs the selected engine suites (`neoforge_compat_bridge::tests::`, `early_configuration`, `ordered_owner_tests`, `launcher_runtime_tests`, and the 4-way TCP compression×encryption matrix). Optional: run with `--disk-preflight-only` before cloning to check free space on the scratch filesystem.
 2. **Launcher profile selection (`docs/LAUNCHER.md`)**:
    - The Horizon launcher selects the NeoForge `21.1.248` profile via `NeoForgeProfile` / `ProfileConfig` (`src/launcher.rs`).
    - Production defaults remain **vanilla-safe**: NeoForge compatibility is opt-in per profile, and bare `Loader::finish_configuration` remains an unconditional refusal.

@@ -359,7 +359,12 @@ fn main() -> Result<()> {
         ids: BTreeMap::from([(0, id("minecraft:air")), (777, id("demo_ext:widget"))]),
         aliases: BTreeMap::new(),
     };
-    let barrier = match host.receive_configuration("demo_ext:item_table", &snap.encode()?)? {
+    let barrier = match host.receive_configuration(
+        &mut runner,
+        "demo_ext:item_table",
+        &snap.encode()?,
+        125,
+    )? {
         AdapterRouted::Delivered {
             outcome: DeliveryOutcome::Pending(b),
             ..

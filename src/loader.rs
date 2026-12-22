@@ -336,6 +336,42 @@ impl Loader {
         self.failed = true;
         self.fail_epoch();
     }
+    /// Charge one adapter-routed configuration payload against the same epoch
+    /// message and byte limits enforced by [`Loader::receive`]. Fails closed
+    /// and poisons the epoch on any violation.
+    pub(crate) fn admit_adapter_configuration_traffic(&mut self, body_len: usize) -> Result<()> {
+        if self.failed {
+            return Err(Error::State("loader epoch failed"));
+        }
+        self.failed = true;
+        let result = (|| {
+            if self.negotiation.state() != State::Configuring {
+                return Err(Error::State(
+                    "adapter configuration outside Configuring state",
+                ));
+            }
+            if body_len > codec::MAX_BODY {
+                return Err(Error::Limit("body"));
+            }
+            self.messages = self
+                .messages
+                .checked_add(1)
+                .filter(|n| *n <= MAX_EPOCH_MESSAGES)
+                .ok_or(Error::Limit("epoch messages"))?;
+            self.bytes = self
+                .bytes
+                .checked_add(body_len)
+                .filter(|n| *n <= MAX_EPOCH_BODY_BYTES)
+                .ok_or(Error::Limit("epoch bytes"))?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            self.failed = false;
+        } else {
+            self.fail_epoch();
+        }
+        result
+    }
     /// Whole payload body only. Every error is terminal. Outputs are a validated
     /// bounded batch; the host must disconnect if any queued send subsequently fails.
     pub fn receive(&mut self, channel: &str, bytes: &[u8]) -> Result<Vec<Outbound>> {

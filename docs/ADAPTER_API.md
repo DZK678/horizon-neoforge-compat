@@ -52,8 +52,10 @@ Any other Minecraft version, protocol number, or NeoForge version fails closed w
    - Invokes `ModAdapter::on_configuration_ready(&EpochContext)`.
    - `EpochContext` carries `epoch`, `phase`, `pack_sha256: [u8; 32]`, and negotiated channel queries (`is_negotiated`, `negotiated_count`).
 3. **Configuration Routing (`ActiveAdapterHost::receive_configuration`)**:
-   - Routes only negotiated configuration channels; unnegotiated channels fail closed and poison the epoch (`Error::UnsupportedTask`), while non-adapter channels return `AdapterRouted::NotAdapter`.
-   - Enforces per-channel `max_body`, `MAX_REPLIES_PER_DELIVERY` (`16`), and `MAX_PENDING_BARRIERS` (`64`).
+   - Requires `&mut ConfigurationTaskRunner` (matching the `Loader` instance bound at `activate_configuration`) and `now_ms`.
+   - Non-adapter channels return `AdapterRouted::NotAdapter` without modifying or poisoning `runner`.
+   - For adapter-owned channels, `ConfigurationTaskRunner` admits the payload first—enforcing active stock-task ordering (rejecting interleaving during `SyncRegistries` or `CommonRegister`), epoch/task deadlines, and `Loader`'s cumulative `MAX_EPOCH_MESSAGES` / `MAX_EPOCH_BODY_BYTES` budgets—before invoking the adapter callback.
+   - Enforces negotiated channel membership, direction, per-channel `max_body`, `MAX_REPLIES_PER_DELIVERY` (`16`), and `MAX_PENDING_BARRIERS` (`64`). Any admission or adapter failure fails closed on both the adapter host and `runner`.
    - Returns `AdapterRouted::Delivered { replies, outcome }` where `outcome` is either `DeliveryOutcome::Complete` or `DeliveryOutcome::Pending(CompletionBarrierId)`.
 4. **Async Completion Barriers (`AdapterOutbox::begin_barrier`, `ActiveAdapterHost::complete_barrier`)**:
    - An adapter that performs asynchronous/deferred configuration work calls `outbox.begin_barrier()` and returns `DeliveryOutcome::Pending(barrier_id)`.
@@ -84,6 +86,8 @@ Any other Minecraft version, protocol number, or NeoForge version fails closed w
 - `reply_and_barrier_budgets_are_enforced`
 - `enter_play_rejects_different_loader_instance`
 - `cross_host_barrier_id_cannot_consume_replacement_host_barrier`
+- `configuration_routing_rejects_interleaving_during_active_stock_task`
+- `configuration_routing_enforces_loader_cumulative_epoch_budget_and_runner_binding`
 
 Run locally with:
 

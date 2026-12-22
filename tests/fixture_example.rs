@@ -428,8 +428,13 @@ fn minimal_content_extension_round_trips_mapped_item_and_rejects_unknown_id() {
         aliases: BTreeMap::new(),
     };
 
-    host.receive_configuration("demo_ext:item_table", &snap.encode().unwrap())
-        .unwrap();
+    host.receive_configuration(
+        &mut runner,
+        "demo_ext:item_table",
+        &snap.encode().unwrap(),
+        125,
+    )
+    .unwrap();
     finish_stock_tasks(&mut runner, &snap);
     host.enter_play(runner.loader()).unwrap();
 
@@ -456,7 +461,7 @@ fn minimal_content_extension_round_trips_mapped_item_and_rejects_unknown_id() {
 
 #[test]
 fn minimal_content_extension_refuses_unmapped_server_item_during_configuration() {
-    let (_runner, mut host) = setup_fixture_epoch(2);
+    let (mut runner, mut host) = setup_fixture_epoch(2);
     let snap = Snapshot {
         registry: id("minecraft:item"),
         ids: BTreeMap::from([(0, id("minecraft:air")), (777, id("demo_ext:unknown_item"))]),
@@ -464,8 +469,17 @@ fn minimal_content_extension_refuses_unmapped_server_item_during_configuration()
     };
 
     assert!(matches!(
-        host.receive_configuration("demo_ext:item_table", &snap.encode().unwrap()),
+        host.receive_configuration(
+            &mut runner,
+            "demo_ext:item_table",
+            &snap.encode().unwrap(),
+            125
+        ),
         Err(Error::Missing(_))
     ));
     assert!(!host.is_active());
+    assert_eq!(
+        runner.state(),
+        horizon_neoforge_compat::task_order::TaskRunnerState::Failed
+    );
 }

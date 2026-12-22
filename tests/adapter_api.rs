@@ -735,13 +735,14 @@ fn end_to_end_config_and_play_routing_with_barrier_and_epoch_reset() {
 
     // Unowned channel is left to host routing.
     assert_eq!(
-        host.receive_configuration("other_mod:msg", b"hi").unwrap(),
+        host.receive_configuration(&mut runner, "other_mod:msg", b"hi", 122)
+            .unwrap(),
         AdapterRouted::NotAdapter
     );
 
     // Owned configuration channel defers via async completion barrier.
     let routed = host
-        .receive_configuration("demo_ext:cfg", b"hello-cfg")
+        .receive_configuration(&mut runner, "demo_ext:cfg", b"hello-cfg", 125)
         .unwrap();
     let barrier = match routed {
         AdapterRouted::Delivered {
@@ -904,10 +905,13 @@ fn barrier_failure_and_handler_error_record_sanitized_diagnostics_and_reset() {
         optional_play: true,
     };
     let reg_set = factory.create_epoch(3).unwrap();
-    let runner = build_verified_runner(3, reg_set.registrations(), &["demo_ext:cfg"], &[]);
+    let mut runner = build_verified_runner(3, reg_set.registrations(), &["demo_ext:cfg"], &[]);
     let mut host =
         ActiveAdapterHost::activate_configuration(reg_set, runner.loader(), 3, [0x42; 32]).unwrap();
-    let barrier = match host.receive_configuration("demo_ext:cfg", b"x").unwrap() {
+    let barrier = match host
+        .receive_configuration(&mut runner, "demo_ext:cfg", b"x", 125)
+        .unwrap()
+    {
         AdapterRouted::Delivered {
             outcome: DeliveryOutcome::Pending(b),
             ..
@@ -1000,16 +1004,18 @@ fn reply_and_barrier_budgets_are_enforced() {
         optional_play: true,
     };
     let reg_set2 = factory2.create_epoch(6).unwrap();
-    let runner2 = build_verified_runner(6, reg_set2.registrations(), &["demo_ext:cfg"], &[]);
+    let mut runner2 = build_verified_runner(6, reg_set2.registrations(), &["demo_ext:cfg"], &[]);
     let mut host2 =
         ActiveAdapterHost::activate_configuration(reg_set2, runner2.loader(), 6, [0x42; 32])
             .unwrap();
-    for _ in 0..MAX_PENDING_BARRIERS {
-        host2.receive_configuration("demo_ext:cfg", b"b").unwrap();
+    for i in 0..MAX_PENDING_BARRIERS {
+        host2
+            .receive_configuration(&mut runner2, "demo_ext:cfg", b"b", 125 + i as u64)
+            .unwrap();
     }
     assert_eq!(host2.pending_barriers(), MAX_PENDING_BARRIERS);
     assert!(matches!(
-        host2.receive_configuration("demo_ext:cfg", b"overflow"),
+        host2.receive_configuration(&mut runner2, "demo_ext:cfg", b"overflow", 200),
         Err(Error::Limit(_))
     ));
     assert!(!host2.is_active());
@@ -1093,10 +1099,13 @@ fn cross_host_barrier_id_cannot_consume_replacement_host_barrier() {
     };
 
     let reg1 = factory.create_epoch(20).unwrap();
-    let runner1 = build_verified_runner(20, reg1.registrations(), &["demo_ext:cfg"], &[]);
+    let mut runner1 = build_verified_runner(20, reg1.registrations(), &["demo_ext:cfg"], &[]);
     let mut host1 =
         ActiveAdapterHost::activate_configuration(reg1, runner1.loader(), 20, [0x42; 32]).unwrap();
-    let b1 = match host1.receive_configuration("demo_ext:cfg", b"one").unwrap() {
+    let b1 = match host1
+        .receive_configuration(&mut runner1, "demo_ext:cfg", b"one", 125)
+        .unwrap()
+    {
         AdapterRouted::Delivered {
             outcome: DeliveryOutcome::Pending(id),
             ..
@@ -1107,10 +1116,13 @@ fn cross_host_barrier_id_cannot_consume_replacement_host_barrier() {
 
     // Replacement host also starts its per-host sequence at 1.
     let reg2 = factory.create_epoch(21).unwrap();
-    let runner2 = build_verified_runner(21, reg2.registrations(), &["demo_ext:cfg"], &[]);
+    let mut runner2 = build_verified_runner(21, reg2.registrations(), &["demo_ext:cfg"], &[]);
     let mut host2 =
         ActiveAdapterHost::activate_configuration(reg2, runner2.loader(), 21, [0x42; 32]).unwrap();
-    let b2 = match host2.receive_configuration("demo_ext:cfg", b"two").unwrap() {
+    let b2 = match host2
+        .receive_configuration(&mut runner2, "demo_ext:cfg", b"two", 125)
+        .unwrap()
+    {
         AdapterRouted::Delivered {
             outcome: DeliveryOutcome::Pending(id),
             ..
@@ -1132,4 +1144,109 @@ fn cross_host_barrier_id_cannot_consume_replacement_host_barrier() {
     // host2's own barrier still resolves cleanly.
     host2.complete_barrier(b2, Ok(Vec::new())).unwrap();
     assert_eq!(host2.pending_barriers(), 0);
+}
+
+#[test]
+fn configuration_routing_rejects_interleaving_during_active_stock_task() {
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let factory = DemoFactory {
+        trace: Arc::clone(&trace),
+        defer_config: false,
+        fail_on_play_body: false,
+        spam_replies: false,
+        optional_play: true,
+    };
+    let reg_set = factory.create_epoch(30).unwrap();
+    let mut runner = build_verified_runner(30, reg_set.registrations(), &["demo_ext:cfg"], &[]);
+    let mut host =
+        ActiveAdapterHost::activate_configuration(reg_set, runner.loader(), 30, [0x42; 32])
+            .unwrap();
+
+    // Start multi-packet SyncRegistries stock task so runner.in_progress is active.
+    runner
+        .receive(
+            registry_sync::START_CHANNEL,
+            &FrozenRegistrySyncStartPayload {
+                to_access: vec![id("minecraft:item")],
+            }
+            .encode()
+            .unwrap(),
+            130,
+        )
+        .unwrap();
+
+    // Adapter configuration payload must be rejected before invoking the adapter callback.
+    let err = host
+        .receive_configuration(&mut runner, "demo_ext:cfg", b"interleaved", 135)
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::State(_)),
+        "expected State error, got {err:?}"
+    );
+    assert!(!host.is_active());
+    assert_eq!(
+        runner.state(),
+        horizon_neoforge_compat::task_order::TaskRunnerState::Failed
+    );
+    assert!(
+        trace.lock().unwrap().config_bodies.is_empty(),
+        "adapter callback must not run when runner admission rejects payload"
+    );
+    assert!(host
+        .diagnostics()
+        .iter()
+        .any(|d| d.code == "runner_admission_rejected"));
+}
+
+#[test]
+fn configuration_routing_enforces_loader_cumulative_epoch_budget_and_runner_binding() {
+    let factory = DemoFactory {
+        trace: Arc::new(Mutex::new(Trace::default())),
+        defer_config: false,
+        fail_on_play_body: false,
+        spam_replies: false,
+        optional_play: true,
+    };
+
+    // 1. Wrong runner (different Loader instance) is rejected fail-closed.
+    let reg_a = factory.create_epoch(31).unwrap();
+    let runner_a = build_verified_runner(31, reg_a.registrations(), &["demo_ext:cfg"], &[]);
+    let mut host_a =
+        ActiveAdapterHost::activate_configuration(reg_a, runner_a.loader(), 31, [0x42; 32])
+            .unwrap();
+
+    let reg_b = factory.create_epoch(32).unwrap();
+    let mut runner_b = build_verified_runner(32, reg_b.registrations(), &["demo_ext:cfg"], &[]);
+    assert!(matches!(
+        host_a.receive_configuration(&mut runner_b, "demo_ext:cfg", b"wrong-runner", 130),
+        Err(Error::State(_))
+    ));
+    assert!(!host_a.is_active());
+
+    // 2. Cumulative Loader epoch message limit is enforced across adapter configuration traffic.
+    let reg_c = factory.create_epoch(33).unwrap();
+    let mut runner_c = build_verified_runner(33, reg_c.registrations(), &["demo_ext:cfg"], &[]);
+    let mut host_c =
+        ActiveAdapterHost::activate_configuration(reg_c, runner_c.loader(), 33, [0x42; 32])
+            .unwrap();
+    let mut hit_limit = false;
+    for _ in 0..8_200u64 {
+        match host_c.receive_configuration(&mut runner_c, "demo_ext:cfg", b"ok", 130) {
+            Ok(_) => {}
+            Err(Error::Limit(_)) => {
+                hit_limit = true;
+                break;
+            }
+            Err(other) => panic!("expected Limit error, got {other:?}"),
+        }
+    }
+    assert!(
+        hit_limit,
+        "expected Loader cumulative epoch message budget to trigger"
+    );
+    assert!(!host_c.is_active());
+    assert_eq!(
+        runner_c.state(),
+        horizon_neoforge_compat::task_order::TaskRunnerState::Failed
+    );
 }

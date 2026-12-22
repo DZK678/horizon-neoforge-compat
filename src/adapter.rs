@@ -747,12 +747,59 @@ impl ActiveAdapterHost {
         &self.diagnostics
     }
 
-    /// Route one clientbound configuration-phase custom payload.
-    pub fn receive_configuration(&mut self, channel: &str, body: &[u8]) -> Result<AdapterRouted> {
+    /// Route one clientbound configuration-phase custom payload through the
+    /// active [`crate::task_order::ConfigurationTaskRunner`].
+    ///
+    /// Non-adapter channels return [`AdapterRouted::NotAdapter`] without
+    /// modifying or poisoning `runner`. For any channel owned by this adapter,
+    /// `runner` must match the [`Loader`] instance bound at
+    /// [`Self::activate_configuration`] and must admit the payload under its
+    /// task-order rules, deadlines, and `Loader`'s cumulative epoch message and
+    /// byte limits before the adapter callback runs. Any admission or adapter
+    /// failure fails closed on both the host and `runner`.
+    pub fn receive_configuration(
+        &mut self,
+        runner: &mut crate::task_order::ConfigurationTaskRunner,
+        channel: &str,
+        body: &[u8],
+        now_ms: u64,
+    ) -> Result<AdapterRouted> {
         if self.phase != HostPhase::Configuration {
             return Err(Error::State("adapter not in Configuration phase"));
         }
-        self.receive_in_phase(Phase::Configuration, channel, body)
+        if runner.loader().instance_id() != self.loader_instance_id {
+            let err = Error::State("configuration runner does not match bound Loader instance");
+            self.record_diag(
+                Phase::Configuration,
+                None,
+                "runner_loader_mismatch",
+                &err.to_string(),
+            );
+            self.reset(ResetReason::ProtocolError);
+            return Err(err);
+        }
+        let Ok(id) = Id::parse(channel) else {
+            return Ok(AdapterRouted::NotAdapter);
+        };
+        let key = (Phase::Configuration, id.clone());
+        if !self.entries.contains_key(&key) {
+            return Ok(AdapterRouted::NotAdapter);
+        }
+        if let Err(err) = runner.admit_adapter_configuration(body.len(), now_ms) {
+            self.record_diag(
+                Phase::Configuration,
+                Some(id),
+                "runner_admission_rejected",
+                &err.to_string(),
+            );
+            self.reset(ResetReason::ProtocolError);
+            return Err(err);
+        }
+        let res = self.receive_in_phase(Phase::Configuration, channel, body);
+        if res.is_err() {
+            runner.poison_from_adapter();
+        }
+        res
     }
 
     /// Route one clientbound play-phase custom payload.
