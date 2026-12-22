@@ -756,18 +756,10 @@ fn end_to_end_config_and_play_routing_with_barrier_and_epoch_reset() {
     };
     assert_eq!(host.pending_barriers(), 1);
 
-    // Complete all 4 stock tasks + verified production finish gate.
+    // Complete all 4 stock tasks, then resolve the configuration barrier BEFORE
+    // committing Play on the runner.
     complete_all_stock_tasks(&mut runner);
-    runner.finish_configuration(250).unwrap();
 
-    // enter_play MUST refuse while configuration barrier is still pending!
-    assert!(matches!(
-        host.enter_play(runner.loader()),
-        Err(Error::State(_))
-    ));
-    assert!(!host.is_in_play());
-
-    // Resolve the barrier with a deferred configuration reply.
     let mut b_tmp = AdapterBuilder::new();
     let cfg_handle = b_tmp
         .register(AdapterChannel {
@@ -791,7 +783,8 @@ fn end_to_end_config_and_play_routing_with_barrier_and_epoch_reset() {
         .unwrap();
 
     let deferred = host
-        .complete_barrier(
+        .complete_configuration_barrier(
+            &mut runner,
             barrier,
             Ok(vec![(cfg_handle.clone(), b"cfg-done".to_vec())]),
         )
@@ -801,7 +794,8 @@ fn end_to_end_config_and_play_routing_with_barrier_and_epoch_reset() {
     assert_eq!(deferred[0].body, b"cfg-done");
     assert_eq!(host.pending_barriers(), 0);
 
-    // Now enter_play succeeds.
+    // Verified production finish gate transitions Loader to Play, then enter_play succeeds.
+    runner.finish_configuration(250).unwrap();
     host.enter_play(runner.loader()).unwrap();
     assert!(host.is_in_play());
     assert!(host.negotiated(&play_handle));
@@ -919,9 +913,17 @@ fn barrier_failure_and_handler_error_record_sanitized_diagnostics_and_reset() {
         _ => panic!("expected pending"),
     };
     assert!(host
-        .complete_barrier(barrier, Err(Error::Handler("async disk fail".into())))
+        .complete_configuration_barrier(
+            &mut runner,
+            barrier,
+            Err(Error::Handler("async disk fail".into())),
+        )
         .is_err());
     assert!(!host.is_active());
+    assert_eq!(
+        runner.state(),
+        horizon_neoforge_compat::task_order::TaskRunnerState::Failed
+    );
     assert_eq!(host.pending_barriers(), 0);
     assert_eq!(
         trace.lock().unwrap().resets,
@@ -1135,14 +1137,16 @@ fn cross_host_barrier_id_cannot_consume_replacement_host_barrier() {
 
     // Stale barrier from host1 must be rejected without consuming or poisoning host2.
     assert!(matches!(
-        host2.complete_barrier(b1, Ok(Vec::new())),
+        host2.complete_configuration_barrier(&mut runner2, b1, Ok(Vec::new())),
         Err(Error::Missing(_))
     ));
     assert!(host2.is_active());
     assert_eq!(host2.pending_barriers(), 1);
 
     // host2's own barrier still resolves cleanly.
-    host2.complete_barrier(b2, Ok(Vec::new())).unwrap();
+    host2
+        .complete_configuration_barrier(&mut runner2, b2, Ok(Vec::new()))
+        .unwrap();
     assert_eq!(host2.pending_barriers(), 0);
 }
 
@@ -1249,4 +1253,69 @@ fn configuration_routing_enforces_loader_cumulative_epoch_budget_and_runner_bind
         runner_c.state(),
         horizon_neoforge_compat::task_order::TaskRunnerState::Failed
     );
+}
+
+#[test]
+fn configuration_barrier_refuses_after_play_commit_and_unowned_channel_skips_runner_check() {
+    let factory = DemoFactory {
+        trace: Arc::new(Mutex::new(Trace::default())),
+        defer_config: true,
+        fail_on_play_body: false,
+        spam_replies: false,
+        optional_play: true,
+    };
+
+    // 1. Unowned channel returns NotAdapter even if a different runner is passed,
+    //    without resetting the host or poisoning either runner.
+    let reg1 = factory.create_epoch(40).unwrap();
+    let mut runner1 = build_verified_runner(40, reg1.registrations(), &["demo_ext:cfg"], &[]);
+    let mut host1 =
+        ActiveAdapterHost::activate_configuration(reg1, runner1.loader(), 40, [0x42; 32]).unwrap();
+
+    let reg2 = factory.create_epoch(41).unwrap();
+    let mut runner2 = build_verified_runner(41, reg2.registrations(), &["demo_ext:cfg"], &[]);
+    assert_eq!(
+        host1
+            .receive_configuration(&mut runner2, "other_mod:msg", b"hi", 122)
+            .unwrap(),
+        AdapterRouted::NotAdapter
+    );
+    assert!(host1.is_active());
+    assert_eq!(
+        runner1.state(),
+        horizon_neoforge_compat::task_order::TaskRunnerState::Configuring
+    );
+    assert_eq!(
+        runner2.state(),
+        horizon_neoforge_compat::task_order::TaskRunnerState::Configuring
+    );
+
+    // 2. If runner finishes Play while a configuration barrier is still pending:
+    //    - enter_play refuses because a barrier is pending, AND
+    //    - complete_configuration_barrier refuses to emit configuration replies
+    //      after Loader has already committed Play.
+    let barrier = match host1
+        .receive_configuration(&mut runner1, "demo_ext:cfg", b"defer", 125)
+        .unwrap()
+    {
+        AdapterRouted::Delivered {
+            outcome: DeliveryOutcome::Pending(id),
+            ..
+        } => id,
+        other => panic!("expected pending barrier, got {other:?}"),
+    };
+    complete_all_stock_tasks(&mut runner1);
+    runner1.finish_configuration(250).unwrap();
+
+    assert!(matches!(
+        host1.enter_play(runner1.loader()),
+        Err(Error::State(_))
+    ));
+    assert!(!host1.is_in_play());
+
+    assert!(matches!(
+        host1.complete_configuration_barrier(&mut runner1, barrier, Ok(Vec::new())),
+        Err(Error::State(_))
+    ));
+    assert!(!host1.is_active());
 }

@@ -45,14 +45,17 @@ The compatibility bridge and Horizon patch live under `integration/` (LGPL-3.0-o
      Builds and tests `integration/compat_bridge.rs` + `integration/bridge_contract_tests.rs` in an isolated temporary Cargo harness; does **not** build the full Horizon engine.
    - **Full patched Horizon workspace build & selected engine suites** (mirrors `.github/workflows/horizon-full.yml`; `check_full.py` never clones upstream Horizon itself and requires an existing pinned source checkout plus a separate, non-existent `--scratch` directory):
      ```bash
-     # 1. Obtain the exact pinned Horizon source checkout and locked dependencies:
+     # 1. Share one explicit CARGO_HOME across fetch, full verification, and live runs:
+     export CARGO_HOME=/path/to/neoforge-cargo
+
+     # 2. Obtain the exact pinned Horizon source checkout and locked dependencies:
      git init /path/to/horizon-pin
      git -C /path/to/horizon-pin remote add origin https://github.com/rdbtCVS/horizon.git
      git -C /path/to/horizon-pin fetch --depth 1 origin ae632edf48f6cae3ba52a5c81523ec712488c9cc
      git -C /path/to/horizon-pin checkout --detach FETCH_HEAD
      cargo fetch --manifest-path /path/to/horizon-pin/Cargo.toml --locked
 
-     # 2. Build and verify in a NEW, separate scratch directory (retained after the run):
+     # 3. Build and verify in a NEW, separate scratch directory (retained after the run):
      python3 integration/check_full.py /path/to/horizon-pin --scratch /path/to/patched-horizon
      ```
      Copies and patches the pinned Horizon workspace into `/path/to/patched-horizon`, wires `neoforge_compat_bridge`, and runs the selected engine suites (`neoforge_compat_bridge::tests::`, `early_configuration`, `ordered_owner_tests`, `launcher_runtime_tests`, and the 4-way TCP compression×encryption matrix). Optional: run with `--disk-preflight-only` before cloning to check free space on the scratch filesystem.
@@ -66,33 +69,33 @@ The compatibility bridge and Horizon patch live under `integration/` (LGPL-3.0-o
 
 Full operator steps are in `tests/loopback/OPERATOR.md`, `tests/loopback/run_client.sh`, and `docs/validation-finish-proof-live.md`. Summary:
 
-1. **Install an isolated NeoForge `21.1.248` dedicated server** in a throwaway directory outside the repository using Eclipse Temurin JDK 21 (`neoforge-21.1.248-installer.jar --installServer`).
+1. **Install an isolated NeoForge `21.1.248` dedicated server** in a throwaway directory outside the repository using Eclipse Temurin JDK 21 via the verified setup script (`tests/loopback/prepare_server.sh <server-dir> <jdk-home>`), which verifies the pinned SHA-256 digest from `provenance/loopback-21.1.248.json` before executing `neoforge-21.1.248-installer.jar`. If running the installer manually, verify its SHA-256 digest with `sha256sum -c` before running `java -jar`.
 2. **Configure `server.properties`** for isolated local testing:
    - `online-mode=false`
    - `server-ip=127.0.0.1`
    - `server-port=25565` (or another free loopback port)
    - `network-compression-threshold=256`
    - Accept `eula.txt` locally (never commit `eula.txt` or server files).
-3. **Run stock-server live tests (`mods/` empty)** against the prepared patched Horizon workspace (`horizon-client-lib --no-default-features --lib`):
+3. **Run stock-server live tests (`mods/` empty)** against the prepared patched Horizon workspace (`horizon-client-lib --no-default-features --lib`) with the same `CARGO_HOME` and `--offline --locked` (note: `HORIZON_WORLD_EXPECT=content` requires preparing the test world and running the timed server console commands documented in `tests/loopback/OPERATOR.md`):
    ```bash
    # Step 29 production baseline join + content decode proof (no with_test_only_play):
    HORIZON_LOOPBACK_ADDR=127.0.0.1:25565 HORIZON_WORLD_EXPECT=content \
-     cargo test --manifest-path /path/to/patched-horizon/Cargo.toml \
+     cargo test --offline --locked --manifest-path /path/to/patched-horizon/Cargo.toml \
      -p horizon-client-lib --no-default-features --lib \
      live_step29_production_baseline_join_and_content -- --ignored --nocapture
 
    # Step 28 lifecycle & error-handling proofs (5 tests against stock server):
    HORIZON_LOOPBACK_ADDR=127.0.0.1:25565 \
-     cargo test --manifest-path /path/to/patched-horizon/Cargo.toml \
+     cargo test --offline --locked --manifest-path /path/to/patched-horizon/Cargo.toml \
      -p horizon-client-lib --no-default-features --lib \
      live_lifecycle_ -- --ignored --nocapture --test-threads=1
    ```
    The 5 stock-server `live_lifecycle_*` tests are `live_lifecycle_task_timeout_against_real_server`, `live_lifecycle_malformed_payload_against_real_server`, `live_lifecycle_unsupported_and_mismatch_against_real_server`, `live_lifecycle_mid_write_failure_against_real_server`, and `live_lifecycle_clean_reconnect_with_compression_against_real_server`.
 4. **Run echo-fixture live test (`horizon-loopback-echo-0.0.0.jar` in `mods/`)**:
-   Build the unmodified loopback echo fixture (`tests/loopback/echo_mod/`), copy `horizon-loopback-echo-0.0.0.jar` into the isolated server's `mods/` directory, restart the server, and run:
+   Build the unmodified loopback echo fixture (`tests/loopback/echo_mod/`), copy `horizon-loopback-echo-0.0.0.jar` into the isolated server's `mods/` directory, restart the server (with the `HORIZON_WORLD_EXPECT=content` world setup and console actions from `tests/loopback/OPERATOR.md`), and run:
    ```bash
    HORIZON_LOOPBACK_ADDR=127.0.0.1:25565 HORIZON_WORLD_EXPECT=content \
-     cargo test --manifest-path /path/to/patched-horizon/Cargo.toml \
+     cargo test --offline --locked --manifest-path /path/to/patched-horizon/Cargo.toml \
      -p horizon-client-lib --no-default-features --lib \
      live_step29_production_fixture_join_echo_and_content -- --ignored --nocapture
    ```
@@ -106,7 +109,7 @@ Full operator steps are in `tests/loopback/OPERATOR.md`, `tests/loopback/run_cli
 |---|---|---|
 | `Error::UnsupportedBaseline` | Server or profile is not MC `1.21.1` / protocol `767` / NeoForge `21.1.248`. | Confirm server installer version (`21.1.248`) and profile pin; do not relax `MINECRAFT`/`PROTOCOL`/`NEOFORGE`. |
 | `Error::UnsupportedTask("configuration completion/play")` | Bare `Loader::finish_configuration` called, or one of the 4 stock host modules (`config_files`, `data_maps`, `extensible_enums`, `feature_flags`) is missing, or runner is already closed/failed. | Route finish through `ConfigurationTaskRunner::finish_configuration` with all 4 stock host modules installed. |
-| `Error::State("cannot enter play while configuration barriers are pending")` | An adapter opened a `CompletionBarrierId` during configuration and did not call `complete_barrier` before `enter_play`. | Drain all adapter barriers before calling `ActiveAdapterHost::enter_play`. |
+| `Error::State("cannot enter play while configuration barriers are pending")` | An adapter opened a `CompletionBarrierId` during configuration and did not call `complete_configuration_barrier` before `finish_configuration` / `enter_play`. | Drain all configuration barriers via `complete_configuration_barrier` before finishing configuration and calling `ActiveAdapterHost::enter_play`. |
 | `Error::UnsupportedTask` on custom channel | Channel was not offered in `with_extra_registrations` or not selected by the server in `neoforge:network`, or namespace is reserved (`minecraft`, `neoforge`, `c`, `horizon`). | Verify channel ID/version/phase matches the server and uses a non-reserved namespace. |
 | `sha256sum --check SHA256SUMS` fails | Tracked file modified without refreshing `SHA256SUMS` or CRLF line endings introduced. | Normalize LF endings and regenerate `SHA256SUMS` before committing. |
 | `python3 progress/report.py --check` fails | `progress/compatibility.json` or `progress/report.py` edited without regenerating `COMPATIBILITY_PROGRESS.md`. | Run `python3 progress/report.py` and commit the updated `COMPATIBILITY_PROGRESS.md`. |

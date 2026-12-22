@@ -13,7 +13,7 @@
 //! - Explicit lifecycle and reset hooks ([`ModAdapter::on_configuration_ready`],
 //!   [`ModAdapter::on_play_enter`], [`ModAdapter::on_reset`]);
 //! - Deterministic, bounded async/main-thread completion barriers
-//!   ([`CompletionBarrierId`], [`DeliveryOutcome`], [`ActiveAdapterHost::complete_barrier`])
+//!   ([`CompletionBarrierId`], [`DeliveryOutcome`], [`ActiveAdapterHost::complete_configuration_barrier`], [`ActiveAdapterHost::complete_play_barrier`])
 //!   that must drain before play entry and are canceled cleanly on reset;
 //! - Bounded budgets (`MAX_ADAPTER_CHANNELS`, `MAX_ADAPTER_BODY`,
 //!   `MAX_REPLIES_PER_DELIVERY`, `MAX_PENDING_BARRIERS`, `MAX_DIAGNOSTICS`);
@@ -277,7 +277,7 @@ pub enum DeliveryOutcome {
     /// Handling finished synchronously; any queued outbox replies may be emitted now.
     Complete,
     /// Handling deferred work to an async/main-thread barrier. The host tracks this
-    /// barrier until [`ActiveAdapterHost::complete_barrier`] resolves it, and refuses
+    /// barrier until [`ActiveAdapterHost::complete_configuration_barrier`] or [`ActiveAdapterHost::complete_play_barrier`] resolves it, and refuses
     /// phase transition into play while configuration barriers remain pending.
     Pending(CompletionBarrierId),
 }
@@ -767,23 +767,23 @@ impl ActiveAdapterHost {
         if self.phase != HostPhase::Configuration {
             return Err(Error::State("adapter not in Configuration phase"));
         }
-        if runner.loader().instance_id() != self.loader_instance_id {
-            let err = Error::State("configuration runner does not match bound Loader instance");
-            self.record_diag(
-                Phase::Configuration,
-                None,
-                "runner_loader_mismatch",
-                &err.to_string(),
-            );
-            self.reset(ResetReason::ProtocolError);
-            return Err(err);
-        }
         let Ok(id) = Id::parse(channel) else {
             return Ok(AdapterRouted::NotAdapter);
         };
         let key = (Phase::Configuration, id.clone());
         if !self.entries.contains_key(&key) {
             return Ok(AdapterRouted::NotAdapter);
+        }
+        if runner.loader().instance_id() != self.loader_instance_id {
+            let err = Error::State("configuration runner does not match bound Loader instance");
+            self.record_diag(
+                Phase::Configuration,
+                Some(id),
+                "runner_loader_mismatch",
+                &err.to_string(),
+            );
+            self.reset(ResetReason::ProtocolError);
+            return Err(err);
         }
         if let Err(err) = runner.admit_adapter_configuration(body.len(), now_ms) {
             self.record_diag(
@@ -795,7 +795,22 @@ impl ActiveAdapterHost {
             self.reset(ResetReason::ProtocolError);
             return Err(err);
         }
-        let res = self.receive_in_phase(Phase::Configuration, channel, body);
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.receive_in_phase(Phase::Configuration, channel, body)
+        })) {
+            Ok(res) => res,
+            Err(payload) => {
+                self.record_diag(
+                    Phase::Configuration,
+                    Some(id),
+                    "handler_panic",
+                    "adapter configuration callback panicked",
+                );
+                self.reset(ResetReason::ProtocolError);
+                runner.poison_from_adapter();
+                std::panic::resume_unwind(payload);
+            }
+        };
         if res.is_err() {
             runner.poison_from_adapter();
         }
@@ -910,19 +925,22 @@ impl ActiveAdapterHost {
         }
     }
 
-    /// Resolve a pending async/main-thread completion barrier.
+    /// Resolve a pending configuration-phase completion barrier against the
+    /// active [`crate::task_order::ConfigurationTaskRunner`].
     ///
-    /// Any deferred outbound payloads are validated against the barrier's phase,
-    /// negotiated channels, direction, and body limits. A barrier error fails the
-    /// epoch closed and invokes [`ModAdapter::on_reset`] with
-    /// [`ResetReason::BarrierFailed`].
-    pub fn complete_barrier(
+    /// Refuses if `runner` does not match the bound [`Loader`] instance or is
+    /// no longer in `Configuring` (preventing configuration replies from being
+    /// emitted after `Loader` commits `Play`). Any validation or barrier error
+    /// fails closed on both the adapter host and `runner`, invoking
+    /// [`ModAdapter::on_reset`] with [`ResetReason::BarrierFailed`].
+    pub fn complete_configuration_barrier(
         &mut self,
+        runner: &mut crate::task_order::ConfigurationTaskRunner,
         id: CompletionBarrierId,
         outcome: Result<Vec<(AdapterChannelHandle, Vec<u8>)>>,
     ) -> Result<Vec<Outbound>> {
-        if !self.is_active() {
-            return Err(Error::State("adapter epoch closed"));
+        if self.phase != HostPhase::Configuration {
+            return Err(Error::State("adapter not in Configuration phase"));
         }
         if id.host_instance_id != self.host_instance_id {
             return Err(Error::Missing(format!(
@@ -930,12 +948,85 @@ impl ActiveAdapterHost {
                 id.seq
             )));
         }
+        if runner.loader().instance_id() != self.loader_instance_id {
+            let err = Error::State("configuration runner does not match bound Loader instance");
+            self.record_diag(
+                Phase::Configuration,
+                None,
+                "runner_loader_mismatch",
+                &err.to_string(),
+            );
+            self.reset(ResetReason::BarrierFailed);
+            return Err(err);
+        }
+        if runner.loader().state() != State::Configuring
+            || runner.state() != crate::task_order::TaskRunnerState::Configuring
+        {
+            let err =
+                Error::State("cannot complete configuration barrier after configuration ended");
+            self.record_diag(
+                Phase::Configuration,
+                None,
+                "barrier_after_configuration_ended",
+                &err.to_string(),
+            );
+            self.reset(ResetReason::BarrierFailed);
+            runner.poison_from_adapter();
+            return Err(err);
+        }
+        let res = self.complete_barrier_inner(Phase::Configuration, id, outcome);
+        if res.is_err() && !matches!(res, Err(Error::Missing(_))) {
+            runner.poison_from_adapter();
+        }
+        res
+    }
+
+    /// Resolve a pending play-phase completion barrier.
+    ///
+    /// Any deferred outbound payloads are validated against `Phase::Play`,
+    /// negotiated channels, direction, and body limits. A barrier error fails
+    /// the adapter host closed and invokes [`ModAdapter::on_reset`] with
+    /// [`ResetReason::BarrierFailed`].
+    pub fn complete_play_barrier(
+        &mut self,
+        id: CompletionBarrierId,
+        outcome: Result<Vec<(AdapterChannelHandle, Vec<u8>)>>,
+    ) -> Result<Vec<Outbound>> {
+        if self.phase != HostPhase::Play {
+            return Err(Error::State("adapter not in Play phase"));
+        }
+        if id.host_instance_id != self.host_instance_id {
+            return Err(Error::Missing(format!(
+                "unknown completion barrier {}",
+                id.seq
+            )));
+        }
+        self.complete_barrier_inner(Phase::Play, id, outcome)
+    }
+
+    fn complete_barrier_inner(
+        &mut self,
+        expected_phase: Phase,
+        id: CompletionBarrierId,
+        outcome: Result<Vec<(AdapterChannelHandle, Vec<u8>)>>,
+    ) -> Result<Vec<Outbound>> {
         let Some(pending) = self.pending_barriers.remove(&id) else {
             return Err(Error::Missing(format!(
                 "unknown completion barrier {}",
                 id.seq
             )));
         };
+        if pending.phase != expected_phase {
+            let err = Error::State("completion barrier phase mismatch");
+            self.record_diag(
+                pending.phase,
+                Some(pending.channel),
+                "barrier_phase_mismatch",
+                &err.to_string(),
+            );
+            self.reset(ResetReason::BarrierFailed);
+            return Err(err);
+        }
         match outcome {
             Ok(deferred) => {
                 if deferred.len() > MAX_REPLIES_PER_DELIVERY {

@@ -55,13 +55,13 @@ Any other Minecraft version, protocol number, or NeoForge version fails closed w
    - Requires `&mut ConfigurationTaskRunner` (matching the `Loader` instance bound at `activate_configuration`) and `now_ms`.
    - Non-adapter channels return `AdapterRouted::NotAdapter` without modifying or poisoning `runner`.
    - For adapter-owned channels, `ConfigurationTaskRunner` admits the payload first—enforcing active stock-task ordering (rejecting interleaving during `SyncRegistries` or `CommonRegister`), epoch/task deadlines, and `Loader`'s cumulative `MAX_EPOCH_MESSAGES` / `MAX_EPOCH_BODY_BYTES` budgets—before invoking the adapter callback.
-   - Enforces negotiated channel membership, direction, per-channel `max_body`, `MAX_REPLIES_PER_DELIVERY` (`16`), and `MAX_PENDING_BARRIERS` (`64`). Any admission or adapter failure fails closed on both the adapter host and `runner`.
+   - Enforces negotiated channel membership, direction, per-channel `max_body`, `MAX_REPLIES_PER_DELIVERY` (`16`), and `MAX_PENDING_BARRIERS` (`64`). Any admission failure, adapter error, or adapter callback panic (even if caught by the caller) fails closed on both the adapter host and `runner`.
    - Returns `AdapterRouted::Delivered { replies, outcome }` where `outcome` is either `DeliveryOutcome::Complete` or `DeliveryOutcome::Pending(CompletionBarrierId)`.
-4. **Async Completion Barriers (`AdapterOutbox::begin_barrier`, `ActiveAdapterHost::complete_barrier`)**:
+4. **Async Completion Barriers (`AdapterOutbox::begin_barrier`, `complete_configuration_barrier`, `complete_play_barrier`)**:
    - An adapter that performs asynchronous/deferred configuration work calls `outbox.begin_barrier()` and returns `DeliveryOutcome::Pending(barrier_id)`.
    - Each `CompletionBarrierId` is scoped to the allocating `ActiveAdapterHost` instance so a stale completion from an earlier or sibling host is rejected (`Error::Missing`) without consuming or poisoning a replacement host's pending barriers.
-   - `ActiveAdapterHost::enter_play(loader)` refuses to transition to Play while any barrier remains pending (`pending_barriers() > 0`).
-   - Calling `complete_barrier(id, Ok(replies))` resolves the barrier and validates/returns any deferred replies; `complete_barrier(id, Err(err))` records a sanitized diagnostic, poisons the epoch, and invokes `ModAdapter::on_reset(ResetReason::BarrierFailed)`.
+   - `ActiveAdapterHost::complete_configuration_barrier(&mut runner, id, outcome)` requires the bound `ConfigurationTaskRunner` to still be in `Configuring` (refusing to emit configuration replies after `Loader` commits `Play`) and poisons both the adapter host and `runner` on any barrier failure or invalid deferred reply, invoking `ModAdapter::on_reset(ResetReason::BarrierFailed)`.
+   - `ActiveAdapterHost::enter_play(loader)` refuses to transition to Play while any barrier remains pending (`pending_barriers() > 0`); play-phase barriers resolve through `complete_play_barrier(id, outcome)`.
 5. **Verified Play Entry (`ActiveAdapterHost::enter_play`)**:
    - Does **not** bypass `ConfigurationTaskRunner::finish_configuration`. Requires the **same** `Loader` instance bound at `activate_configuration` AND a verified production `State::Play` transition (produced only by `ConfigurationTaskRunner::finish_configuration` / `Loader::commit_play_after_verified_task_graph`; bare `Loader::finish_configuration` and `test-profile` finishes cannot satisfy `enter_play`).
    - Verifies that all pending configuration barriers are drained and that every non-optional play channel was negotiated.
@@ -88,6 +88,7 @@ Any other Minecraft version, protocol number, or NeoForge version fails closed w
 - `cross_host_barrier_id_cannot_consume_replacement_host_barrier`
 - `configuration_routing_rejects_interleaving_during_active_stock_task`
 - `configuration_routing_enforces_loader_cumulative_epoch_budget_and_runner_binding`
+- `configuration_barrier_refuses_after_play_commit_and_unowned_channel_skips_runner_check`
 
 Run locally with:
 

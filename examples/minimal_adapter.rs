@@ -371,7 +371,7 @@ fn main() -> Result<()> {
         } => b,
         _ => return Err(Error::State("expected pending barrier")),
     };
-    let _ = host.complete_barrier(barrier, Ok(Vec::new()))?;
+    let _ = host.complete_configuration_barrier(&mut runner, barrier, Ok(Vec::new()))?;
 
     // Complete all 7 baseline stock configuration tasks in pinned order.
     runner.receive(
