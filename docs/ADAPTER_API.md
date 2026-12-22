@@ -14,25 +14,28 @@
 | Upstream Horizon pin | `ae632edf48f6cae3ba52a5c81523ec712488c9cc` (`HORIZON_PIN`) |
 | Contract version | `1` (`ADAPTER_CONTRACT_VERSION`) |
 
-Any other Minecraft version, protocol number, or NeoForge version fails closed with `Error::Baseline`.
+Any other Minecraft version, protocol number, or NeoForge version fails closed with `Error::UnsupportedBaseline`.
 
 ### Supported vs. Rejected Content Surfaces (`ContentSurface`)
 
 `BaselineConstraints::require_supported(surface)` explicitly distinguishes implemented surfaces from out-of-scope surfaces:
 
 - **Supported (`is_supported() == true`)**:
-  - `ContentSurface::NeoForgeCustomPayload` — negotiated NeoForge configuration and play custom payloads (`neoforge:register` / `neoforge:network`, `c:version` / `c:register`, bounded `neoforge:split` reassembly).
-  - `ContentSurface::BlocksAndBlockEntities` — block state, palette/chunk, and block-entity registry/protocol adapters.
-  - `ContentSurface::ItemsAndComponents` — item IDs, component patches, ingredients, and data-component codecs.
-  - `ContentSurface::EntitiesAndAttributes` — entity types, metadata/entity data, and attribute/modifier codecs.
-  - `ContentSurface::RecipesTagsAndDataMaps` — recipe serializers, tag sync, and built-in registry data maps.
-  - `ContentSurface::MenusAttachmentsAndCapabilities` — menu open/screen-data, data attachments, and capability contracts.
-  - `ContentSurface::FluidsAndParticles` — fluid types/stacks and particle options.
+  - `ContentSurface::NeoForgeCustomPayload` — negotiated NeoForge configuration and play `CustomPacketPayload` channels (`neoforge:register` / `neoforge:network`, `c:version` / `c:register`).
+  - `ContentSurface::NeoForgeSplitOptIn` — optional `neoforge:split` transport when explicitly opted in and negotiated.
+  - `ContentSurface::StockConfigurationTasks` — stock NeoForge 21.1.248 configuration tasks (`sync_config`, `data_maps`, `enums`, `feature_flags`).
+  - `ContentSurface::ItemsAndComponents` — bidirectional semantic translation for items and data components.
+  - `ContentSurface::BlocksStatesChunks` — bidirectional semantic translation for blocks, block states, chunks, and palettes.
+  - `ContentSurface::EntitiesAndSerializers` — bidirectional semantic translation for entities and metadata serializers.
+  - `ContentSurface::RecipesTagsMenus` — recipes, tags, menus, particles, and remaining audited content surfaces.
+  - `ContentSurface::ResourceSemantics` — known-pack and datapack resource semantic parity.
 - **Explicitly rejected (`is_supported() == false`, returns `Error::UnsupportedTask`)**:
-  - `ContentSurface::JavaBytecodeOrMixins` — arbitrary Java `.jar` execution, JVM bytecode loading, or Mixin weaving.
-  - `ContentSurface::ArbitraryModdedGuiOrRendering` — unported client GUI layouts, custom OpenGL/render-pipeline hooks, or shaders.
-  - `ContentSurface::UnsupportedMinecraftVersion` — any version other than `1.21.1` / protocol `767` / NeoForge `21.1.248`.
-  - `ContentSurface::DynamicRuntimeClassloading` — dynamic mod discovery or runtime classloading.
+  - `ContentSurface::FabricSinytraNetworking` — Fabric `ClientPlayNetworking` / `ServerPlayNetworking` via Sinytra Connector (outside the NeoForge plug).
+  - `ContentSurface::SimpleVoiceChatUdp` — Simple Voice Chat UDP voice transport (outside the game custom-payload plug).
+  - `ContentSurface::CustomConfigurationTasks` — custom mod `IConfigurationTask` handlers (deferred / outside the plug).
+  - `ContentSurface::ServerSideHelperMod` — server-side helper mod installation (explicitly forbidden by `GOAL.md`).
+  - `ContentSurface::OtherNeoForgeVersions` — non-21.1.248 NeoForge builds or wildcard `21.1.x` compatibility claims.
+  - `ContentSurface::VanillaFallback` — silent fallback to vanilla protocol when a NeoForge profile fails.
 
 ## Core Types and Lifecycle
 
@@ -41,35 +44,37 @@ Any other Minecraft version, protocol number, or NeoForge version fails closed w
    - `AdapterBuilder::register(AdapterChannel)` validates each channel:
      - Phase must be `Phase::Configuration` or `Phase::Play`.
      - Namespace must not collide with `RESERVED_NAMESPACES` (`minecraft`, `neoforge`, `c`, `horizon`).
-     - Channel `version` must be non-empty; `max_body` must be in `1..=MAX_ADAPTER_BODY` (`1 MiB`); duplicate `(phase, id)` entries are rejected; total channels per adapter are bounded by `MAX_ADAPTER_CHANNELS` (`64`).
+     - Channel `version` must be non-empty; `max_body` must be in `1..=MAX_ADAPTER_BODY` (`MAX_BODY` = `32,767` bytes, vanilla serverbound custom-payload limit in `src/codec.rs`); duplicate `(phase, id)` entries are rejected; total channels per adapter are bounded by `MAX_ADAPTER_CHANNELS` (`64`).
    - Pass `reg_set.registrations()` into `ConfigurationTaskBundle::with_extra_registrations(...)` so the stock NeoForge handshake offers and negotiates the adapter's channels.
 2. **Configuration Activation (`ActiveAdapterHost::activate_configuration`)**:
-   - Requires `loader.state() == State::Configuring`, `epoch != 0`, and that every non-optional configuration channel was selected by the server in `neoforge:network`.
+   - Requires `loader.state() == State::Configuring`, `epoch != 0`, non-zero `pack_sha256`, and that every non-optional configuration channel was selected by the server in `neoforge:network`.
+   - Binds the host to the specific `Loader` instance (`loader.instance_id()`) and assigns a globally unique host instance ID.
    - Invokes `ModAdapter::on_configuration_ready(&EpochContext)`.
-   - `EpochContext` carries `epoch`, `connection_digest: [u8; 32]`, and the current `Phase`.
+   - `EpochContext` carries `epoch`, `phase`, `pack_sha256: [u8; 32]`, and negotiated channel queries (`is_negotiated`, `negotiated_count`).
 3. **Configuration Routing (`ActiveAdapterHost::receive_configuration`)**:
-   - Routes only negotiated configuration channels; unnegotiated or unknown channels fail closed and poison the epoch (`Error::UnsupportedTask` / `Error::State`).
+   - Routes only negotiated configuration channels; unnegotiated channels fail closed and poison the epoch (`Error::UnsupportedTask`), while non-adapter channels return `AdapterRouted::NotAdapter`.
    - Enforces per-channel `max_body`, `MAX_REPLIES_PER_DELIVERY` (`16`), and `MAX_PENDING_BARRIERS` (`64`).
    - Returns `AdapterRouted::Delivered { replies, outcome }` where `outcome` is either `DeliveryOutcome::Complete` or `DeliveryOutcome::Pending(CompletionBarrierId)`.
 4. **Async Completion Barriers (`AdapterOutbox::begin_barrier`, `ActiveAdapterHost::complete_barrier`)**:
    - An adapter that performs asynchronous/deferred configuration work calls `outbox.begin_barrier()` and returns `DeliveryOutcome::Pending(barrier_id)`.
-   - `ActiveAdapterHost::enter_play(loader)` refuses to transition to Play while any barrier remains pending (`has_pending_barriers() == true`).
-   - Calling `complete_barrier(id, Ok(replies))` resolves the barrier and validates/returns any deferred replies; `complete_barrier(id, Err(err))` records a sanitized diagnostic, poisons the epoch, and invokes `ModAdapter::on_reset(ResetReason::ProtocolError)`.
+   - Each `CompletionBarrierId` is scoped to the allocating `ActiveAdapterHost` instance so a stale completion from an earlier or sibling host is rejected (`Error::Missing`) without consuming or poisoning a replacement host's pending barriers.
+   - `ActiveAdapterHost::enter_play(loader)` refuses to transition to Play while any barrier remains pending (`pending_barriers() > 0`).
+   - Calling `complete_barrier(id, Ok(replies))` resolves the barrier and validates/returns any deferred replies; `complete_barrier(id, Err(err))` records a sanitized diagnostic, poisons the epoch, and invokes `ModAdapter::on_reset(ResetReason::BarrierFailed)`.
 5. **Verified Play Entry (`ActiveAdapterHost::enter_play`)**:
-   - Does **not** bypass `ConfigurationTaskRunner::finish_configuration`. Requires `loader.state() == State::Play` (which can only be reached through the proven Step 29 finish gate; bare `Loader::finish_configuration` remains an unconditional refusal).
+   - Does **not** bypass `ConfigurationTaskRunner::finish_configuration`. Requires the **same** `Loader` instance bound at `activate_configuration` AND a verified production `State::Play` transition (produced only by `ConfigurationTaskRunner::finish_configuration` / `Loader::commit_play_after_verified_task_graph`; bare `Loader::finish_configuration` and `test-profile` finishes cannot satisfy `enter_play`).
    - Verifies that all pending configuration barriers are drained and that every non-optional play channel was negotiated.
    - Invokes `ModAdapter::on_play_enter(&EpochContext)`.
 6. **Play Routing and Proactive Sends (`receive_play`, `send_negotiated`)**:
    - `receive_play(channel, body)` enforces play phase, channel negotiation, `max_body`, and reply budgets.
-   - `send_negotiated(handle, body)` checks active phase, channel negotiation, direction (`ClientToServer` or `Bidirectional`), and `max_body`.
+   - `send_negotiated(handle, body)` checks active phase, channel negotiation, direction (`Serverbound` or `Bidirectional`), and `max_body`.
    - Sending on an unnegotiated optional channel returns `Err(Error::UnsupportedTask(...))` without poisoning the epoch; receiving a payload on an unnegotiated channel fails closed and poisons the epoch.
 7. **Reset and Diagnostics (`reset`, `diagnostics`)**:
-   - `reset(reason)` invokes `ModAdapter::on_reset(reason)` (`Reconfiguration`, `Disconnect`, `ProtocolError`, `Closed`), clears all pending barriers and negotiated tables, and marks the host inactive so stale handles cannot fire.
-   - `diagnostics()` returns a bounded ring (`MAX_DIAGNOSTICS = 64`) of sanitized `AdapterDiagnostic` entries (detail truncated to `MAX_DIAGNOSTIC_DETAIL_LEN = 256` with control characters stripped — no secret or raw payload dumps).
+   - `reset(reason)` invokes `ModAdapter::on_reset(reason)` (`Reconfiguration`, `Disconnect`, `Timeout`, `ProtocolError`, `BarrierFailed`, `HostClosed`), clears all pending barriers and negotiated tables, and marks the host inactive so stale handles cannot fire.
+   - `diagnostics()` returns a bounded log (`MAX_DIAGNOSTICS = 64`) of `AdapterDiagnostic` entries. `ActiveAdapterHost` strips ASCII/Unicode control characters and truncates `detail` to `MAX_DIAGNOSTIC_DETAIL_LEN = 256` bytes; adapters and external diagnostic exporters remain responsible for redacting secrets or peer-supplied payload text from error strings.
 
 ## Automated Verification
 
-`tests/adapter_api.rs` exercises all 7 contract surfaces:
+`tests/adapter_api.rs` exercises all contract surfaces:
 - `baseline_and_content_surface_constraints_are_exact`
 - `registration_validation_and_budgets_fail_closed`
 - `bare_loader_cannot_enter_play_through_adapter_host`
@@ -77,6 +82,8 @@ Any other Minecraft version, protocol number, or NeoForge version fails closed w
 - `barrier_failure_and_handler_error_record_sanitized_diagnostics_and_reset`
 - `unnegotiated_optional_channel_send_refuses_but_receive_poisons_epoch`
 - `reply_and_barrier_budgets_are_enforced`
+- `enter_play_rejects_different_loader_instance`
+- `cross_host_barrier_id_cannot_consume_replacement_host_barrier`
 
 Run locally with:
 

@@ -144,7 +144,11 @@ def render(data, root=ROOT):
         f'- Tested source SHA: `{run["tested_sha"]}`; distinct from newer tracking/docs commits.',
         f'- [Successful hosted run]({run["run_url"]}); [retained selected-engine evidence]({run["retained_evidence"]}).',
         '- See the exact checkpoint evidence for executed suites and counts. Retained bounded log tails are labelled as such, not complete artifacts. Selected engine suites are not all upstream tests; overlapping isolated tests are not additional coverage.',
-        '- **Current runtime: PROVEN 21.1.248 GATE & REWRITE-READY (Step 30 complete, 100/100).** Production play entry is gated strictly behind all 4 baseline stock host modules, `evaluate_task_graph`, and explicit `Profile::with_verified_play_gate()`; bare `Loader::finish_configuration()` and unverified profiles still unconditionally refuse (`modded_play_boundary_not_implemented`). Default split/feature-flag opt-ins remain disabled. Reusable adapter contract (`src/adapter.rs`), minimal example (`examples/minimal_adapter.rs`), release reproduction guide (`docs/RELEASE_REPRO.md`), and readiness review (`docs/SCOPE_AND_READINESS_REVIEW.md`) are complete (non-blocking Issue #50 retained-log refresh caveat noted).', '',
+        (f'- **Current runtime: {"PROVEN 21.1.248 GATE & REWRITE-READY" if ready else "PROVEN 21.1.248 GATE — NOT REWRITE-READY"} ({earned}/100).** '
+         'Production play entry is gated strictly behind all 4 baseline stock host modules, `evaluate_task_graph`, and explicit `Profile::with_verified_play_gate()`; bare `Loader::finish_configuration()` and unverified profiles still unconditionally refuse (`modded_play_boundary_not_implemented`). Default split/feature-flag opt-ins remain disabled. '
+         + ('Step 30 complete: reusable adapter contract (`src/adapter.rs`), minimal example (`examples/minimal_adapter.rs`), release reproduction guide (`docs/RELEASE_REPRO.md`), and readiness review (`docs/SCOPE_AND_READINESS_REVIEW.md`) are complete (non-blocking Issue #50 retained-log refresh caveat noted).'
+            if ready else
+            'Rewrite-readiness checklist is incomplete; do not begin separate mod rewrites until all 100/100 rows are complete and reviewed.')), '',
         '## Milestone percentages', '',
         '| Milestone | Earned / allocated points | Completion |',
         '| --- | ---: | ---: |',

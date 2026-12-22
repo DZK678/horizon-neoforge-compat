@@ -7,7 +7,7 @@
 //!   ([`BaselineConstraints`], [`ContentSurface`]);
 //! - Per-connection / per-epoch isolated state via [`AdapterFactory`];
 //! - Both [`Phase::Configuration`] and [`Phase::Play`] negotiated custom-payload
-//!   routing (`neoforge:register` / `neoforge:modded_network_setup`), while
+//!   routing (`neoforge:register` / `neoforge:network`), while
 //!   preserving reserved namespaces (`minecraft:`, `neoforge:`, `c:`, `horizon:`)
 //!   and refusing custom `IConfigurationTask` handlers;
 //! - Explicit lifecycle and reset hooks ([`ModAdapter::on_configuration_ready`],
@@ -33,6 +33,9 @@ use crate::{
     Error, Result, MINECRAFT, NEOFORGE, PROTOCOL,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_HOST_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Stable schema version of the reusable adapter contract.
 pub const ADAPTER_CONTRACT_VERSION: u32 = 1;
@@ -191,6 +194,11 @@ pub enum ResetReason {
 }
 
 /// Bounded, sanitized diagnostic entry recorded by [`ActiveAdapterHost`].
+///
+/// [`ActiveAdapterHost`] strips ASCII/Unicode control characters and truncates
+/// `detail` to [`MAX_DIAGNOSTIC_DETAIL_LEN`] (256 bytes). Adapters and external
+/// log exporters remain responsible for redacting secrets or peer-supplied
+/// payload text before placing them in error strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterDiagnostic {
     pub epoch: u64,
@@ -244,13 +252,22 @@ impl AdapterChannelHandle {
     }
 }
 
-/// Monotonic identifier for an outstanding async/main-thread completion barrier.
+/// Monotonic, host-scoped identifier for an outstanding async/main-thread
+/// completion barrier.
+///
+/// Each [`ActiveAdapterHost`] receives a globally unique host instance ID so a
+/// delayed barrier completion from an earlier or sibling host can never match
+/// or consume a barrier on a replacement host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CompletionBarrierId(u64);
+pub struct CompletionBarrierId {
+    host_instance_id: u64,
+    seq: u64,
+}
 
 impl CompletionBarrierId {
+    /// Per-host monotonic sequence number of this barrier.
     pub fn raw(self) -> u64 {
-        self.0
+        self.seq
     }
 }
 
@@ -295,6 +312,7 @@ impl EpochContext {
 
 /// Bounded reply/barrier sink passed into [`ModAdapter`] payload callbacks.
 pub struct AdapterOutbox<'a> {
+    host_instance_id: u64,
     phase: Phase,
     entries: &'a BTreeMap<(Phase, Id), AdapterChannel>,
     negotiated: &'a BTreeSet<(Phase, Id)>,
@@ -327,7 +345,10 @@ impl AdapterOutbox<'_> {
             .next_barrier_id
             .checked_add(1)
             .ok_or(Error::Limit("adapter barrier id overflow"))?;
-        let id = CompletionBarrierId(*self.next_barrier_id);
+        let id = CompletionBarrierId {
+            host_instance_id: self.host_instance_id,
+            seq: *self.next_barrier_id,
+        };
         self.allocated_barriers.push(id);
         Ok(id)
     }
@@ -515,6 +536,8 @@ struct PendingBarrier {
 /// Active per-epoch adapter host enforcing negotiation, phase separation,
 /// budgets, async completion barriers, diagnostics, and fail-closed reset.
 pub struct ActiveAdapterHost {
+    host_instance_id: u64,
+    loader_instance_id: u64,
     epoch: u64,
     pack_sha256: [u8; 32],
     phase: HostPhase,
@@ -591,6 +614,8 @@ impl ActiveAdapterHost {
             }
         }
         let mut host = Self {
+            host_instance_id: NEXT_HOST_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            loader_instance_id: loader.instance_id(),
             epoch,
             pack_sha256,
             phase: HostPhase::Configuration,
@@ -644,9 +669,14 @@ impl ActiveAdapterHost {
             );
             return Err(err);
         }
-        if loader.state() != State::Play {
+        if loader.instance_id() != self.loader_instance_id {
             return Err(Error::State(
-                "adapter play activation requires a verified State::Play epoch",
+                "adapter enter_play loader instance does not match configuration epoch",
+            ));
+        }
+        if loader.state() != State::Play || !loader.is_verified_production_play() {
+            return Err(Error::State(
+                "adapter play activation requires a verified production State::Play epoch",
             ));
         }
         for ((phase, id), entry) in &self.entries {
@@ -710,7 +740,9 @@ impl ActiveAdapterHost {
         self.pending_barriers.len()
     }
 
-    /// Bounded diagnostic log for this epoch.
+    /// Bounded diagnostic log for this epoch (control-character stripped and
+    /// truncated to [`MAX_DIAGNOSTIC_DETAIL_LEN`]; adapters and exporters remain
+    /// responsible for redacting secrets or peer payload text).
     pub fn diagnostics(&self) -> &[AdapterDiagnostic] {
         &self.diagnostics
     }
@@ -771,6 +803,7 @@ impl ActiveAdapterHost {
         let mut next_id = self.next_barrier_id;
         let pending_count = self.pending_barriers.len();
         let mut outbox = AdapterOutbox {
+            host_instance_id: self.host_instance_id,
             phase,
             entries: &self.entries,
             negotiated: &self.negotiated,
@@ -844,10 +877,16 @@ impl ActiveAdapterHost {
         if !self.is_active() {
             return Err(Error::State("adapter epoch closed"));
         }
+        if id.host_instance_id != self.host_instance_id {
+            return Err(Error::Missing(format!(
+                "unknown completion barrier {}",
+                id.seq
+            )));
+        }
         let Some(pending) = self.pending_barriers.remove(&id) else {
             return Err(Error::Missing(format!(
                 "unknown completion barrier {}",
-                id.0
+                id.seq
             )));
         };
         match outcome {

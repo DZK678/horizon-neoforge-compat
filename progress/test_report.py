@@ -215,5 +215,20 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(output.read_text(), 'stale')
 
 
+    def test_downgraded_scope_review_suppresses_rewrite_ready_runtime_bullet(self):
+        data = copy.deepcopy(self.data)
+        for section in data['sections']:
+            for task in section['tasks']:
+                if task['id'] == 'scope-review':
+                    task['status'] = 'in_progress'
+        rendered = report.render(data, report.ROOT)
+        header_and_checkpoint = rendered.split('## Change ledger')[0]
+        self.assertIn('99% (99/100 points)', header_and_checkpoint)
+        self.assertIn('Ready to begin individual mod rewrites: NO.', header_and_checkpoint)
+        self.assertIn('PROVEN 21.1.248 GATE — NOT REWRITE-READY (99/100)', header_and_checkpoint)
+        self.assertNotIn('PROVEN 21.1.248 GATE & REWRITE-READY', header_and_checkpoint)
+        self.assertNotIn('Step 30 complete:', header_and_checkpoint)
+
+
 if __name__ == '__main__':
     unittest.main()

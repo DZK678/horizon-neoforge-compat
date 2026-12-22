@@ -1033,3 +1033,103 @@ fn bare_loader_cannot_enter_play_through_adapter_host() {
         Err(Error::State(_))
     ));
 }
+
+#[test]
+fn enter_play_rejects_different_loader_instance() {
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let factory = DemoFactory {
+        trace,
+        defer_config: false,
+        fail_on_play_body: false,
+        spam_replies: false,
+        optional_play: false,
+    };
+
+    let reg_set1 = factory.create_epoch(10).unwrap();
+    let mut runner1 = build_verified_runner(
+        10,
+        reg_set1.registrations(),
+        &["demo_ext:cfg"],
+        &["demo_ext:play"],
+    );
+    let mut host =
+        ActiveAdapterHost::activate_configuration(reg_set1, runner1.loader(), 10, [0x42; 32])
+            .unwrap();
+
+    // Build and finish a separate Loader/runner with identical channels.
+    let reg_set2 = factory.create_epoch(11).unwrap();
+    let mut runner2 = build_verified_runner(
+        11,
+        reg_set2.registrations(),
+        &["demo_ext:cfg"],
+        &["demo_ext:play"],
+    );
+    complete_all_stock_tasks(&mut runner2);
+    runner2.finish_configuration(250).unwrap();
+
+    // Passing the other Loader instance must be refused.
+    assert!(matches!(
+        host.enter_play(runner2.loader()),
+        Err(Error::State(_))
+    ));
+    assert!(!host.is_in_play());
+
+    // Finishing the bound runner1 allows enter_play to succeed.
+    complete_all_stock_tasks(&mut runner1);
+    runner1.finish_configuration(250).unwrap();
+    host.enter_play(runner1.loader()).unwrap();
+    assert!(host.is_in_play());
+}
+
+#[test]
+fn cross_host_barrier_id_cannot_consume_replacement_host_barrier() {
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let factory = DemoFactory {
+        trace,
+        defer_config: true,
+        fail_on_play_body: false,
+        spam_replies: false,
+        optional_play: true,
+    };
+
+    let reg1 = factory.create_epoch(20).unwrap();
+    let runner1 = build_verified_runner(20, reg1.registrations(), &["demo_ext:cfg"], &[]);
+    let mut host1 =
+        ActiveAdapterHost::activate_configuration(reg1, runner1.loader(), 20, [0x42; 32]).unwrap();
+    let b1 = match host1.receive_configuration("demo_ext:cfg", b"one").unwrap() {
+        AdapterRouted::Delivered {
+            outcome: DeliveryOutcome::Pending(id),
+            ..
+        } => id,
+        other => panic!("expected pending barrier, got {other:?}"),
+    };
+    host1.reset(ResetReason::Reconfiguration);
+
+    // Replacement host also starts its per-host sequence at 1.
+    let reg2 = factory.create_epoch(21).unwrap();
+    let runner2 = build_verified_runner(21, reg2.registrations(), &["demo_ext:cfg"], &[]);
+    let mut host2 =
+        ActiveAdapterHost::activate_configuration(reg2, runner2.loader(), 21, [0x42; 32]).unwrap();
+    let b2 = match host2.receive_configuration("demo_ext:cfg", b"two").unwrap() {
+        AdapterRouted::Delivered {
+            outcome: DeliveryOutcome::Pending(id),
+            ..
+        } => id,
+        other => panic!("expected pending barrier, got {other:?}"),
+    };
+    assert_eq!(b1.raw(), 1);
+    assert_eq!(b2.raw(), 1);
+    assert_ne!(b1, b2);
+
+    // Stale barrier from host1 must be rejected without consuming or poisoning host2.
+    assert!(matches!(
+        host2.complete_barrier(b1, Ok(Vec::new())),
+        Err(Error::Missing(_))
+    ));
+    assert!(host2.is_active());
+    assert_eq!(host2.pending_barriers(), 1);
+
+    // host2's own barrier still resolves cleanly.
+    host2.complete_barrier(b2, Ok(Vec::new())).unwrap();
+    assert_eq!(host2.pending_barriers(), 0);
+}
