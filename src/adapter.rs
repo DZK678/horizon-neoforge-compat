@@ -800,6 +800,7 @@ impl ActiveAdapterHost {
         })) {
             Ok(res) => res,
             Err(payload) => {
+                runner.poison_from_adapter();
                 self.record_diag(
                     Phase::Configuration,
                     Some(id),
@@ -807,7 +808,6 @@ impl ActiveAdapterHost {
                     "adapter configuration callback panicked",
                 );
                 self.reset(ResetReason::ProtocolError);
-                runner.poison_from_adapter();
                 std::panic::resume_unwind(payload);
             }
         };
@@ -974,8 +974,14 @@ impl ActiveAdapterHost {
             runner.poison_from_adapter();
             return Err(err);
         }
+        if !self.pending_barriers.contains_key(&id) {
+            return Err(Error::Missing(format!(
+                "unknown completion barrier {}",
+                id.seq
+            )));
+        }
         let res = self.complete_barrier_inner(Phase::Configuration, id, outcome);
-        if res.is_err() && !matches!(res, Err(Error::Missing(_))) {
+        if res.is_err() {
             runner.poison_from_adapter();
         }
         res

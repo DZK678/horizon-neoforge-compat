@@ -916,7 +916,7 @@ fn barrier_failure_and_handler_error_record_sanitized_diagnostics_and_reset() {
         .complete_configuration_barrier(
             &mut runner,
             barrier,
-            Err(Error::Handler("async disk fail".into())),
+            Err(Error::Missing("async item mapping".into())),
         )
         .is_err());
     assert!(!host.is_active());
