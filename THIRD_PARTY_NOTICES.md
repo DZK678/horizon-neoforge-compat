@@ -16,6 +16,12 @@ reference tests, not included. Test preparation extracts/name-adapts selected
 NeoForge codec declarations only in external scratch storage; generated upstream
 Java source and proprietary game binaries are not redistributed. See
 `docs/java-reference.md` and `provenance/setup-failure.md`.
+
+A port of the Horizon patch to Sunrise is in progress under integration/sunrise/. Sunrise
+is under PolyForm Shield 1.0.0 with the Sunrise Additional Terms, except code up to
+commit de8b4e2526, which is MIT. No Sunrise source file is included yet. See
+integration/sunrise/NOTICE.md for the facts and for the open licensing question.
+
 Repository names identify interoperability targets, not endorsement.
 
 Sable's supplied repository identifies PolyForm Shield 1.0.0. No Sable source

@@ -62,6 +62,10 @@ sha256sum --check SHA256SUMS
 - **Full patched Horizon build and isolated live NeoForge 21.1.248 server tests:**
   Follow the step-by-step clean-room instructions in [docs/RELEASE_REPRO.md](docs/RELEASE_REPRO.md) and [tests/loopback/OPERATOR.md](tests/loopback/OPERATOR.md).
 
+### 3. Sunrise port (in progress)
+
+The same patch is being ported to [Sunrise](https://github.com/sunrise-org/sunrise) beside the Horizon one. It is unfinished, and nothing above has been proven on Sunrise. See [docs/SUNRISE_INTEGRATION.md](docs/SUNRISE_INTEGRATION.md).
+
 ## Writing a Mod Adapter
 
 If you are building a separate Rust mod rewrite that talks to an existing NeoForge 21.1.248 mod on the server:
@@ -78,6 +82,7 @@ If you are building a separate Rust mod rewrite that talks to an existing NeoFor
 | `examples/` | Runnable `minimal_adapter.rs` demonstrating config/play channels and registry translation |
 | `tests/` | Unit, codec, adapter, reference, and isolated loopback server test harnesses |
 | `integration/` | Horizon source patch, companion bridge, and integration test drivers (LGPL-3.0-or-later) |
+| `integration/sunrise/` | Tooling for the Sunrise port, in progress |
 | `docs/` | Architecture specs, wire layouts, adapter API docs, reproduction guide, and validation logs |
 | `fixtures/` & `provenance/` | Deterministic protocol fixtures and pinned upstream checksums |
 | `GOAL.md` & `COMPATIBILITY_PROGRESS.md` | Authoritative scope rules and the 100/100 acceptance checklist |
@@ -88,4 +93,5 @@ This repository separates licensing by component:
 
 - **Core crate (`src/`, `tests/`, `examples/`, `progress/`)**: [MIT License](LICENSE).
 - **Horizon integration patch & bridge (`integration/`)**: **LGPL-3.0-or-later** — see [integration/NOTICE.md](integration/NOTICE.md).
+- **Sunrise port (`integration/sunrise/`)**: its scripts are MIT. How the licences of a finished patch fit together is an open question — see [integration/sunrise/NOTICE.md](integration/sunrise/NOTICE.md).
 - **Upstream references**: NeoForge source (`LGPL-2.1-only`) and Minecraft 1.21.1 classfiles were inspected for protocol layout and reference testing only; no upstream game binaries, assets, or proprietary source are redistributed. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
