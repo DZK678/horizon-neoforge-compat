@@ -2380,7 +2380,9 @@ fn failure_and_close_revoke_completed_tasks_and_finish_configuration_error_is_co
     // Calling finish_configuration while Failed returns UnsupportedTask.
     assert_eq!(
         runner.finish_configuration(170),
-        Err(Error::UnsupportedTask("configuration completion/play".into()))
+        Err(Error::UnsupportedTask(
+            "configuration completion/play".into()
+        ))
     );
 
     // Closing also revokes completed_tasks on a healthy runner and returns UnsupportedTask.
@@ -2418,7 +2420,9 @@ fn failure_and_close_revoke_completed_tasks_and_finish_configuration_error_is_co
     assert!(runner2.negotiated_tasks().is_empty());
     assert_eq!(
         runner2.finish_configuration(260),
-        Err(Error::UnsupportedTask("configuration completion/play".into()))
+        Err(Error::UnsupportedTask(
+            "configuration completion/play".into()
+        ))
     );
 }
 
@@ -2707,7 +2711,9 @@ fn panicking_validate_send_in_loader_revokes_grants_and_registry_sync_panic_mark
 #[cfg(feature = "test-profile")]
 mod test_profile_plug_activation {
     use super::*;
-    use horizon_neoforge_compat::plug::{Channel, ChannelHandle, ChannelHandler, Outbox, Plug, Routed};
+    use horizon_neoforge_compat::plug::{
+        Channel, ChannelHandle, ChannelHandler, Outbox, Plug, Routed,
+    };
 
     struct TestEchoHandler;
     impl ChannelHandler for TestEchoHandler {
@@ -2786,7 +2792,8 @@ mod test_profile_plug_activation {
     }
 
     #[test]
-    fn test_profile_finish_refuses_plug_activation_when_task_graph_incomplete_or_required_channel_missing() {
+    fn test_profile_finish_refuses_plug_activation_when_task_graph_incomplete_or_required_channel_missing(
+    ) {
         // 1. Incomplete required task refuses before activating plug.
         let log = Rc::new(RefCell::new(SharedHostLog::default()));
         let (plug, _handle) = make_echo_plug(true);
@@ -2884,7 +2891,9 @@ mod test_profile_plug_activation {
         assert_eq!(empty_runner.state(), TaskRunnerState::Failed);
 
         // 3. Bare Loader::finish_configuration() ALWAYS refuses.
-        let mut bare_loader = horizon_neoforge_compat::loader::Loader::new(MINECRAFT, PROTOCOL, NEOFORGE, Vec::new()).unwrap();
+        let mut bare_loader =
+            horizon_neoforge_compat::loader::Loader::new(MINECRAFT, PROTOCOL, NEOFORGE, Vec::new())
+                .unwrap();
         assert!(matches!(
             bare_loader.finish_configuration(),
             Err(Error::UnsupportedTask(_))
