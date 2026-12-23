@@ -6784,7 +6784,7 @@ index 0000000000000000000000000000000000000000..6afcce9f48cdbb03b8cc06680c52b977
 +}
 diff --git a/crates/sunrise-client/src/net/ordered_owner.rs b/crates/sunrise-client/src/net/ordered_owner.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..40acc799e81f1bbaaca3ae01d69905c11dc0722d
+index 0000000000000000000000000000000000000000..2a366dbc2e2384e490a3a0c708196695aca2e0a9
 --- /dev/null
 +++ b/crates/sunrise-client/src/net/ordered_owner.rs
 @@ -0,0 +1,1015 @@
@@ -7238,11 +7238,11 @@ index 0000000000000000000000000000000000000000..40acc799e81f1bbaaca3ae01d69905c1
 +        let inbound = grant.inbound();
 +        match (self.split_authority, inbound) {
 +            (SplitAuthority::Ungranted, true) => {
-+                if let Some(handler) = &self.split {
-+                    if let Some(reassembler) = handler.reassembler() {
-+                        self.reassembly = Some(reassembler);
-+                        self.split_authority = SplitAuthority::Granted;
-+                    }
++                if let Some(handler) = &self.split
++                    && let Some(reassembler) = handler.reassembler()
++                {
++                    self.reassembly = Some(reassembler);
++                    self.split_authority = SplitAuthority::Granted;
 +                }
 +            }
 +            (SplitAuthority::Granted, false) => {
@@ -7350,10 +7350,10 @@ index 0000000000000000000000000000000000000000..40acc799e81f1bbaaca3ae01d69905c1
 +    }
 +
 +    fn check_task_timeout(&mut self) -> sunrise_protocol::Result<()> {
-+        if let Some(timeout) = self.task_timeout {
-+            if self.last_task_progress.elapsed() >= timeout {
-+                return Err(self.fail(Error::new("configuration_task_timeout")));
-+            }
++        if let Some(timeout) = self.task_timeout
++            && self.last_task_progress.elapsed() >= timeout
++        {
++            return Err(self.fail(Error::new("configuration_task_timeout")));
 +        }
 +        Ok(())
 +    }
@@ -7684,7 +7684,7 @@ index 0000000000000000000000000000000000000000..40acc799e81f1bbaaca3ae01d69905c1
 +            let fragments = splitter
 +                .encode(&original)
 +                .map_err(|error| Error::new(format!("play_split_encode: {error}")))?;
-+            verify_fragments(&original, &fragments).map_err(|error| Error::new(error))?;
++            verify_fragments(&original, &fragments).map_err(Error::new)?;
 +            if output.len().saturating_add(fragments.len()) > MAX_BATCH_ENVELOPES {
 +                return Err(Error::new("reply_envelope_limit"));
 +            }
@@ -7805,10 +7805,10 @@ index 0000000000000000000000000000000000000000..40acc799e81f1bbaaca3ae01d69905c1
 +}
 diff --git a/crates/sunrise-client/src/net/ordered_owner_tests.rs b/crates/sunrise-client/src/net/ordered_owner_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c307cd3fa
+index 0000000000000000000000000000000000000000..cca760535fe88807c273eaa88295d1bbdeca67ab
 --- /dev/null
 +++ b/crates/sunrise-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,11636 @@
+@@ -0,0 +1,11630 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -7884,7 +7884,6 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +
 +/// Drive the real configure entry point with an owner and assert the owner's
 +/// serialization, batch emission, finish refusal and epoch reset on exit.
-+
 +fn ordered_configured_pair() -> (Connection, Connection) {
 +    configured_pair_over(Wire::Pipe)
 +}
@@ -9917,8 +9916,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +        &payloads,
 +        Some(&ordered_owner::ExplicitConnection::new(&profile)),
 +    )
-+    .err()
-+    .expect("the finish latch still refuses the renegotiated epoch");
++    .expect_err("the finish latch still refuses the renegotiated epoch");
 +    assert!(
 +        error.text.contains("required_tasks_pending"),
 +        "unexpected refusal: {}",
@@ -10010,7 +10008,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +            transfers += usize::from(matches!(event, Event::Transfer { .. }));
 +        }
 +        if explicit {
-+            let error = result.err().expect("explicit profile refuses the transfer");
++            let error = result.expect_err("explicit profile refuses the transfer");
 +            assert!(
 +                error
 +                    .text
@@ -10125,7 +10123,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +            let _ = peer.send(&wire_login_query(transaction));
 +        }
 +    });
-+    let error = result.err().expect("the fourth login packet is refused");
++    let error = result.expect_err("the fourth login packet is refused");
 +    assert!(
 +        error.text.contains("connection/login: login traffic limit"),
 +        "unexpected refusal: {}",
@@ -10147,7 +10145,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +        .unwrap();
 +    let started = std::time::Instant::now();
 +    let (result, seen) = explicit_tcp_join(&profile, |_| {});
-+    let error = result.err().expect("login lifetime refuses");
++    let error = result.expect_err("login lifetime refuses");
 +    assert!(
 +        error
 +            .text
@@ -10187,7 +10185,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +                Empty,
 +            )));
 +        });
-+        let error = result.err().expect("explicit configure never finishes");
++        let error = result.expect_err("explicit configure never finishes");
 +        assert_eq!(observed.starts.load(Ordering::Relaxed), 1);
 +        assert_eq!(observed.resets.load(Ordering::Relaxed), 1);
 +        assert!(observed.received.lock().unwrap().is_empty());
@@ -10290,8 +10288,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +            &payloads,
 +            &explicit,
 +        )
-+        .err()
-+        .expect("re-entered epoch never finishes");
++        .expect_err("re-entered epoch never finishes");
 +        assert_eq!(explicit.ledger.configurations(), 2);
 +        assert_eq!(observed.starts.load(Ordering::Relaxed), 1);
 +        assert_eq!(observed.resets.load(Ordering::Relaxed), 1);
@@ -10373,8 +10370,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +        &payloads,
 +        &explicit,
 +    )
-+    .err()
-+    .expect("epoch limit refuses the re-entry");
++    .expect_err("epoch limit refuses the re-entry");
 +    assert!(
 +        error
 +            .text
@@ -10538,8 +10534,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +                &payloads,
 +                &explicit,
 +            )
-+            .err()
-+            .expect("play allowance must refuse");
++            .expect_err("play allowance must refuse");
 +            assert!(
 +                error
 +                    .text
@@ -10747,8 +10742,7 @@ index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c
 +                    true,
 +                    Some(&explicit),
 +                )
-+                .err()
-+                .expect("the explicit finish always refuses")
++                .expect_err("the explicit finish always refuses")
 +                .text
 +            })
 +        };
