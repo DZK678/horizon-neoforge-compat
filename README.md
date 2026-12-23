@@ -93,5 +93,5 @@ This repository separates licensing by component:
 
 - **Core crate (`src/`, `tests/`, `examples/`, `progress/`)**: [MIT License](LICENSE).
 - **Horizon integration patch & bridge (`integration/`)**: **LGPL-3.0-or-later** — see [integration/NOTICE.md](integration/NOTICE.md).
-- **Sunrise port (`integration/sunrise/`)**: its scripts are MIT. How the licences of a finished patch fit together is an open question — see [integration/sunrise/NOTICE.md](integration/sunrise/NOTICE.md).
+- **Sunrise port (`integration/sunrise/`)**: its scripts are MIT. The patch combines LGPL and PolyForm Shield code and needs a licence change before it can be built on — see [integration/sunrise/NOTICE.md](integration/sunrise/NOTICE.md).
 - **Upstream references**: NeoForge source (`LGPL-2.1-only`) and Minecraft 1.21.1 classfiles were inspected for protocol layout and reference testing only; no upstream game binaries, assets, or proprietary source are redistributed. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
