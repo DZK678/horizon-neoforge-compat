@@ -31,6 +31,9 @@ PROVENANCE = REPO / 'provenance/sunrise.json'
 # net/launcher_runtime_tests.rs needs the real retry policy. crates/sunrise-client/src/net.rs is compiled by
 # the package sunrise-client-lib, so its manifest takes the dependency, not sunrise-client's.
 PATCH_DEV_DEPENDENCY = ('sunrise-client-lib', 'sunrise-reconnect')
+# Unit tests that need the companion are compiled only with this feature, which check_full.py turns
+# on after wiring it, so that a plain `cargo test` works in a patched tree.
+COMPANION_FEATURE = 'neoforge-companion'
 
 
 def load_pin(path=PROVENANCE):
@@ -118,7 +121,7 @@ def read_toml(path):
 
 def check_dependencies(source, root, names):
     """The patch may change the locked graph in one way only: PATCH_DEV_DEPENDENCY, for the
-    launcher's unit tests. `names` are the patched files, `root` the patched tree."""
+    launcher's unit tests. The same manifest declares the empty COMPANION_FEATURE. `names` are the patched files, `root` the patched tree."""
     package, dependency = PATCH_DEV_DEPENDENCY
     manifest = f'crates/{package}/Cargo.toml'
     changed = {name for name in names if Path(name).name in ('Cargo.toml', 'Cargo.lock')}
@@ -128,8 +131,9 @@ def check_dependencies(source, root, names):
     if dependency in expected['dev-dependencies']:
         raise RuntimeError(f'the pin already has the dev-dependency {dependency}')
     expected['dev-dependencies'][dependency] = {'path': f'../{dependency}'}
+    expected['features'][COMPANION_FEATURE] = []
     if read_toml(root / manifest) != expected:
-        raise RuntimeError(f'{manifest} may only gain the dev-dependency {dependency}')
+        raise RuntimeError(f'{manifest} may only gain the dev-dependency {dependency} and the empty feature {COMPANION_FEATURE}')
     expected = read_toml(source / 'Cargo.lock')
     entries = [entry for entry in expected['package'] if entry['name'] == package]
     if len(entries) != 1:

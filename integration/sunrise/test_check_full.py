@@ -92,13 +92,22 @@ class WiringTests(unittest.TestCase):
             'target': {'cfg(unix)': {'dependencies': {'unix': '1'}}},
             'dev-dependencies': {'dev-existing': '1',
                                  'horizon-neoforge-compat': {**core, 'features': ['test-profile']}}})
-        for name in ['compat_bridge.rs', 'bridge_contract_tests.rs']:
-            self.assertEqual((self.scratch / '_neoforge_companion' / name).read_bytes(),
-                             (check_full.HERE.parent / name).read_bytes())
+        wired, shared = self.scratch / '_neoforge_companion', check_full.HERE.parent
+        self.assertEqual((wired / 'compat_bridge.rs').read_bytes(), (shared / 'compat_bridge.rs').read_bytes())
+        before = (shared / 'bridge_contract_tests.rs').read_text().splitlines()
+        after = (wired / 'bridge_contract_tests.rs').read_text().splitlines()
+        self.assertEqual(len(before), len(after))
+        self.assertEqual(sum(old != new for old, new in zip(before, after)), 5)
         client = self.client.read_text()
         self.assertTrue(client.startswith('pub mod net;\n'))
         self.assertIn(f'#[path = {json.dumps(str(self.scratch / "_neoforge_companion/compat_bridge.rs"))}]\n'
-                      'pub mod neoforge_compat_bridge;', client)
+                      'pub mod neoforge_compat_bridge;\n', client)
+
+    def test_a_launcher_call_nobody_adapted_refuses(self):
+        text = (check_full.HERE.parent / 'bridge_contract_tests.rs').read_text()
+        for changed in (text + '\nManagedSession::launch(x)\n', text.replace('managed.poll(', 'managed.drain(')):
+            with self.assertRaisesRegex(RuntimeError, 'launcher call sites'):
+                check_full.adapt_launcher_calls(changed)
 
     def test_every_engine_crate_the_shared_tests_name_has_an_alias(self):
         check_full.wire_companion(self.scratch)

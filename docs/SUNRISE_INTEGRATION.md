@@ -50,7 +50,7 @@ The scripts import the Horizon helpers from `integration/check.py` and
 `sunrise-client-lib` is the package that compiles `net.rs`: its manifest points at
 `crates/sunrise-client/src/client_lib.rs`. The network unit tests, the companion and its tests
 therefore run with `-p sunrise-client-lib`, not `-p sunrise-client`. They need no feature flag
-besides `--no-default-features`, which leaves out sound: the package's dev-dependencies on itself
+besides `--no-default-features`, which leaves out sound, and `neoforge-companion`, explained below: the package's dev-dependencies on itself
 and on the lower crates turn on the test features. Tests moved with their code: the writer's and the
 ledger's run in `sunrise-sim`, the reconnect policy's in `sunrise-reconnect`.
 
@@ -72,7 +72,13 @@ In Sunrise they are in crates below it, and dependencies only point down.
 
 The launcher's unit tests use the real policy, so the patch adds one dev-dependency,
 `sunrise-client-lib` -> `sunrise-reconnect`, to that manifest and to `Cargo.lock`. `check.py` and
-`check_full.py` refuse any other change to a manifest or the lock.
+`check_full.py` refuse any other change to a manifest or the lock, apart from the empty feature
+`neoforge-companion`. It compiles the unit tests that need the companion. `check_full.py` turns it on
+after wiring the companion; without it a plain `cargo test` works in a patched tree.
+
+The shared contract tests call Horizon's launcher in five places. `check_full.py` adapts those calls in
+its scratch copy, because Sunrise's launcher takes its retry policy from outside and its host runs the
+phase changes. It refuses if the number of call sites changes.
 
 ## Differences from Horizon
 

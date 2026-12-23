@@ -56,12 +56,42 @@ MINIMUM_PASSED = {
 }
 
 
+# The launcher contracts are written against Horizon's launcher. Sunrise gives the retry policy to the
+# launcher instead of building it in, and leaves phase changes to the host's main thread. Each
+# call site is adapted in the scratch copy; another number of them refuses.
+LAUNCHER_CALLS = [
+    ('ManagedSession::launch(', 'crate::neoforge_contract_host::launch(', 4),
+    ('for ev in managed.poll(Instant::now()) {',
+     'for ev in managed.poll(Instant::now()).into_iter().filter_map(ManagedEvent::run_task) {', 1),
+]
+CONTRACT_HOST = '''
+#[cfg(test)]
+mod neoforge_contract_host {
+    use crate::net::launcher_runtime::{LaunchConfig, ManagedSession};
+    use sunrise_hooks::Hooks as _;
+    pub(crate) fn launch(config: LaunchConfig) -> Result<ManagedSession, &'static str> {
+        ManagedSession::launch_with_retries(config, sunrise_reconnect::HOOKS.retry_policy())
+    }
+}
+'''
+
+
+def adapt_launcher_calls(text):
+    for horizon_call, sunrise_call, count in LAUNCHER_CALLS:
+        if text.count(horizon_call) != count:
+            raise RuntimeError(f'expected {count} launcher call sites, found {text.count(horizon_call)}: {horizon_call}')
+        text = text.replace(horizon_call, sunrise_call)
+    return text
+
+
 def wire_companion(scratch):
-    """Compile the actual companion, unchanged, as a module inside sunrise-client-lib."""
+    """Compile the actual, unchanged companion as a module inside sunrise-client-lib. Its contract
+    tests come along with their launcher calls adapted."""
     companion = scratch / '_neoforge_companion'
     companion.mkdir()
-    for name in ['compat_bridge.rs', 'bridge_contract_tests.rs']:
-        shutil.copyfile(horizon.HERE / name, companion / name)
+    shutil.copyfile(horizon.HERE / 'compat_bridge.rs', companion / 'compat_bridge.rs')
+    tests = adapt_launcher_calls((horizon.HERE / 'bridge_contract_tests.rs').read_text())
+    (companion / 'bridge_contract_tests.rs').write_text(tests)
     manifest = scratch / CLIENT_MANIFEST
     text = manifest.read_text()
     core = 'horizon-neoforge-compat = { path = ' + json.dumps(str(horizon.COMPAT))
@@ -78,7 +108,7 @@ def wire_companion(scratch):
         out.write('\n#[cfg(test)]\nextern crate sunrise_protocol as horizon_protocol;\n'
                   '#[cfg(test)]\nextern crate sunrise_world as horizon_world;\n'
                   '#[path = ' + json.dumps(str(companion / 'compat_bridge.rs'))
-                  + ']\npub mod neoforge_compat_bridge;\n')
+                  + ']\npub mod neoforge_compat_bridge;\n' + CONTRACT_HOST)
 
 
 def check_lock(before, after):
@@ -141,8 +171,9 @@ class Cargo:
             return log.read()
 
     def test(self, package, test_filter, minimum):
+        features = ['--features', check.COMPANION_FEATURE] if package == CLIENT else []
         output = self.execute(['test', '--locked', '--offline', '-p', package, '--no-default-features',
-                               '--lib', test_filter])
+                               *features, '--lib', test_filter])
         horizon.verify_test_summary(output, f'{package} {test_filter}', minimum)
 
     def tree(self, selection, edges):
