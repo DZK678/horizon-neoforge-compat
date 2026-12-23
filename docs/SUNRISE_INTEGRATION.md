@@ -1,8 +1,8 @@
 # Sunrise integration
 
-> **Status: in progress.** The patch applies, compiles with the companion and passes `check.py`.
-> The full suites and the live tests have not been completed. No Sunrise build has joined a
-> NeoForge server. The tracker and the proofs in this repository are about Horizon.
+> **Status: ported, licence open.** The patched engine and the unchanged companion build and pass
+> the engine suites, and the same tests join an isolated NeoForge 21.1.248 server (see "Live
+> tests"). No Sunrise *window* has joined one. The tracker in this repository is about Horizon.
 
 [Issue #52](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/issues/52)
 ports the NeoForge patch from Horizon to [Sunrise](https://github.com/sunrise-org/sunrise). The
@@ -27,9 +27,10 @@ anything: the licences involved do not fit together until the LGPL parts are als
 | `integration/sunrise/check.py` | Verifies the pin, applies and reverses the patch in isolation, runs the structure contracts and the tests that need only `rustc` |
 | `integration/sunrise/contracts.py` | The structure and ordering contracts |
 | `integration/sunrise/check_full.py` | Builds the patched engine with the companion and runs the selected engine suites |
+| `integration/sunrise/PROVENANCE.md`, `NOTICE.md` | Where the code comes from, and the licence question |
 | `integration/sunrise/test_*.py` | Tests of these scripts, without an engine |
 | `integration/compat_bridge.rs`, `integration/bridge_contract_tests.rs` | The companion and its tests, shared with Horizon and copied unchanged into the scratch tree |
-| `.github/workflows/sunrise-full.yml` | The full check on GitHub's runners |
+| `.github/workflows/sunrise-full.yml` | The full check and Sunrise's own lint rules on GitHub's runners |
 
 The scripts import the Horizon helpers from `integration/check.py` and
 `integration/check_full.py`.
@@ -93,7 +94,30 @@ adapter. It refuses if the number of call sites changes.
 - As in Horizon, a host name on port 25565 follows its `_minecraft._tcp` SRV record. An allowed
   transfer target such as `example.org:25565` can therefore lead to another address.
 
-These are the design decisions for the port, not test results.
+## Known limits
+
+- A mod's recipe serializer has no length on the wire, so one of them drops the whole recipe
+  list. A mod's item as a villager's result drops that villager's offers. Both are reported to the
+  game as skipped packets, not lost silently.
+- A mod's dimension keeps its size and light but otherwise looks like the Overworld. Custom biome
+  colours are lost, as in Horizon.
+- A data pack that overrides a vanilla wolf variant or armour trim material loses that override.
+- Horizon's item, block and sound id tables are used as they are. The live tests cover a few of
+  their ids; nothing compares all of them with Sunrise's names.
+- The window does not use `splash_sound` or `server_version()` yet, so a few client-side details
+  follow 26.3. A host also has to handle `Retry::NowExplicit` to reconnect under a profile.
+
+## Live tests
+
+[integration/sunrise/live-21.1.248.txt](../integration/sunrise/live-21.1.248.txt) has the
+evidence. The procedure is the one in [tests/loopback/OPERATOR.md](../tests/loopback/OPERATOR.md)
+and section 4 of [RELEASE_REPRO.md](RELEASE_REPRO.md): the same servers, the same test names and
+`HORIZON_*` variables, with `-p sunrise-client-lib --no-default-features --features
+neoforge-companion --lib` in a tree made by `check_full.py`.
+
+`live_lifecycle_malformed_payload_against_real_server` needed a fix in its test proxy. At the
+documented compression threshold of 256 the proxy could not see channel names in compressed
+frames, so it never injected its payload. The Horizon patch has the same proxy.
 
 ## Regenerate the patch
 
@@ -120,5 +144,4 @@ python3 integration/sunrise/check_full.py PIN --scratch NEW_DIRECTORY
 
 `check_full.py` keeps its scratch directory with `full-check.log`. It needs the dependencies in
 `CARGO_HOME` (`cargo fetch --locked` in `PIN`) and the native packages the workflow installs. Its
-minimum test counts are in `MINIMUM_PASSED`. They are provisional until the port is integrated; never
-lower them to pass. A pass is not a server join.
+minimum test counts are in `MINIMUM_PASSED`. Never lower them to pass. A pass is not a server join.

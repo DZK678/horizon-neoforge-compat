@@ -34,7 +34,7 @@ Read [GOAL.md](GOAL.md) first. Where anything disagrees with `GOAL.md`, `GOAL.md
 
 ## On-demand docs index
 - **Active planning**: [GOAL.md](GOAL.md), [NEXT_AGENT.md](NEXT_AGENT.md), [docs/MODPACK_PROTOCOL_AUDIT.md](docs/MODPACK_PROTOCOL_AUDIT.md), [COMPATIBILITY_PROGRESS.md](COMPATIBILITY_PROGRESS.md)
-- **Architecture & specs**: [docs/ordered-connection-owner.md](docs/ordered-connection-owner.md), [docs/PAYLOAD_ROUTING.md](docs/PAYLOAD_ROUTING.md), [docs/WIRE.md](docs/WIRE.md), [docs/HORIZON_INTEGRATION.md](docs/HORIZON_INTEGRATION.md), [docs/SUNRISE_INTEGRATION.md](docs/SUNRISE_INTEGRATION.md) (port in progress), [docs/HANDOFF.md](docs/HANDOFF.md), [docs/SPLIT.md](docs/SPLIT.md), [docs/MOD_CHANNEL.md](docs/MOD_CHANNEL.md)
+- **Architecture & specs**: [docs/ordered-connection-owner.md](docs/ordered-connection-owner.md), [docs/PAYLOAD_ROUTING.md](docs/PAYLOAD_ROUTING.md), [docs/WIRE.md](docs/WIRE.md), [docs/HORIZON_INTEGRATION.md](docs/HORIZON_INTEGRATION.md), [docs/SUNRISE_INTEGRATION.md](docs/SUNRISE_INTEGRATION.md), [docs/HANDOFF.md](docs/HANDOFF.md), [docs/SPLIT.md](docs/SPLIT.md), [docs/MOD_CHANNEL.md](docs/MOD_CHANNEL.md)
 - **Validation & provenance**: [docs/VALIDATION.md](docs/VALIDATION.md), `provenance/neoforge-21.1.248.json`, [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 - **Historical archives (read only when needed)**:
   - [docs/history/agents-checkpoints.md](docs/history/agents-checkpoints.md) — archived `AGENTS.md` checkpoints

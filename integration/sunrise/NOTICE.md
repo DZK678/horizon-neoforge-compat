@@ -13,7 +13,7 @@ below can be combined.
 | This repository's Horizon patch, `../horizon-early-configuration.patch` | this repository | LGPL-3.0-or-later ([../NOTICE.md](../NOTICE.md)) |
 | The Python scripts in this directory | this repository | MIT ([../../LICENSE](../../LICENSE)) |
 
-`sunrise-neoforge.patch`, once it exists, contains Sunrise context lines, code ported from
+`sunrise-neoforge.patch` contains Sunrise context lines, code ported from
 Horizon at `ae632edf` and code ported from the Horizon patch. The scripts' MIT licence does
 not extend to it.
 
@@ -21,7 +21,8 @@ Two more facts bear on that patch:
 
 - Of the Horizon adapter files the port starts from, some are byte-identical at
   `de8b4e2526` and `ae632edf`, and the others changed in between. `git diff` between the two
-  commits shows which. `../../provenance/sunrise.json` lists the files with their hashes.
+  commits shows which. [PROVENANCE.md](PROVENANCE.md) lists it file by file, and
+  `../../provenance/sunrise.json` has the files' hashes.
 - Sunrise's `CONTRIBUTING.md` at the pinned commit lists LGPL code among the sources its
   contributors may not read, copy or adapt. A patch containing LGPL code therefore does not
   meet Sunrise's own rule for contributions.

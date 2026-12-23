@@ -17,9 +17,9 @@ NeoForge codec declarations only in external scratch storage; generated upstream
 Java source and proprietary game binaries are not redistributed. See
 `docs/java-reference.md` and `provenance/setup-failure.md`.
 
-A port of the Horizon patch to Sunrise is in progress under integration/sunrise/. Sunrise
+A port of the Horizon patch to Sunrise is under integration/sunrise/. Sunrise
 is under PolyForm Shield 1.0.0 with the Sunrise Additional Terms, except code up to
-commit de8b4e2526, which is MIT. No Sunrise source file is included yet. See
+commit de8b4e2526, which is MIT. The patch contains context and changed lines of Sunrise files. See
 integration/sunrise/NOTICE.md for the facts and for the open licensing question.
 
 Repository names identify interoperability targets, not endorsement.
