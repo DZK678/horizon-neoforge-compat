@@ -56,13 +56,17 @@ MINIMUM_PASSED = {
 }
 
 
-# The launcher contracts are written against Horizon's launcher. Sunrise gives the retry policy to the
-# launcher instead of building it in, and leaves phase changes to the host's main thread. Each
-# call site is adapted in the scratch copy; another number of them refuses.
-LAUNCHER_CALLS = [
+# The contracts are written against Horizon's names. Sunrise gives the retry policy to the launcher
+# instead of building it in, leaves phase changes to the host's main thread, keeps `Writer` in its
+# core crate, and has no other adapter than 1.21.1's. Each call site is adapted in the scratch
+# copy; another number of them refuses.
+HORIZON_CALLS = [
     ('ManagedSession::launch(', 'crate::neoforge_contract_host::launch(', 4),
     ('for ev in managed.poll(Instant::now()) {',
      'for ev in managed.poll(Instant::now()).into_iter().filter_map(ManagedEvent::run_task) {', 1),
+    ('horizon_protocol::buf::Writer', 'sunrise_core::vanilla_bytes::Writer', 4),
+    ('ServerVersion::V1_21_4', 'ServerVersion::Current', 1),
+    ('Event::Reconfigured(_)', 'Event::Reconfigured { .. }', 1),
 ]
 CONTRACT_HOST = '''
 #[cfg(test)]
@@ -76,21 +80,21 @@ mod neoforge_contract_host {
 '''
 
 
-def adapt_launcher_calls(text):
-    for horizon_call, sunrise_call, count in LAUNCHER_CALLS:
+def adapt_horizon_calls(text):
+    for horizon_call, sunrise_call, count in HORIZON_CALLS:
         if text.count(horizon_call) != count:
-            raise RuntimeError(f'expected {count} launcher call sites, found {text.count(horizon_call)}: {horizon_call}')
+            raise RuntimeError(f'expected {count} Horizon call sites, found {text.count(horizon_call)}: {horizon_call}')
         text = text.replace(horizon_call, sunrise_call)
     return text
 
 
 def wire_companion(scratch):
     """Compile the actual, unchanged companion as a module inside sunrise-client-lib. Its contract
-    tests come along with their launcher calls adapted."""
+    tests come along with their Horizon calls adapted."""
     companion = scratch / '_neoforge_companion'
     companion.mkdir()
     shutil.copyfile(horizon.HERE / 'compat_bridge.rs', companion / 'compat_bridge.rs')
-    tests = adapt_launcher_calls((horizon.HERE / 'bridge_contract_tests.rs').read_text())
+    tests = adapt_horizon_calls((horizon.HERE / 'bridge_contract_tests.rs').read_text())
     (companion / 'bridge_contract_tests.rs').write_text(tests)
     manifest = scratch / CLIENT_MANIFEST
     text = manifest.read_text()

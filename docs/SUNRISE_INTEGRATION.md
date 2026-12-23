@@ -1,9 +1,8 @@
 # Sunrise integration
 
-> **Status: in progress.** The pin, the patch tooling, its tests and the workflow exist. The
-> patch itself, `integration/sunrise/sunrise-neoforge.patch`, is not in the repository until the
-> port is finished, and `check.py` and `check_full.py` fail without it. No Sunrise build has
-> joined a NeoForge server. The tracker and the proofs in this repository are about Horizon.
+> **Status: in progress.** The patch applies, compiles with the companion and passes `check.py`.
+> The full suites and the live tests have not been completed. No Sunrise build has joined a
+> NeoForge server. The tracker and the proofs in this repository are about Horizon.
 
 [Issue #52](https://github.com/horizon-rust-mod-rewrites/horizon-neoforge-compat/issues/52)
 ports the NeoForge patch from Horizon to [Sunrise](https://github.com/sunrise-org/sunrise). The
@@ -76,9 +75,10 @@ The launcher's unit tests use the real policy, so the patch adds one dev-depende
 `neoforge-companion`. It compiles the unit tests that need the companion. `check_full.py` turns it on
 after wiring the companion; without it a plain `cargo test` works in a patched tree.
 
-The shared contract tests call Horizon's launcher in five places. `check_full.py` adapts those calls in
-its scratch copy, because Sunrise's launcher takes its retry policy from outside and its host runs the
-phase changes. It refuses if the number of call sites changes.
+The shared contract tests use Horizon's names in eleven places. `check_full.py` adapts them in its
+scratch copy: Sunrise's launcher takes its retry policy from outside, its host runs the phase changes,
+`Writer` lives in `sunrise-core`, `Event::Reconfigured` has named fields, and 1.21.1 is the only
+adapter. It refuses if the number of call sites changes.
 
 ## Differences from Horizon
 

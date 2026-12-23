@@ -97,17 +97,17 @@ class WiringTests(unittest.TestCase):
         before = (shared / 'bridge_contract_tests.rs').read_text().splitlines()
         after = (wired / 'bridge_contract_tests.rs').read_text().splitlines()
         self.assertEqual(len(before), len(after))
-        self.assertEqual(sum(old != new for old, new in zip(before, after)), 5)
+        self.assertEqual(sum(old != new for old, new in zip(before, after)), 11)
         client = self.client.read_text()
         self.assertTrue(client.startswith('pub mod net;\n'))
         self.assertIn(f'#[path = {json.dumps(str(self.scratch / "_neoforge_companion/compat_bridge.rs"))}]\n'
                       'pub mod neoforge_compat_bridge;\n', client)
 
-    def test_a_launcher_call_nobody_adapted_refuses(self):
+    def test_a_horizon_call_nobody_adapted_refuses(self):
         text = (check_full.HERE.parent / 'bridge_contract_tests.rs').read_text()
         for changed in (text + '\nManagedSession::launch(x)\n', text.replace('managed.poll(', 'managed.drain(')):
-            with self.assertRaisesRegex(RuntimeError, 'launcher call sites'):
-                check_full.adapt_launcher_calls(changed)
+            with self.assertRaisesRegex(RuntimeError, 'Horizon call sites'):
+                check_full.adapt_horizon_calls(changed)
 
     def test_every_engine_crate_the_shared_tests_name_has_an_alias(self):
         check_full.wire_companion(self.scratch)
