@@ -53,6 +53,45 @@ jobs:
           python3 -m unittest discover -s integration -p 'test_*.py' -v
           python3 fixtures/generate.py --check
           python3 integration/check_bridge.py --target x86_64-unknown-linux-gnu
+  patched-lint:
+    # Sunrise's own lint rules on the crates the patch changes, without the companion.
+    needs: companion-preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - name: Check out without persistent credentials
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install the compiler and native dependencies
+        run: |
+          sudo timeout 300 apt-get update
+          sudo timeout 300 apt-get install -y --no-install-recommends \
+            build-essential pkg-config libasound2-dev libudev-dev
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.1
+      - name: Patch the exact upstream pin
+        run: |
+          set -euo pipefail
+          git init ../sunrise-lint
+          cd ../sunrise-lint
+          git fetch --depth 1 https://github.com/sunrise-org/sunrise.git dca5dfb078b2274d7c4fbae886736a347d5dfae9
+          git checkout --detach FETCH_HEAD
+          git apply --index "$GITHUB_WORKSPACE/integration/sunrise/sunrise-neoforge.patch"
+      - name: Formatting, crate layers and Clippy
+        run: |
+          set -euo pipefail
+          cd ../sunrise-lint
+          cargo fmt --all -- --check
+          python3 tools/check_layers.py
+          cargo clippy --locked --all-targets --no-default-features \
+            -p sunrise-hooks -p sunrise-reconnect -p sunrise-mod-runtime -p sunrise-protocol \
+            -p sunrise-sim -p sunrise-client-lib -- -D warnings
   full-integration:
     needs: companion-preflight
     # Standard public-repository runner only; no paid larger/self-hosted runners.

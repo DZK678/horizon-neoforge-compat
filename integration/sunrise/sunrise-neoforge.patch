@@ -7805,10 +7805,10 @@ index 0000000000000000000000000000000000000000..40acc799e81f1bbaaca3ae01d69905c1
 +}
 diff --git a/crates/sunrise-client/src/net/ordered_owner_tests.rs b/crates/sunrise-client/src/net/ordered_owner_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d276d4ba8333bc26a326dc5ff5c8067d59c971cf
+index 0000000000000000000000000000000000000000..9c551593568cd85953da98271f4d899c307cd3fa
 --- /dev/null
 +++ b/crates/sunrise-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,11612 @@
+@@ -0,0 +1,11636 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -15612,6 +15612,22 @@ index 0000000000000000000000000000000000000000..d276d4ba8333bc26a326dc5ff5c8067d
 +            (local_addr, handle)
 +        }
 +
++        /// What a frame of a compressed connection holds, inflated if it was over the threshold.
++        fn frame_contents(frame: &[u8]) -> Vec<u8> {
++            use std::io::Read;
++            let mut reader = sunrise_protocol::buf::Reader::new(frame);
++            reader.varint().unwrap();
++            let size = reader.varint().unwrap();
++            if size == 0 {
++                return reader.rest().to_vec();
++            }
++            let mut contents = Vec::new();
++            flate2::read::ZlibDecoder::new(reader.rest())
++                .read_to_end(&mut contents)
++                .unwrap();
++            contents
++        }
++
 +        fn spawn_malformed_inject_proxy(
 +            upstream_addr: std::net::SocketAddr,
 +            stop: Arc<std::sync::atomic::AtomicBool>,
@@ -15652,6 +15668,7 @@ index 0000000000000000000000000000000000000000..d276d4ba8333bc26a326dc5ff5c8067d
 +                });
 +                let mut pending = Vec::<u8>::new();
 +                let mut injected = false;
++                let mut compressed = false;
 +                let mut buf = [0u8; 4096];
 +                while !stop.load(std::sync::atomic::Ordering::Relaxed) && !injected {
 +                    match u_r.read(&mut buf) {
@@ -15684,21 +15701,28 @@ index 0000000000000000000000000000000000000000..d276d4ba8333bc26a326dc5ff5c8067d
 +                            injected = true;
 +                            break;
 +                        }
++                        // The first frames, up to login compression, are plain and name no channel.
++                        if !compressed {
++                            // Login (0x03): the threshold. Every later frame has a data length.
++                            compressed = frame.get(hdr_len) == Some(&3);
++                            continue;
++                        }
++                        let contents = frame_contents(&frame);
 +                        // Skip `minecraft:register` (which lists all channels before
 +                        // modded setup completes) and inject only after the real
 +                        // `neoforge:network` setup payload or a subsequent stock
 +                        // configuration task payload has been forwarded.
-+                        let is_register = frame
++                        let is_register = contents
 +                            .windows(b"minecraft:register".len())
 +                            .any(|w| w == b"minecraft:register");
 +                        let saw_post_setup = !is_register
-+                            && (frame
++                            && (contents
 +                                .windows(b"neoforge:network".len())
 +                                .any(|w| w == b"neoforge:network")
-+                                || frame
++                                || contents
 +                                    .windows(b"neoforge:config_file".len())
 +                                    .any(|w| w == b"neoforge:config_file")
-+                                || frame
++                                || contents
 +                                    .windows(b"neoforge:known_registry_data_maps".len())
 +                                    .any(|w| w == b"neoforge:known_registry_data_maps"));
 +                        if saw_post_setup {
