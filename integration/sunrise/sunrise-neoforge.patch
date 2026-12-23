@@ -3753,7 +3753,7 @@ index 0000000000000000000000000000000000000000..7e15b1eba7912b5dfd19bcb4ff04763c
 +}
 diff --git a/crates/sunrise-client/src/net/explicit_bundle_tests.rs b/crates/sunrise-client/src/net/explicit_bundle_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9561a8b207acb474f4cbd200b5f87a2f2f8bead
+index 0000000000000000000000000000000000000000..a2c2e4fbd882580e60f71a2a8bb34560fb41bacf
 --- /dev/null
 +++ b/crates/sunrise-client/src/net/explicit_bundle_tests.rs
 @@ -0,0 +1,467 @@
@@ -4022,13 +4022,13 @@ index 0000000000000000000000000000000000000000..a9561a8b207acb474f4cbd200b5f87a2
 +            payload: vec![0; explicit_io::MAX_EXPLICIT_COOKIE_BYTES],
 +        }),
 +        C::StoreCookie(cfg::StoreCookie {
-+            key: "not an id".into(),
-+            payload: vec![],
++            key: "proxy:large".into(),
++            payload: vec![0; explicit_io::MAX_EXPLICIT_COOKIE_BYTES + 1],
 +        }),
 +        ping(2),
 +    ]);
 +    let played = play(Some(&profile()), SplitGrant::None, &packets);
-+    assert_eq!(played.refusal(), "play/policy: invalid_cookie_key");
++    assert_eq!(played.refusal(), "play/policy: cookie_size_limit");
 +    assert_eq!(played.game, ["[ping 1]"]);
 +    assert_eq!(played.cookies.len(), 1);
 +}
@@ -7805,10 +7805,10 @@ index 0000000000000000000000000000000000000000..40acc799e81f1bbaaca3ae01d69905c1
 +}
 diff --git a/crates/sunrise-client/src/net/ordered_owner_tests.rs b/crates/sunrise-client/src/net/ordered_owner_tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e7bc734fc55bf6639a7533da04e433e0e0027158
+index 0000000000000000000000000000000000000000..d276d4ba8333bc26a326dc5ff5c8067d59c971cf
 --- /dev/null
 +++ b/crates/sunrise-client/src/net/ordered_owner_tests.rs
-@@ -0,0 +1,11595 @@
+@@ -0,0 +1,11612 @@
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +//! Engine tests for the ordered connection owner. These drive the actual
 +//! `configure_with_profile` entry point and the real `Connection`/`QueuedWriter`
@@ -9899,7 +9899,13 @@ index 0000000000000000000000000000000000000000..e7bc734fc55bf6639a7533da04e433e0
 +    assert_eq!(observed.starts.load(Ordering::Relaxed), 0);
 +    let mut seen = Vec::new();
 +    let error = receive_play_observed(
-+        |event| seen.push(matches!(event, Event::Reconfiguring(_))),
++        |event| {
++            seen.push(match event {
++                Event::Reconfiguring(_) => "reconfiguring",
++                Event::Configuration(_) => "registries",
++                _ => "other",
++            });
++        },
 +        &mut reader,
 +        &writer,
 +        &configuring,
@@ -9954,7 +9960,13 @@ index 0000000000000000000000000000000000000000..e7bc734fc55bf6639a7533da04e433e0
 +            "a refused renegotiation must not report reconfiguration"
 +        );
 +    }
-+    assert_eq!(seen, [true], "only the Reconfiguring notice is published");
++    // The adapter completes 1.21.1's registries before the finish it translates: that work is the
++    // game's too. The refused finish itself is never handed over.
++    assert_eq!(seen[0], "reconfiguring");
++    assert!(
++        seen[1..].iter().all(|event| *event == "registries"),
++        "only the notice and registry data are published: {seen:?}"
++    );
 +    std::fs::remove_dir_all(root).unwrap();
 +}
 +
@@ -9980,6 +9992,8 @@ index 0000000000000000000000000000000000000000..e7bc734fc55bf6639a7533da04e433e0
 +            },
 +        )))
 +        .unwrap();
++        // Without a profile the game closes the connection it leaves; here the server does.
++        let _peer = explicit.then_some(peer);
 +        let (send, events) = event_channel();
 +        let result = run_play(
 +            &mut reader,
@@ -10006,8 +10020,11 @@ index 0000000000000000000000000000000000000000..e7bc734fc55bf6639a7533da04e433e0
 +            );
 +            assert_eq!(transfers, 0, "no profile-less reconnect target published");
 +        } else {
-+            assert!(result.is_ok(), "ordinary route still hands off");
-+            assert_eq!(transfers, 1);
++            assert!(
++                result.is_err(),
++                "the reader itself ends only with the connection"
++            );
++            assert_eq!(transfers, 1, "ordinary route still hands off");
 +        }
 +    }
 +    assert_eq!(observed.starts.load(Ordering::Relaxed), 0);

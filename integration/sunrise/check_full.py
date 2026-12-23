@@ -32,24 +32,25 @@ CLIENT_MANIFEST = 'crates/sunrise-client-lib/Cargo.toml'
 CLIENT_ROOT = 'crates/sunrise-client/src/client_lib.rs'
 WHOLE_CLIENT = ['-p', 'sunrise-client', '--no-default-features', '--features', 'client']
 
-# Library test suites, cheapest build first, and how many tests must pass in each. An ignored or
-# missing test does not count. PROVISIONAL: the values are the Horizon check's minimums or counts
-# read from the sources; set them to the integrated port's numbers and never lower them to pass.
+# Library test suites, cheapest build first, and how many tests must pass in each: what the
+# integrated port has. An ignored or missing test does not count. Never lower one to pass.
 MINIMUM_PASSED = {
     ('sunrise-hooks', 'connection::'): 1,
     ('sunrise-reconnect', 'tests::'): 19,
+    ('sunrise-mod-runtime', 'byte_channel::'): 16,
     ('sunrise-protocol', 'neoforge_configuration_framing_tests'): 25,
     ('sunrise-protocol', 'neoforge_command_tree_tests'): 8,
-    ('sunrise-protocol', 'neoforge_attribute_tests'): 4,
-    ('sunrise-protocol', 'adapter::'): 69,
-    ('sunrise-protocol', 'connection::adapted_tests::'): 10,
-    ('sunrise-protocol', 'item::v1_21_'): 10,
-    ('sunrise-sim', 'raw_payloads::queued_writer::'): 10,
+    ('sunrise-protocol', 'neoforge_attribute_tests'): 5,
+    ('sunrise-protocol', 'adapter::'): 107,
+    ('sunrise-protocol', 'connection::adapted_tests::'): 13,
+    ('sunrise-protocol', 'item::v1_21_'): 9,
+    ('sunrise-sim', 'raw_payloads::queued_writer::'): 32,
     ('sunrise-sim', 'raw_payloads::connection_ledger'): 6,
-    (CLIENT, 'neoforge_compat_bridge::tests::'): 41,
+    (CLIENT, 'neoforge_compat_bridge::tests::'): 42,
     (CLIENT, 'early_configuration'): 17,
-    (CLIENT, 'ordered_owner_tests'): 73,
+    (CLIENT, 'ordered_owner_tests'): 74,
     (CLIENT, 'launcher_runtime_tests'): 7,
+    (CLIENT, 'explicit_bundle_tests'): 11,
     (CLIENT, 'net::tests::'): 43,
     (CLIENT, 'net::bundle_tests::'): 7,
     (CLIENT, 'net::mod_packet_tests::'): 6,
@@ -58,13 +59,16 @@ MINIMUM_PASSED = {
 
 # The contracts are written against Horizon's names. Sunrise gives the retry policy to the launcher
 # instead of building it in, leaves phase changes to the host's main thread, keeps `Writer` in its
-# core crate, and has no other adapter than 1.21.1's. Each call site is adapted in the scratch
+# core crate, has no other adapter than 1.21.1's and decodes the login end that Horizon skips. Each call site is adapted in the scratch
 # copy; another number of them refuses.
 HORIZON_CALLS = [
     ('ManagedSession::launch(', 'crate::neoforge_contract_host::launch(', 4),
     ('for ev in managed.poll(Instant::now()) {',
      'for ev in managed.poll(Instant::now()).into_iter().filter_map(ManagedEvent::run_task) {', 1),
     ('horizon_protocol::buf::Writer', 'sunrise_core::vanilla_bytes::Writer', 4),
+    # Sunrise decodes login_finished whole: uuid 0, name "P", no properties, strict errors.
+    ('server.send(&[2]).unwrap();',
+     'server.send(&[&[2; 1][..], &[0; 16], &[1, b\'P\', 0, 1]].concat()).unwrap();', 2),
     ('ServerVersion::V1_21_4', 'ServerVersion::Current', 1),
     ('Event::Reconfigured(_)', 'Event::Reconfigured { .. }', 1),
 ]
@@ -243,8 +247,15 @@ def main():
     tests = cargo.tree(library, 'normal,dev')
     for selection in (library, WHOLE_CLIENT):
         horizon.check_feature_isolation(cargo.tree(selection, 'normal'), tests)
+    failed = []
     for (package, test_filter), minimum in MINIMUM_PASSED.items():
-        cargo.test(package, test_filter, minimum)
+        try:
+            cargo.test(package, test_filter, minimum)
+        except (RuntimeError, subprocess.CalledProcessError) as error:
+            print(f'FAILED: {error}', flush=True)
+            failed.append(f'{package} {test_filter}')
+    if failed:
+        raise RuntimeError(f'{len(failed)} suites failed: ' + ', '.join(failed))
     check.verify(source, pin)
     print('PASS: full patched Sunrise client + actual companion typecheck, engine/TCP/vanilla-Sunrise tests, '
           'test-profile isolated to the unit-test build. NOT a NeoForge server join or semantic content validation.')
