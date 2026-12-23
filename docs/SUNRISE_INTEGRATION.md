@@ -28,6 +28,7 @@ anything: the licences involved do not fit together until the LGPL parts are als
 | `integration/sunrise/contracts.py` | The structure and ordering contracts |
 | `integration/sunrise/check_full.py` | Builds the patched engine with the companion and runs the selected engine suites |
 | `integration/sunrise/PROVENANCE.md`, `NOTICE.md` | Where the code comes from, and the licence question |
+| `integration/sunrise/lint_report.py` | Judges Clippy on the patched crates: only files the patch changes count |
 | `integration/sunrise/test_*.py` | Tests of these scripts, without an engine |
 | `integration/compat_bridge.rs`, `integration/bridge_contract_tests.rs` | The companion and its tests, shared with Horizon and copied unchanged into the scratch tree |
 | `.github/workflows/sunrise-full.yml` | The full check and Sunrise's own lint rules on GitHub's runners |

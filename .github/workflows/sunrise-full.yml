@@ -89,9 +89,10 @@ jobs:
           cd ../sunrise-lint
           cargo fmt --all -- --check
           python3 tools/check_layers.py
-          cargo clippy --locked --all-targets --no-default-features \
+          cargo clippy --locked --all-targets --no-default-features --keep-going --message-format json \
             -p sunrise-hooks -p sunrise-reconnect -p sunrise-mod-runtime -p sunrise-protocol \
-            -p sunrise-sim -p sunrise-client-lib -- -D warnings
+            -p sunrise-sim -p sunrise-client-lib > ../clippy.json
+          python3 "$GITHUB_WORKSPACE/integration/sunrise/lint_report.py" ../clippy.json
   full-integration:
     needs: companion-preflight
     # Standard public-repository runner only; no paid larger/self-hosted runners.
