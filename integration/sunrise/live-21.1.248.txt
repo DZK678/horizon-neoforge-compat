@@ -1,65 +1,63 @@
 # Isolated live validation of the Sunrise port
 # Scope: Minecraft 1.21.1 / Java protocol 767 / NeoForge 21.1.248 ONLY
-# Sunrise pin: dca5dfb078b2274d7c4fbae886736a347d5dfae9, patched, unit-test build with the companion
-# Server: isolated, 127.0.0.1:25565, offline mode, flat world, Temurin 21.0.13.1+2
-# network-compression-threshold=256 unless a run says otherwise
-# Fixture mod (echo runs only): tests/loopback/echo_mod, sha256 d7f4bb8a558c1a8ee1ea2c47ac66702e530eb95851689e60b93ddebab00aa2dc
+# Sunrise pin: dca5dfb078b2274d7c4fbae886736a347d5dfae9 with sunrise-neoforge.patch, unit-test build with the companion
+# Server: isolated, 127.0.0.1:25565, offline mode, fresh flat worlds, network-compression-threshold=256, Temurin 21.0.13.1+2
+# Fixture mod (echo server only): tests/loopback/echo_mod, sha256 d7f4bb8a558c1a8ee1ea2c47ac66702e530eb95851689e60b93ddebab00aa2dc
 # EULA: accepted by the operator, only inside the isolated server directories (never committed)
-# Date: 2026-12-23 UTC. Long lines are cut. No Sunrise window was opened: these are engine tests.
+# Date: 2026-12-23 UTC. Long lines are cut. These are engine tests: no Sunrise window was opened.
+# An earlier run of the malformed payload test failed because its proxy could not read compressed
+# frames and injected nothing. This run has the corrected proxy.
 
 === STOCK SERVER (mods/ empty) ===
-# live_lifecycle_malformed_payload FAILED here: the test's proxy looked for channel names in
-# compressed frames, so it never injected the payload and the client joined normally.
 HORIZON_S29_BASELINE joined=true chunks=Some(45) unknown=0 decode_errors=0 task_ok=true config=["neoforge-server.toml"] ended=None
 test net::ordered_owner_tests::test_only_play::tests::live_step29_production_baseline_join_and_content ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 10.01s
-HORIZON_LC_TIMEOUT elapsed_ms=1180 joined=false reconnecting=false ended=Some("configuration/idle: configuration_task_timeout")
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 10.00s
+HORIZON_LC_TIMEOUT elapsed_ms=1182 joined=false reconnecting=false ended=Some("configuration/idle: configuration_task_timeout")
 HORIZON_LC_TIMEOUT_RECOVERY joined=true decode_errors=0 obs=BaselineObservation { epoch: 1, negotiated_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_feature_flag
 test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_task_timeout_against_real_server ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 1.33s
-HORIZON_LC_MALFORMED joined=true reconnecting=false ended=None obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_
-malformed payload must not enter play
-test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_malformed_payload_against_real_server ... FAILED
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 15.05s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 1.32s
+HORIZON_LC_MALFORMED joined=false reconnecting=false ended=Some("configuration/neoforge:extensible_enum_data: \"compatibility_payload_rejected\"") obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: [], completed_tasks: [], skipped_o
+test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_malformed_payload_against_real_server ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.15s
 HORIZON_LC_ENUM_MISMATCH joined=false reconnecting=false ended=Some("configuration/neoforge:extensible_enum_data: \"compatibility_payload_rejected\"") obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: [], completed_tasks: [], skipp
 HORIZON_LC_UNSUPPORTED_CHANNEL joined=false reconnecting=false ended=Some("configuration/neoforge:modded_network_setup_failed: \"compatibility_payload_rejected\"")
 test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_unsupported_and_mismatch_against_real_server ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.16s
-HORIZON_LC_MIDWRITE joined=true saw_chunk=true triggered_drop=true ended=Some("disconnect.endOfStream")
+HORIZON_LC_MIDWRITE joined=true saw_chunk=true triggered_drop=true ended=Some("play/write: disconnect.genericReason")
 test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_mid_write_failure_against_real_server ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.33s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.28s
 HORIZON_LC_RECONNECT epoch1=1 joined=true chunks=Some(9) unknown=0 decode_errors=0 task_ok=true
 HORIZON_LC_RECONNECT epoch2=2 serial=3 joined=true chunks=Some(14) unknown=0 decode_errors=0 task_ok=true
 test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_clean_reconnect_with_compression_against_real_server ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.33s
-HORIZON_WORLD result=connected at deadline, closed by client elapsed_ms=40002
-HORIZON_WORLD joined=true login_player=Some(9) first_chunk=Some((0, 0))
-HORIZON_WORLD counts={"BlockUpdate": 1, "ChangeDifficulty": 1, "Commands": 1, "ContainerSetContent": 1, "EntityEvent": 1, "GameEvent": 1, "InitializeBorder": 1, "LevelChunkWithLight": 45, "Login": 1, "PlayerAbilities": 1, "PlayerInfoUpdate"
+HORIZON_WORLD result=connected at deadline, closed by client elapsed_ms=40037
+HORIZON_WORLD joined=true login_player=Some(8) first_chunk=Some((0, -1))
+HORIZON_WORLD counts={"ChangeDifficulty": 1, "Commands": 1, "ContainerSetContent": 1, "EntityEvent": 1, "GameEvent": 1, "InitializeBorder": 1, "LevelChunkWithLight": 45, "Login": 1, "PlayerAbilities": 1, "PlayerInfoUpdate": 3, "PlayerPositi
 HORIZON_WORLD entities=[] bundles=0
 HORIZON_WORLD chunk_0_0_section_0_column=Some(([88, 10, 10, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false))
-HORIZON_WORLD block_updates=[([3, -61, 3], 10)]
+HORIZON_WORLD block_updates=[]
 HORIZON_WORLD slots=[(0, 36, 405, 3)]
-HORIZON_WORLD attributes=[(9, [(8, 4.5), (28, 0.0), (31, 0.45), (13, 3.0), (26, 0.10000000149011612)])]
+HORIZON_WORLD attributes=[(8, [(26, 0.10000000149011612), (13, 3.0), (28, 0.0), (8, 4.5), (31, 0.45)])]
 HORIZON_WORLD containers=[(0, 46, 1)]
 HORIZON_WORLD unknown_ids={}
 HORIZON_WORLD commands nodes=39 root_children=12 showfile_children=Some([])
 HORIZON_WORLD commands root=["me", "help", "list", "msg", "tell", "w", "random", "teammsg", "tm", "trigger", "neoforge", "config"]
 HORIZON_WORLD command_sent=Some("/list: Ok(())")
 test net::ordered_owner_tests::test_only_play::tests::live_stock_empty_world_stays_through_spawn ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 40.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 40.04s
 HORIZON_BASELINE_PROD ended=Some("configuration/finish: \"modded_play_boundary_not_implemented\"") joined=false reconnecting=false
 HORIZON_BASELINE_PROD obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_feature_flags"], completed_tasks: ["neofo
 test net::ordered_owner_tests::test_only_play::tests::live_baseline_production_configuration_and_finish_refusal ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.08s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.10s
 HORIZON_BASELINE_CONFIG obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_feature_flags"], completed_tasks: ["neo
-HORIZON_WORLD result=connected at deadline, closed by client elapsed_ms=35005
-HORIZON_WORLD joined=true login_player=Some(10) first_chunk=Some((0, 0))
+HORIZON_WORLD result=connected at deadline, closed by client elapsed_ms=35007
+HORIZON_WORLD joined=true login_player=Some(9) first_chunk=Some((0, -1))
 HORIZON_WORLD counts={"ChangeDifficulty": 1, "Commands": 1, "ContainerSetContent": 1, "EntityEvent": 1, "GameEvent": 1, "InitializeBorder": 1, "LevelChunkWithLight": 45, "Login": 1, "PlayerAbilities": 1, "PlayerInfoUpdate": 3, "PlayerPositi
 HORIZON_WORLD entities=[] bundles=0
 HORIZON_WORLD chunk_0_0_section_0_column=Some(([88, 10, 10, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false))
 HORIZON_WORLD block_updates=[]
 HORIZON_WORLD slots=[(0, 36, 405, 3)]
-HORIZON_WORLD attributes=[(10, [(26, 0.10000000149011612), (8, 4.5), (28, 0.0), (31, 0.45), (13, 3.0)])]
+HORIZON_WORLD attributes=[(9, [(26, 0.10000000149011612), (31, 0.45), (28, 0.0), (13, 3.0), (8, 4.5)])]
 HORIZON_WORLD containers=[(0, 46, 1)]
 HORIZON_WORLD unknown_ids={}
 HORIZON_WORLD commands nodes=39 root_children=12 showfile_children=Some([])
@@ -71,26 +69,26 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; f
 === ECHO MOD SERVER ===
 HORIZON_S29_FIXTURE joined=true route_was_active=true route_active_after_close=false carried_sent=true echo_sent=true passthrough_echo=0 chunks=Some(45) unknown=0 decode_errors=0 seen=[[1, 112, 105, 110, 103]] ended=Some("horizon loopback e
 test net::ordered_owner_tests::test_only_play::tests::live_step29_production_fixture_join_echo_and_content ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 4.08s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 4.05s
 test net::ordered_owner_tests::test_only_play::tests::live_loopback_echo_mod_and_example_mod_exchange_one_channel ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.17s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.24s
 HORIZON_FIXTURE_PROD ended=Some("configuration/finish: \"modded_play_boundary_not_implemented\"") joined=false reconnecting=false mod_seen=0
 HORIZON_FIXTURE_PROD obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_feature_flags"], completed_tasks: ["neofor
 test net::ordered_owner_tests::test_only_play::tests::live_fixture_production_configuration_and_finish_refusal ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.16s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.10s
 HORIZON_FIXTURE_ECHO joined=true route_was_active=true route_active_after_close=false passthrough_echo=0 decode_errors=0 seen=[[1, 112, 105, 110, 103]] ended=Some("horizon loopback echo ok")
 HORIZON_FIXTURE_ECHO obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_feature_flags"], completed_tasks: ["neofor
 test net::ordered_owner_tests::test_only_play::tests::live_fixture_join_full_config_and_echo_round_trip ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.18s
-HORIZON_FIXTURE_CONTENT elapsed_ms=4051 carried_item_sent=true echo_reply_sent=true passthrough_echo=0 seen=[[1, 112, 105, 110, 103]] ended=Some("horizon loopback echo ok")
+HORIZON_FIXTURE_CONTENT elapsed_ms=4052 carried_item_sent=true echo_reply_sent=true passthrough_echo=0 seen=[[1, 112, 105, 110, 103]] ended=Some("horizon loopback echo ok")
 HORIZON_FIXTURE_CONTENT obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: ["neoforge:sync_config", "neoforge:registry_data_map_negotiation", "neoforge:check_extensible_enums", "neoforge:check_feature_flags"], completed_tasks: ["neo
-HORIZON_WORLD joined=true login_player=Some(6) first_chunk=Some((-1, -1))
+HORIZON_WORLD joined=true login_player=Some(6) first_chunk=Some((0, 0))
 HORIZON_WORLD counts={"ChangeDifficulty": 1, "Commands": 1, "ContainerSetContent": 1, "EntityEvent": 1, "GameEvent": 1, "InitializeBorder": 1, "LevelChunkWithLight": 45, "Login": 1, "PlayerAbilities": 1, "PlayerInfoUpdate": 2, "PlayerPositi
 HORIZON_WORLD entities=[] bundles=0
 HORIZON_WORLD chunk_0_0_section_0_column=Some(([88, 10, 10, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], false))
 HORIZON_WORLD block_updates=[]
 HORIZON_WORLD slots=[(0, 36, 405, 3)]
-HORIZON_WORLD attributes=[(6, [(13, 3.0), (31, 0.45), (28, 0.0), (26, 0.10000000149011612), (8, 4.5)])]
+HORIZON_WORLD attributes=[(6, [(13, 3.0), (28, 0.0), (26, 0.10000000149011612), (31, 0.45), (8, 4.5)])]
 HORIZON_WORLD containers=[(0, 46, 1)]
 HORIZON_WORLD unknown_ids={}
 HORIZON_WORLD commands nodes=39 root_children=12 showfile_children=Some([])
@@ -106,8 +104,3 @@ server: HORIZON_LOOPBACK_ECHO sent counter=1 text=ping
 server: HORIZON_LOOPBACK_ECHO ok counter=2 text=pong:ping
 server: HORIZON_LOOPBACK_ECHO sent counter=1 text=ping
 server: HORIZON_LOOPBACK_ECHO ok counter=2 text=pong:ping
-
-=== STOCK SERVER, network-compression-threshold=1048576 ===
-HORIZON_LC_MALFORMED joined=false reconnecting=false ended=Some("configuration/neoforge:extensible_enum_data: \"compatibility_payload_rejected\"") obs=Some(BaselineObservation { epoch: 1, negotiated_tasks: [], completed_tasks: [], skipped_o
-test net::ordered_owner_tests::test_only_play::tests::live_lifecycle_malformed_payload_against_real_server ... ok
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1217 filtered out; finished in 0.20s
