@@ -160,7 +160,7 @@ class LockAuditTests(unittest.TestCase):
 class SuiteTests(unittest.TestCase):
     def test_every_layer_of_the_port_has_a_suite_that_cannot_be_empty(self):
         self.assertEqual({package for package, _ in check_full.MINIMUM_PASSED},
-                         {'sunrise-protocol', 'sunrise-sim', 'sunrise-hooks', 'sunrise-reconnect',
+                         {'sunrise-protocol', 'sunrise-sim', 'sunrise-mod-runtime', 'sunrise-hooks', 'sunrise-reconnect',
                           'sunrise-client-lib'})
         for (package, test_filter), minimum in check_full.MINIMUM_PASSED.items():
             with self.subTest(package=package, test_filter=test_filter):
