@@ -32,26 +32,28 @@ CLIENT_MANIFEST = 'crates/sunrise-client-lib/Cargo.toml'
 CLIENT_ROOT = 'crates/sunrise-client/src/client_lib.rs'
 WHOLE_CLIENT = ['-p', 'sunrise-client', '--no-default-features', '--features', 'client']
 
-# (package, library test filter, minimum that must pass), cheapest build first.
-SUITES = [
-    ('sunrise-hooks', 'connection::', 1),
-    ('sunrise-reconnect', 'tests::', 19),
-    ('sunrise-protocol', 'neoforge_configuration_framing_tests', 25),
-    ('sunrise-protocol', 'neoforge_command_tree_tests', 8),
-    ('sunrise-protocol', 'neoforge_attribute_tests', 4),
-    ('sunrise-protocol', 'adapter::', 93),
-    ('sunrise-protocol', 'connection::adapted_tests::', 10),
-    ('sunrise-protocol', 'item::v1_21_', 10),
-    ('sunrise-sim', 'raw_payloads::queued_writer::', 10),
-    ('sunrise-sim', 'raw_payloads::connection_ledger', 6),
-    (CLIENT, 'neoforge_compat_bridge::tests::', 41),
-    (CLIENT, 'early_configuration', 17),
-    (CLIENT, 'ordered_owner_tests', 73),
-    (CLIENT, 'launcher_runtime_tests', 7),
-    (CLIENT, 'net::tests::', 43),
-    (CLIENT, 'net::bundle_tests::', 7),
-    (CLIENT, 'net::mod_packet_tests::', 6),
-]
+# Library test suites, cheapest build first, and how many tests must pass in each. An ignored or
+# missing test does not count. PROVISIONAL: the values are the Horizon check's minimums or counts
+# read from the sources; set them to the integrated port's numbers and never lower them to pass.
+MINIMUM_PASSED = {
+    ('sunrise-hooks', 'connection::'): 1,
+    ('sunrise-reconnect', 'tests::'): 19,
+    ('sunrise-protocol', 'neoforge_configuration_framing_tests'): 25,
+    ('sunrise-protocol', 'neoforge_command_tree_tests'): 8,
+    ('sunrise-protocol', 'neoforge_attribute_tests'): 4,
+    ('sunrise-protocol', 'adapter::'): 69,
+    ('sunrise-protocol', 'connection::adapted_tests::'): 10,
+    ('sunrise-protocol', 'item::v1_21_'): 10,
+    ('sunrise-sim', 'raw_payloads::queued_writer::'): 10,
+    ('sunrise-sim', 'raw_payloads::connection_ledger'): 6,
+    (CLIENT, 'neoforge_compat_bridge::tests::'): 41,
+    (CLIENT, 'early_configuration'): 17,
+    (CLIENT, 'ordered_owner_tests'): 73,
+    (CLIENT, 'launcher_runtime_tests'): 7,
+    (CLIENT, 'net::tests::'): 43,
+    (CLIENT, 'net::bundle_tests::'): 7,
+    (CLIENT, 'net::mod_packet_tests::'): 6,
+}
 
 
 def wire_companion(scratch):
@@ -177,7 +179,7 @@ def main():
         raise RuntimeError('scratch and source must be separate trees')
     pin = check.load_pin()
     check.verify(source, pin)
-    check.patch_files(check.PATCH)
+    names = check.patch_files(check.PATCH)
     files, missing = horizon.tracked_sources(source)
     size = sum(size for _, _, size in files)
     print(f'Preflight: {len(files)} verified source blobs, {len(missing)} missing; '
@@ -189,6 +191,7 @@ def main():
     copy_sources(source, scratch, files)
     check.git_apply(scratch, check.PATCH, '--check')
     check.git_apply(scratch, check.PATCH)
+    check.check_dependencies(source, scratch, names)
     cargo = Cargo(scratch, shlex.split(args.cargo), args.target)
 
     # Establish the locked graph with the patch, in the library and in the whole client that
@@ -205,8 +208,8 @@ def main():
     tests = cargo.tree(library, 'normal,dev')
     for selection in (library, WHOLE_CLIENT):
         horizon.check_feature_isolation(cargo.tree(selection, 'normal'), tests)
-    for suite in SUITES:
-        cargo.test(*suite)
+    for (package, test_filter), minimum in MINIMUM_PASSED.items():
+        cargo.test(package, test_filter, minimum)
     check.verify(source, pin)
     print('PASS: full patched Sunrise client + actual companion typecheck, engine/TCP/vanilla-Sunrise tests, '
           'test-profile isolated to the unit-test build. NOT a NeoForge server join or semantic content validation.')

@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 # `check` and `check_full` must mean the shared Horizon helpers, also when this file is a script.
@@ -27,6 +28,9 @@ from sunrise import contracts
 REPO = HERE.parents[1]
 PATCH = HERE / 'sunrise-neoforge.patch'
 PROVENANCE = REPO / 'provenance/sunrise.json'
+# net/launcher_runtime_tests.rs needs the real retry policy. crates/sunrise-client/src/net.rs is compiled by
+# the package sunrise-client-lib, so its manifest takes the dependency, not sunrise-client's.
+PATCH_DEV_DEPENDENCY = ('sunrise-client-lib', 'sunrise-reconnect')
 
 
 def load_pin(path=PROVENANCE):
@@ -108,6 +112,34 @@ def restore(source, root, patch, names):
     print('PASS: exact restoration after reverse application')
 
 
+def read_toml(path):
+    return tomllib.loads(path.read_text())
+
+
+def check_dependencies(source, root, names):
+    """The patch may change the locked graph in one way only: PATCH_DEV_DEPENDENCY, for the
+    launcher's unit tests. `names` are the patched files, `root` the patched tree."""
+    package, dependency = PATCH_DEV_DEPENDENCY
+    manifest = f'crates/{package}/Cargo.toml'
+    changed = {name for name in names if Path(name).name in ('Cargo.toml', 'Cargo.lock')}
+    if changed != {manifest, 'Cargo.lock'}:
+        raise RuntimeError(f'the patch must change {manifest} and Cargo.lock and no other manifest: {sorted(changed)}')
+    expected = read_toml(source / manifest)
+    if dependency in expected['dev-dependencies']:
+        raise RuntimeError(f'the pin already has the dev-dependency {dependency}')
+    expected['dev-dependencies'][dependency] = {'path': f'../{dependency}'}
+    if read_toml(root / manifest) != expected:
+        raise RuntimeError(f'{manifest} may only gain the dev-dependency {dependency}')
+    expected = read_toml(source / 'Cargo.lock')
+    entries = [entry for entry in expected['package'] if entry['name'] == package]
+    if len(entries) != 1:
+        raise RuntimeError(f'unexpected pinned lock entries for {package}')
+    entries[0]['dependencies'] = sorted([*entries[0]['dependencies'], dependency])
+    if read_toml(root / 'Cargo.lock') != expected:
+        raise RuntimeError(f'Cargo.lock may only gain {package} -> {dependency}')
+    print(f'PASS: dependency audit, only the dev-dependency {package} -> {dependency} added')
+
+
 def endpoint_harness(root):
     """A crate root for the ACTUAL endpoint and the ledger below it, at the paths the engine gives
     them. Only the protocol crate's error type is a stand-in."""
@@ -171,6 +203,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sunrise-integration-') as directory:
         root = Path(directory)
         names = apply_in_isolation(source, root, args.patch, pin, contracts.PATHS.values())
+        check_dependencies(source, root, names)
         contracts.check(contracts.read(root))
         run_dependency_free_tests(root, args.rustc, flags)
         print('NOT EXECUTED here: full Sunrise configure/queued-writer and TCP framing tests; '

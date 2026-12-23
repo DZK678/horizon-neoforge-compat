@@ -26,12 +26,25 @@ Two more facts bear on that patch:
   contributors may not read, copy or adapt. A patch containing LGPL code therefore does not
   meet Sunrise's own rule for contributions.
 
-## Open question for the maintainers
+## Licence change this port needs
 
-Whether, and under which terms, a patch that combines these sources, or a program built from
-it, may be distributed is **not settled here**. The maintainers must decide it before the
-patch or a build of it is published. Until then nothing in this repository claims that the
-licences are compatible.
+`sunrise-neoforge.patch` puts LGPL-3.0-or-later code (Horizon after `de8b4e2526`, and this
+repository's Horizon patch) into Sunrise files that are under PolyForm Shield 1.0.0 with the
+Sunrise Additional Terms. Each licence asks that the combined work stay under its own terms, so
+as they stand they do not fit together. This has nothing to do with competing with Sunrise.
+
+The change that would settle it: **the copyright holders of the LGPL parts also offer those parts
+under the MIT licence for the Sunrise port.** MIT code may be included in a Sunrise fork, and it
+is the licence the same Horizon code had up to `de8b4e2526`. Until they agree, those parts remain
+LGPL-3.0-or-later; nothing here relicenses anybody's work.
+
+The patch is published for review with this notice. Do not offer it to Sunrise as a contribution:
+its rules exclude LGPL code.
+
+The Sunrise context and changes in the patch come with these terms:
+<https://github.com/sunrise-org/sunrise/blob/dca5dfb078b2274d7c4fbae886736a347d5dfae9/LICENSE>
+
+Required Notice: Copyright The Sunrise contributors (https://github.com/sunrise-org/sunrise)
 
 No endorsement by the Sunrise or Horizon projects is implied. No Minecraft or NeoForge
 source, binaries or assets are included.

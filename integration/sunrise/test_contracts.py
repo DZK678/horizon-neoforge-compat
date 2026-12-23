@@ -272,10 +272,18 @@ class SunriseOrderTests(unittest.TestCase):
         self.refuses(test, 'net', ('if explicit.is_some() {', 'if false {'))
         self.refuses(test, 'net', ('writer.barrier()?.wait(timeout)?;', ''))
 
+    def test_launcher_reaches_the_policy_only_through_the_hook(self):
+        test = 'launcher_gets_the_retry_policy_through_the_hook'
+        self.sources['hooks'] = 'pub struct ProfileTag; pub trait RetryPolicy {} enum Retry { NowExplicit(Server) }'
+        self.sources['launcher'] = 'fn f() -> Option<Box<dyn RetryPolicy>> { sunrise_hooks::engine::retry_policy() }'
+        self.refuses(test, 'launcher', ('sunrise_hooks::engine::retry_policy()', 'sunrise_reconnect::HOOKS.retry_policy()'))
+        self.refuses(test, 'launcher', ('fn f()', 'use sunrise_reconnect::HOOKS; fn f()'))
+        self.refuses(test, 'hooks', ('NowExplicit(Server)', 'Now(Server)'))
+
     def test_reconnect_never_sees_a_profile(self):
         test = 'reconnect_policy_knows_only_an_opaque_profile_tag'
         self.assertTrue(holds(test, {'reconnect': 'use hooks::connection::ProfileTag;'}))
-        for name in ('reconnect', 'reconnect_policy'):
+        for name in ('hooks', 'reconnect', 'reconnect_policy'):
             self.assertFalse(holds(test, {name: 'use sunrise_client::net::early_configuration::Profile;'}))
 
 

@@ -3,10 +3,11 @@
 import contextlib
 import io
 import json
-import re
-import unittest
 from pathlib import Path
+import re
+import tempfile
 from types import SimpleNamespace
+import unittest
 from unittest.mock import patch
 
 from sunrise import check, make_patch
@@ -140,3 +141,34 @@ class EndpointHarnessTests(unittest.TestCase):
             self.assertIn(f'pub mod {parent} {{ #[path = "{path}"] pub mod {module}; }}', harness)
         self.assertEqual(harness.count('#[path = '), 2)
 
+
+class DependencyAuditTests(unittest.TestCase):
+    MANIFEST = '[package]\nname = "sunrise-client-lib"\n\n[dependencies]\na = "1"\n\n[dev-dependencies]\nb = "1"\n'
+    ADDED = 'sunrise-reconnect = { path = "../sunrise-reconnect" }\n'
+    LOCK = ('version = 4\n\n[[package]]\nname = "a"\nversion = "1.0.0"\n\n'
+            '[[package]]\nname = "sunrise-client-lib"\nversion = "0.1.0"\ndependencies = ["a", "b"%s]\n')
+    NAMES = ['crates/sunrise-client-lib/Cargo.toml', 'Cargo.lock', ENGINE]
+
+    def audit(self, manifest, lock, names=NAMES):
+        with tempfile.TemporaryDirectory() as temporary, contextlib.redirect_stdout(io.StringIO()):
+            pin, tree = Path(temporary, 'pin'), Path(temporary, 'tree')
+            for root, texts in ((pin, (self.MANIFEST, self.LOCK % '')), (tree, (manifest, lock))):
+                for name, text in zip(self.NAMES, texts):
+                    SyntheticPin.write(root, name, text)
+            check.check_dependencies(pin, tree, names)
+
+    def test_only_the_named_dev_dependency_may_be_added(self):
+        manifest, lock = self.MANIFEST + self.ADDED, self.LOCK % ', "sunrise-reconnect"'
+        self.audit(manifest, lock)
+        shipped = self.MANIFEST.replace('[dependencies]\n', '[dependencies]\n' + self.ADDED)
+        for broken, message in [
+                ((self.MANIFEST, lock), 'may only gain the dev-dependency'),
+                ((shipped, lock), 'may only gain the dev-dependency'),
+                ((manifest.replace('a = "1"', 'a = "2"'), lock), 'may only gain the dev-dependency'),
+                ((manifest, self.LOCK % ''), 'Cargo.lock may only gain'),
+                ((manifest, self.LOCK % ', "c", "sunrise-reconnect"'), 'Cargo.lock may only gain'),
+                ((manifest, lock.replace('1.0.0', '1.0.1')), 'Cargo.lock may only gain'),
+                ((manifest, lock, self.NAMES[1:]), 'no other manifest'),
+                ((manifest, lock, [*self.NAMES, 'crates/sunrise-client/Cargo.toml']), 'no other manifest')]:
+            with self.subTest(message=message, broken=broken), self.assertRaisesRegex(RuntimeError, message):
+                self.audit(*broken)

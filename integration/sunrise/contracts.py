@@ -24,6 +24,7 @@ PATHS = {
     'connection': f'{PROTOCOL}/connection.rs',
     'writer': f'{PAYLOADS}/queued_writer.rs',
     'ledger': f'{PAYLOADS}/connection_ledger.rs',
+    'hooks': 'crates/sunrise-hooks/src/connection.rs',
     'reconnect': 'crates/sunrise-reconnect/src/lib.rs',
     'reconnect_policy': 'crates/sunrise-reconnect/src/policy.rs',
 }
@@ -199,8 +200,14 @@ class Structure(unittest.TestCase):
             source.lacks('sunrise_client', 'ordered_owner', 'early_configuration')
 
     def test_reconnect_policy_knows_only_an_opaque_profile_tag(self):
-        for source in (self.reconnect, self.reconnect_policy):
+        for source in (self.hooks, self.reconnect, self.reconnect_policy):
             source.lacks('early_configuration', 'sunrise_client', 'horizon_neoforge_compat')
+
+    def test_launcher_gets_the_retry_policy_through_the_hook(self):
+        # Sunrise's layers do not let the client use sunrise-reconnect; only its unit tests may.
+        self.hooks.has('pub trait RetryPolicy', 'pub struct ProfileTag', 'NowExplicit(Server)')
+        self.launcher.has('dyn RetryPolicy', 'sunrise_hooks::engine::retry_policy()')
+        self.launcher.lacks('sunrise_reconnect')
 
     def test_play_split_both_ways_and_generic_prepared_jobs(self):
         # The configured play route runs on the full TCP transform matrix and

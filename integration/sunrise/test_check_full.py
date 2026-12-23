@@ -150,15 +150,15 @@ class LockAuditTests(unittest.TestCase):
 
 class SuiteTests(unittest.TestCase):
     def test_every_layer_of_the_port_has_a_suite_that_cannot_be_empty(self):
-        self.assertEqual({package for package, _, _ in check_full.SUITES},
+        self.assertEqual({package for package, _ in check_full.MINIMUM_PASSED},
                          {'sunrise-protocol', 'sunrise-sim', 'sunrise-hooks', 'sunrise-reconnect',
                           'sunrise-client-lib'})
-        for package, test_filter, minimum in check_full.SUITES:
+        for (package, test_filter), minimum in check_full.MINIMUM_PASSED.items():
             with self.subTest(package=package, test_filter=test_filter):
                 self.assertGreater(minimum, 0)
 
     def test_minimums_never_fall_below_the_horizon_ones(self):
-        minimums = {test_filter: minimum for _, test_filter, minimum in check_full.SUITES}
+        minimums = {test_filter: minimum for (_, test_filter), minimum in check_full.MINIMUM_PASSED.items()}
         for test_filter, horizon_minimum in {
                 'neoforge_compat_bridge::tests::': 41, 'early_configuration': 17, 'ordered_owner_tests': 73,
                 'launcher_runtime_tests': 7, 'neoforge_configuration_framing_tests': 25,
